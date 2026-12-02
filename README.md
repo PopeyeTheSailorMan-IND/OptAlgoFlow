@@ -6,7 +6,7 @@ Quantitative Option Selling Terminal (FastAPI Backend + React/Vite Frontend).
 
 1. **Clone the repository:**
    ```bash
-   git clone <YOUR_REPO_URL>
+   git clone https://github.com/PopeyeTheSailorMan-IND/OptAlgoFlow.git
    cd OptAlgoFlow
    ```
 2. **Run the 1-Click Installer:**
