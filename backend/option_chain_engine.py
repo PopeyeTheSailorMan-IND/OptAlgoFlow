@@ -1,0 +1,811 @@
+import json
+import math
+import random
+import threading
+import time
+from datetime import datetime, date, time as dt_time, timezone, timedelta
+from pathlib import Path
+from typing import List, Dict, Optional, Tuple
+
+from config import settings
+from models import StrikeRow, MarketOverview
+
+BASE_DIR = Path(__file__).resolve().parent
+IST = timezone(timedelta(hours=5, minutes=30))
+
+def is_market_open() -> bool:
+    """Checks if Indian market (NSE/BSE) is currently open: Mon-Fri 09:15 to 15:30 IST."""
+    now = datetime.now(IST)
+    if now.weekday() >= 5:  # Saturday or Sunday
+        return False
+    return dt_time(9, 15) <= now.time() <= dt_time(15, 30)
+
+class OptionChainEngine:
+    def __init__(self):
+        # Current realistic market state (aligned with official NSE/BSE closing numbers)
+        self.spot_prices = {
+            "NIFTY": 25819.25,
+            "SENSEX": 83938.28
+        }
+        self.spot_metrics = {
+            "NIFTY": {"change": 469.60, "change_pct": 1.85, "high": 25951.65, "low": 25619.00},
+            "SENSEX": {"change": 1502.29, "change_pct": 1.82, "high": 84498.21, "low": 83380.75}
+        }
+        self.strike_steps = {
+            "NIFTY": 50,
+            "SENSEX": 100
+        }
+        # In-memory storage of strikes state
+        # { "NIFTY": { strike: StrikeRow, ... }, "SENSEX": { ... } }
+        self.chain_cache: Dict[str, Dict[int, StrikeRow]] = {
+            "NIFTY": {},
+            "SENSEX": {}
+        }
+        self.selected_expiries = {
+            "NIFTY": "Current Weekly",
+            "SENSEX": "Current Weekly"
+        }
+        self.active_strike_range: int = 10
+        self.fetched_strike_range: int = 0
+        # Fast lookup mapping: symbol -> {"instrument": str, "strike": int, "is_ce": bool}
+        self._sync_lock = threading.RLock()
+        self._save_lock = threading.Lock()
+        self.symbol_to_strike: Dict[str, Dict] = {}
+        self.extra_symbol_ltps: Dict[str, float] = {}
+        self.extra_position_lookup: Dict[Tuple[str, int, str], str] = {}
+        self._last_ws_tick_at: Dict[str, float] = {}
+        self._last_ws_spot_at: Dict[str, float] = {}
+        self._tick_seq: int = 0
+        self._tick_loop = None
+        self._tick_event = None
+        self.symbol_to_spot: Dict[str, str] = {
+            "NSE:NIFTY50-INDEX": "NIFTY",
+            "BSE:SENSEX-INDEX": "SENSEX"
+        }
+
+        # Disk Persistence: Save market data snapshot every 5 min & load on project opening / hard refresh
+        self.data_dir = BASE_DIR / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.saved_market_file = self.data_dir / "last_saved_market_data.json"
+        self.last_saved_time: Optional[str] = None
+
+        # Attempt to load last saved market state from disk
+        loaded = self.load_saved_market_state()
+        if not loaded:
+            print("[OptionChainEngine] No saved market data found on disk; initializing baseline chains.")
+            self._init_default_chains()
+
+    def save_market_state(self) -> bool:
+        """
+        Saves current option chain cache, spot prices, and metrics to disk every 5 minutes.
+        Ensures that on project restart or browser hard refresh, the exact last saved
+        market prices and straddle metrics are displayed instead of defaulting to last day closing prices.
+        """
+        try:
+            now = datetime.now(IST)
+            saved_time_str = now.strftime("%I:%M:%S %p")
+            saved_date_str = now.strftime("%d-%b-%Y")
+            display_str = f"{saved_time_str} ({saved_date_str})"
+
+            with self._sync_lock:
+                raw_chains = {
+                    inst: list(self.chain_cache.get(inst, {}).items())
+                    for inst in ["NIFTY", "SENSEX"]
+                }
+                spot_prices_copy = dict(self.spot_prices)
+                spot_metrics_copy = {k: dict(v) for k, v in self.spot_metrics.items()}
+                expiries_copy = dict(self.selected_expiries)
+
+            chains_snapshot = {
+                inst: {str(strike): row.dict() for strike, row in items}
+                for inst, items in raw_chains.items()
+            }
+            data = {
+                "saved_at": now.isoformat(),
+                "saved_time_display": display_str,
+                "spot_prices": spot_prices_copy,
+                "spot_metrics": spot_metrics_copy,
+                "selected_expiries": expiries_copy,
+                "chains": chains_snapshot
+            }
+
+            with self._save_lock:
+                temp_file = self.saved_market_file.with_suffix(".tmp")
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                temp_file.replace(self.saved_market_file)
+
+            self.last_saved_time = display_str
+            n_count = len(data["chains"].get("NIFTY", {}))
+            s_count = len(data["chains"].get("SENSEX", {}))
+            print(f"[OptionChainEngine] 💾 Saved market data snapshot at {display_str} ({n_count} NIFTY strikes, {s_count} SENSEX strikes)")
+            return True
+        except Exception as e:
+            print(f"[OptionChainEngine] ❌ Error saving market state: {e}")
+            return False
+
+    def load_saved_market_state(self) -> bool:
+        """
+        Loads the last saved market data from disk on project startup / restart.
+        """
+        if not self.saved_market_file.exists():
+            return False
+
+        try:
+            with open(self.saved_market_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            chains = data.get("chains", {})
+            if not chains or not chains.get("NIFTY") or not chains.get("SENSEX"):
+                return False
+
+            self.spot_prices = data.get("spot_prices", self.spot_prices)
+            self.spot_metrics = data.get("spot_metrics", self.spot_metrics)
+            self.selected_expiries = data.get("selected_expiries", self.selected_expiries)
+            self.last_saved_time = data.get("saved_time_display", "")
+
+            for inst in ["NIFTY", "SENSEX"]:
+                inst_chain = chains.get(inst, {})
+                atm = self.get_atm_strike(inst)
+                self.chain_cache[inst] = {}
+                for strike_str, row_data in inst_chain.items():
+                    strike = int(strike_str)
+                    row_data["is_atm"] = (strike == atm)
+                    row = StrikeRow(**row_data)
+                    self.chain_cache[inst][strike] = row
+                    self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
+                    self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
+
+            print(f"[OptionChainEngine] ⚡ Successfully loaded last saved market data from disk! (Saved at: {self.last_saved_time})")
+            return True
+        except Exception as e:
+            print(f"[OptionChainEngine] ⚠️ Error loading saved market state: {e}")
+            return False
+
+    def set_tick_notifier(self, loop, event) -> None:
+        """Registers an asyncio Event notified thread-safely whenever new ticks arrive."""
+        self._tick_loop = loop
+        self._tick_event = event
+
+    def _notify_tick(self) -> None:
+        loop = self._tick_loop
+        event = self._tick_event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except Exception:
+                pass
+
+    def get_tick_seq(self) -> int:
+        return self._tick_seq
+
+    def get_ltp_for_symbol(self, symbol: str) -> Optional[float]:
+        """O(1) lookup of current cached LTP for a spot or option symbol."""
+        if not symbol:
+            return None
+        with self._sync_lock:
+            if symbol in self.symbol_to_spot:
+                return float(self.spot_prices.get(self.symbol_to_spot[symbol], 0.0))
+            info = self.symbol_to_strike.get(symbol)
+            if info:
+                row = self.chain_cache.get(info["instrument"], {}).get(info["strike"])
+                if row:
+                    return float(row.ce_ltp if info["is_ce"] else row.pe_ltp)
+            if symbol in self.extra_symbol_ltps:
+                return float(self.extra_symbol_ltps[symbol])
+        return None
+
+    def resolve_fyers_symbol_for_position(
+        self,
+        instrument: str,
+        strike: Optional[int],
+        opt_type: str,
+        raw_symbol: str = "",
+    ) -> Optional[str]:
+        """
+        Resolves any Paper or Live XTS position symbol (including out-of-range OTM hedges)
+        into its canonical FYERS symbol (e.g. NSE:NIFTY26D0826800CE / BSE:SENSEX26D0381500PE).
+        """
+        inst = (instrument or "NIFTY").upper()
+        opt = (opt_type or "").upper()
+        if raw_symbol and (raw_symbol.startswith("NSE:") or raw_symbol.startswith("BSE:")):
+            if strike and opt in ("CE", "PE"):
+                with self._sync_lock:
+                    self.extra_position_lookup[(inst, int(strike), opt)] = raw_symbol
+            return raw_symbol
+
+        if not strike or opt not in ("CE", "PE"):
+            return None
+        stk = int(strike)
+
+        with self._sync_lock:
+            row = self.chain_cache.get(inst, {}).get(stk)
+            if row:
+                sym = row.ce_symbol if opt == "CE" else row.pe_symbol
+                self.extra_position_lookup[(inst, stk, opt)] = sym
+                return sym
+            cached = self.extra_position_lookup.get((inst, stk, opt))
+            if cached:
+                return cached
+
+            # Derive FYERS prefix from any existing strike row in chain_cache (exact weekly/monthly expiry)
+            sample_sym = ""
+            for r in self.chain_cache.get(inst, {}).values():
+                if r.ce_symbol and (r.ce_symbol.startswith("NSE:") or r.ce_symbol.startswith("BSE:")):
+                    sample_sym = r.ce_symbol
+                    sample_strike = str(r.strike)
+                    if sample_strike in sample_sym:
+                        prefix = sample_sym.split(sample_strike + "CE")[0]
+                        # Check if XTS symbol specifies a different expiry date (e.g. 08DEC2026)
+                        import re
+                        m_exp = re.search(r'(\d{2})([A-Z]{3})(\d{2,4})', (raw_symbol or "").upper())
+                        if m_exp:
+                            dd, mon, yr = m_exp.group(1), m_exp.group(2), m_exp.group(3)[-2:]
+                            mon_map = {
+                                "JAN": "1", "FEB": "2", "MAR": "3", "APR": "4",
+                                "MAY": "5", "JUN": "6", "JUL": "7", "AUG": "8",
+                                "SEP": "9", "OCT": "O", "NOV": "N", "DEC": "D",
+                            }
+                            weekly_code = f"{yr}{mon_map.get(mon, mon[0])}{dd}"
+                            monthly_code = f"{yr}{mon}"
+                            base_exch = "NSE:NIFTY" if inst == "NIFTY" else "BSE:SENSEX"
+                            if weekly_code in prefix or monthly_code in prefix:
+                                sym = f"{prefix}{stk}{opt}"
+                            else:
+                                # Different expiry than current weekly: try weekly code by default
+                                sym = f"{base_exch}{weekly_code}{stk}{opt}"
+                        else:
+                            sym = f"{prefix}{stk}{opt}"
+                        self.extra_position_lookup[(inst, stk, opt)] = sym
+                        return sym
+                    break
+        return None
+
+    def get_position_ltp(
+        self,
+        instrument: str,
+        strike: Optional[int],
+        opt_type: str,
+        symbol: str = "",
+    ) -> Optional[float]:
+        """Returns live FYERS LTP for any open position, including out-of-range OTM hedges."""
+        inst = (instrument or "NIFTY").upper()
+        opt = (opt_type or "").upper()
+        with self._sync_lock:
+            if strike:
+                row = self.chain_cache.get(inst, {}).get(int(strike))
+                if row:
+                    val = float(row.ce_ltp if opt == "CE" else row.pe_ltp)
+                    if val > 0:
+                        return val
+            if symbol and symbol in self.extra_symbol_ltps:
+                val = float(self.extra_symbol_ltps[symbol])
+                if val > 0:
+                    return val
+            if strike and opt in ("CE", "PE"):
+                fyers_sym = self.extra_position_lookup.get((inst, int(strike), opt))
+                if fyers_sym and fyers_sym in self.extra_symbol_ltps:
+                    val = float(self.extra_symbol_ltps[fyers_sym])
+                    if val > 0:
+                        return val
+        return None
+
+    def sync_extra_position_quotes(self, fyers_client_wrapper, fyers_symbols: List[str]) -> int:
+        """Fetches live FYERS /quotes for open positions (like long OTM hedges) outside chain_cache."""
+        if not fyers_symbols or not fyers_client_wrapper or not getattr(fyers_client_wrapper, "is_connected", False):
+            return 0
+        with self._sync_lock:
+            in_chain = set(self.symbol_to_strike.keys())
+        extra = [s for s in dict.fromkeys(fyers_symbols) if s and s not in in_chain and (s.startswith("NSE:") or s.startswith("BSE:"))]
+        if not extra:
+            return 0
+
+        updated_count = 0
+        try:
+            for i in range(0, len(extra), 50):
+                chunk = extra[i:i + 50]
+                res = fyers_client_wrapper.get_quotes(chunk)
+                if not isinstance(res, dict) or res.get("s") != "ok":
+                    continue
+                with self._sync_lock:
+                    for item in res.get("d", []):
+                        v = item.get("v", {})
+                        sym = item.get("n") or v.get("symbol") or ""
+                        lp = v.get("lp")
+                        if sym and lp is not None and float(lp) > 0:
+                            self.extra_symbol_ltps[sym] = float(lp)
+                            updated_count += 1
+        except Exception as e:
+            print(f"[OptionChainEngine] Error syncing extra position quotes: {e}")
+        return updated_count
+
+    def is_market_open(self) -> bool:
+        return is_market_open()
+
+    def get_atm_strike(self, instrument: str) -> int:
+        spot = self.spot_prices.get(instrument, 25800.0 if instrument == "NIFTY" else 83900.0)
+        step = self.strike_steps.get(instrument, 50)
+        return int(round(spot / step) * step)
+
+    def set_requested_strike_range(self, strike_range: int) -> bool:
+        """
+        Records the requested UI strike range (clamped 5..35, floor 10 for baseline fetch).
+        Returns True if we need to fetch wider strikes from FYERS than currently cached.
+        """
+        try:
+            parsed = max(5, min(35, int(strike_range)))
+        except (ValueError, TypeError):
+            parsed = 10
+        target = max(10, parsed)
+        needs_expand = target > self.active_strike_range or target > self.fetched_strike_range
+        self.active_strike_range = target
+        return needs_expand
+
+    def sync_with_fyers(self, fyers_client_wrapper, strikecount: Optional[int] = None) -> bool:
+        """
+        Fetches authentic market data & option chain directly from FYERS API.
+        Fetches ATM +- 10 strikes by default (or wider if selected in UI dropdown).
+        Runs NIFTY and SENSEX concurrently for maximum performance.
+        """
+        if not fyers_client_wrapper or not getattr(fyers_client_wrapper, "is_connected", False) or not fyers_client_wrapper.fyers:
+            return False
+
+        f = fyers_client_wrapper.fyers
+        req_strikecount = max(10, min(35, int(strikecount or self.active_strike_range or 10)))
+
+        def _sync_instrument(inst: str) -> bool:
+            try:
+                sync_started_at = time.time()
+                symbol = "NSE:NIFTY50-INDEX" if inst == "NIFTY" else "BSE:SENSEX-INDEX"
+                res = f.optionchain(data={"symbol": symbol, "strikecount": req_strikecount})
+                if not isinstance(res, dict) or res.get("s") != "ok" or not res.get("data"):
+                    return False
+
+                chain_items = res["data"].get("optionsChain", [])
+                if not chain_items:
+                    return False
+
+                # 1. Extract spot metrics from FYERS index quote
+                spot_item = next((x for x in chain_items if x.get("strike_price") == -1), None)
+                rest_spot_ltp = None
+                rest_spot_metrics = None
+                if spot_item:
+                    rest_spot_ltp = float(spot_item.get("ltp", self.spot_prices[inst]))
+                    rest_spot_metrics = {
+                        "change": float(spot_item.get("ltpch", 0.0)),
+                        "change_pct": float(spot_item.get("ltpchp", 0.0)),
+                        "high": float(spot_item.get("fp", rest_spot_ltp * 1.004)),
+                        "low": float(spot_item.get("fp", rest_spot_ltp * 0.996))
+                    }
+
+                expiry_data = res["data"].get("expiryData", [])
+                rest_expiry = expiry_data[0].get("date", self.selected_expiries[inst]) if expiry_data else None
+
+                # 2. Group CE & PE by strike
+                strikes_data: Dict[int, Dict[str, Dict]] = {}
+                for item in chain_items:
+                    sp = item.get("strike_price", -1)
+                    op_type = item.get("option_type")
+                    if sp > 0 and op_type in ["CE", "PE"]:
+                        strikes_data.setdefault(int(sp), {})[op_type] = item
+
+                with self._sync_lock:
+                    if rest_spot_ltp is not None and self._last_ws_spot_at.get(inst, 0.0) <= sync_started_at:
+                        self.spot_prices[inst] = rest_spot_ltp
+                        if rest_spot_metrics is not None:
+                            self.spot_metrics[inst] = rest_spot_metrics
+                    if rest_expiry:
+                        self.selected_expiries[inst] = rest_expiry
+
+                    atm = self.get_atm_strike(inst)
+                    old_chain = self.chain_cache.get(inst, {})
+
+                    new_chain = {}
+                    new_symbol_map = {}
+                    for strike, legs in strikes_data.items():
+                        ce_leg = legs.get("CE", {})
+                        pe_leg = legs.get("PE", {})
+                        old_row = old_chain.get(strike)
+
+                        ce_ltp = float(ce_leg.get("ltp", 0.0))
+                        ce_ch = float(ce_leg.get("ltpch", 0.0))
+                        ce_prev = round(ce_ltp - ce_ch, 2) if ce_ch != 0 else ce_ltp
+                        ce_symbol = ce_leg.get("symbol", f"NSE:{inst}{strike}CE")
+                        ce_vol = int(ce_leg.get("volume", 0))
+                        ce_oi = int(ce_leg.get("oi", 0))
+
+                        pe_ltp = float(pe_leg.get("ltp", 0.0))
+                        pe_ch = float(pe_leg.get("ltpch", 0.0))
+                        pe_prev = round(pe_ltp - pe_ch, 2) if pe_ch != 0 else pe_ltp
+                        pe_symbol = pe_leg.get("symbol", f"NSE:{inst}{strike}PE")
+                        pe_vol = int(pe_leg.get("volume", 0))
+                        pe_oi = int(pe_leg.get("oi", 0))
+
+                        # Preserve fresher live WebSocket ticks that arrived while REST request was in flight
+                        if old_row and self._last_ws_tick_at.get(ce_symbol, 0.0) > sync_started_at and old_row.ce_ltp > 0:
+                            ce_ltp = old_row.ce_ltp
+                            ce_vol = max(ce_vol, old_row.ce_volume)
+                            ce_oi = old_row.ce_oi or ce_oi
+                        if old_row and self._last_ws_tick_at.get(pe_symbol, 0.0) > sync_started_at and old_row.pe_ltp > 0:
+                            pe_ltp = old_row.pe_ltp
+                            pe_vol = max(pe_vol, old_row.pe_volume)
+                            pe_oi = old_row.pe_oi or pe_oi
+
+                        straddle_ltp = round(ce_ltp + pe_ltp, 2)
+                        straddle_prev = round(ce_prev + pe_prev, 2)
+                        decay_pts = round(straddle_prev - straddle_ltp, 2)
+                        decay_pct = round((decay_pts / straddle_prev * 100), 2) if straddle_prev > 0 else 0.0
+
+                        ce_low_val = round(min(ce_ltp, ce_prev * 0.85) if ce_prev > 0 else ce_ltp * 0.85, 2)
+                        ce_high_val = round(max(ce_ltp, ce_prev * 1.15) if ce_prev > 0 else ce_ltp * 1.15, 2)
+                        pe_low_val = round(min(pe_ltp, pe_prev * 0.85) if pe_prev > 0 else pe_ltp * 0.85, 2)
+                        pe_high_val = round(max(pe_ltp, pe_prev * 1.15) if pe_prev > 0 else pe_ltp * 1.15, 2)
+                        if old_row:
+                            if old_row.ce_low > 0:
+                                ce_low_val = min(ce_low_val, old_row.ce_low, ce_ltp)
+                            if old_row.ce_high > 0:
+                                ce_high_val = max(ce_high_val, old_row.ce_high, ce_ltp)
+                            if old_row.pe_low > 0:
+                                pe_low_val = min(pe_low_val, old_row.pe_low, pe_ltp)
+                            if old_row.pe_high > 0:
+                                pe_high_val = max(pe_high_val, old_row.pe_high, pe_ltp)
+
+                        row = StrikeRow(
+                            strike=strike,
+                            is_atm=(strike == atm),
+                            ce_symbol=ce_symbol,
+                            ce_low=ce_low_val,
+                            ce_high=ce_high_val,
+                            ce_ltp=ce_ltp,
+                            ce_prev_close=ce_prev,
+                            ce_volume=ce_vol,
+                            ce_oi=ce_oi,
+                            pe_symbol=pe_symbol,
+                            pe_low=pe_low_val,
+                            pe_high=pe_high_val,
+                            pe_ltp=pe_ltp,
+                            pe_prev_close=pe_prev,
+                            pe_volume=pe_vol,
+                            pe_oi=pe_oi,
+                            straddle_ltp=straddle_ltp,
+                            straddle_prev_close=straddle_prev,
+                            straddle_decay_pts=decay_pts,
+                            straddle_decay_pct=decay_pct
+                        )
+                        new_chain[strike] = row
+                        new_symbol_map[ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
+                        new_symbol_map[pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
+
+                    self.chain_cache[inst] = new_chain
+                    stale_syms = [s for s, m in self.symbol_to_strike.items() if m.get("instrument") == inst]
+                    for s in stale_syms:
+                        del self.symbol_to_strike[s]
+                    self.symbol_to_strike.update(new_symbol_map)
+                return True
+
+            except Exception as e:
+                print(f"[OptionChainEngine] Error syncing {inst} with FYERS: {e}")
+                return False
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(_sync_instrument, ["NIFTY", "SENSEX"]))
+
+        synced_any = any(results)
+        if synced_any:
+            self.fetched_strike_range = max(self.fetched_strike_range, req_strikecount)
+            try:
+                from feed_monitor import feed_monitor
+                feed_monitor.record_rest_sync()
+            except Exception:
+                pass
+            # Notify event-driven stream; disk persistence runs on the 5-min timer & shutdown
+            self._tick_seq += 1
+            self._notify_tick()
+
+        return synced_any
+
+    def _init_default_chains(self):
+        """Initializes realistic baseline strikes for NIFTY and SENSEX."""
+        for inst in ["NIFTY", "SENSEX"]:
+            atm = self.get_atm_strike(inst)
+            step = self.strike_steps[inst]
+            self.chain_cache[inst] = {}
+            
+            # Generate 71 strikes (ATM +- 35) to support up to 20+ OTM hedges
+            for i in range(-35, 36):
+                strike = atm + (i * step)
+                dist = abs(strike - atm)
+                
+                # Base premium calculation based on distance from ATM
+                base_straddle = 440.0 if inst == "NIFTY" else 950.0
+                ce_base = max(1.5, (base_straddle / 2.0) - (strike - atm) * 0.45)
+                pe_base = max(1.5, (base_straddle / 2.0) + (strike - atm) * 0.45)
+                
+                ce_ltp = round(ce_base, 2)
+                pe_ltp = round(pe_base, 2)
+                
+                ce_prev = round(ce_ltp * random.uniform(1.05, 1.15), 2)
+                pe_prev = round(pe_ltp * random.uniform(1.05, 1.15), 2)
+                
+                straddle_ltp = round(ce_ltp + pe_ltp, 2)
+                straddle_prev = round(ce_prev + pe_prev, 2)
+                decay_pts = round(straddle_prev - straddle_ltp, 2)
+                decay_pct = round((decay_pts / straddle_prev * 100), 2) if straddle_prev > 0 else 0.0
+
+                sym_prefix = "NSE:NIFTY" if inst == "NIFTY" else "BSE:SENSEX"
+                exp_code = "26D01" if inst == "NIFTY" else "26NOV"
+
+                row = StrikeRow(
+                    strike=strike,
+                    is_atm=(strike == atm),
+                    ce_symbol=f"{sym_prefix}{exp_code}{strike}CE",
+                    ce_low=round(ce_ltp * 0.90, 2),
+                    ce_high=round(ce_ltp * 1.25, 2),
+                    ce_ltp=ce_ltp,
+                    ce_prev_close=ce_prev,
+                    ce_volume=random.randint(50000, 1500000),
+                    ce_oi=random.randint(100000, 5000000),
+                    pe_symbol=f"{sym_prefix}{exp_code}{strike}PE",
+                    pe_low=round(pe_ltp * 0.88, 2),
+                    pe_high=round(pe_ltp * 1.22, 2),
+                    pe_ltp=pe_ltp,
+                    pe_prev_close=pe_prev,
+                    pe_volume=random.randint(50000, 1500000),
+                    pe_oi=random.randint(100000, 5000000),
+                    straddle_ltp=straddle_ltp,
+                    straddle_prev_close=straddle_prev,
+                    straddle_decay_pts=decay_pts,
+                    straddle_decay_pct=decay_pct
+                )
+                self.chain_cache[inst][strike] = row
+                self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
+                self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
+
+    def get_strikes(self, instrument: str, strike_range: int = 5) -> List[StrikeRow]:
+        """
+        Returns filtered list of strikes centered on current ATM:
+        - strike_range = 5: returns ATM +- 5 (11 strikes)
+        - strike_range = 10: returns ATM +- 10 (21 strikes)
+        - strike_range = 15: returns ATM +- 15 (31 strikes)
+        - strike_range = 20: returns ATM +- 20 (41 strikes)
+        """
+        inst = instrument.upper()
+        try:
+            strike_range = int(strike_range)
+        except (ValueError, TypeError):
+            strike_range = 5
+
+        with self._sync_lock:
+            if inst not in self.chain_cache or not self.chain_cache[inst]:
+                self._init_default_chains()
+
+            atm = self.get_atm_strike(inst)
+            step = self.strike_steps.get(inst, 50)
+            min_strike = atm - (strike_range * step)
+            max_strike = atm + (strike_range * step)
+
+            result = []
+            for strike in sorted(self.chain_cache[inst].keys()):
+                if min_strike <= strike <= max_strike:
+                    row = self.chain_cache[inst][strike]
+                    row.is_atm = (strike == atm)
+                    result.append(row)
+            return result
+
+    def get_market_overview(self, instrument: str) -> MarketOverview:
+        inst = instrument.upper()
+        with self._sync_lock:
+            spot = self.spot_prices.get(inst, 25819.25 if inst == "NIFTY" else 83938.28)
+            atm = self.get_atm_strike(inst)
+            metrics = dict(self.spot_metrics.get(inst, {}))
+            expiry = self.selected_expiries.get(inst, "Current Weekly")
+            last_saved = getattr(self, "last_saved_time", None)
+
+        change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
+        pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
+        high = metrics.get("high", spot + 130.0)
+        low = metrics.get("low", spot - 180.0)
+        is_closed = not self.is_market_open()
+        
+        return MarketOverview(
+            instrument=inst,
+            spot_symbol="NSE:NIFTY50-INDEX" if inst == "NIFTY" else "BSE:SENSEX-INDEX",
+            spot_ltp=spot,
+            spot_change=change,
+            spot_change_pct=pct,
+            spot_high=high,
+            spot_low=low,
+            atm_strike=atm,
+            expiry=expiry,
+            available_expiries=["Current Weekly", "Next Weekly", "Monthly"],
+            is_market_closed=is_closed,
+            last_saved_time=last_saved
+        )
+
+    def apply_symbol_tick(self, symbol: str, tick: Dict) -> bool:
+        """
+        Processes an authentic incoming WebSocket tick from FYERS.
+        Updates spot or option contract in O(1) time complexity.
+        """
+        if not symbol or not isinstance(tick, dict):
+            return False
+            
+        ltp = tick.get("ltp")
+        if ltp is None:
+            return False
+            
+        try:
+            ltp = float(ltp)
+        except (ValueError, TypeError):
+            return False
+
+        now = time.time()
+        updated = False
+        with self._sync_lock:
+            # 1. Spot Index Update
+            if symbol in self.symbol_to_spot:
+                inst = self.symbol_to_spot[symbol]
+                self.spot_prices[inst] = ltp
+                self._last_ws_spot_at[inst] = now
+                metrics = self.spot_metrics[inst]
+                if "high_price" in tick and tick["high_price"]:
+                    metrics["high"] = float(tick["high_price"])
+                if "low_price" in tick and tick["low_price"]:
+                    metrics["low"] = float(tick["low_price"])
+                if "ch" in tick:
+                    metrics["change"] = float(tick["ch"])
+                if "chp" in tick:
+                    metrics["change_pct"] = float(tick["chp"])
+                self._tick_seq += 1
+                updated = True
+
+            # 2. Option Strike Update
+            elif symbol in self.symbol_to_strike:
+                info = self.symbol_to_strike[symbol]
+                inst = info["instrument"]
+                strike = info["strike"]
+                is_ce = info["is_ce"]
+
+                row = self.chain_cache.get(inst, {}).get(strike)
+                if not row:
+                    return False
+
+                self._last_ws_tick_at[symbol] = now
+                high_val = float(tick["high_price"]) if tick.get("high_price") else None
+                low_val = float(tick["low_price"]) if tick.get("low_price") else None
+                vol_val = int(tick["vol_traded_today"]) if tick.get("vol_traded_today") is not None else None
+                oi_val = int(tick["oi"]) if tick.get("oi") is not None else None
+
+                if is_ce:
+                    row.ce_ltp = ltp
+                    if high_val: row.ce_high = max(row.ce_high, high_val)
+                    if low_val: row.ce_low = min(row.ce_low, low_val)
+                    if vol_val: row.ce_volume = vol_val
+                    if oi_val: row.ce_oi = oi_val
+                else:
+                    row.pe_ltp = ltp
+                    if high_val: row.pe_high = max(row.pe_high, high_val)
+                    if low_val: row.pe_low = min(row.pe_low, low_val)
+                    if vol_val: row.pe_volume = vol_val
+                    if oi_val: row.pe_oi = oi_val
+
+                # Recompute straddle metrics
+                row.straddle_ltp = round(row.ce_ltp + row.pe_ltp, 2)
+                row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
+                if row.straddle_prev_close > 0:
+                    row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+                self._tick_seq += 1
+                updated = True
+
+            # 3. Extra Position / Hedge Symbols Outside Active Chain Cache
+            else:
+                self._last_ws_tick_at[symbol] = now
+                self.extra_symbol_ltps[symbol] = ltp
+                self._tick_seq += 1
+                updated = True
+
+        if updated:
+            self._notify_tick()
+        return updated
+
+    def get_all_active_symbols(self) -> List[str]:
+        """Returns all spot symbols and cached strike symbols for subscription."""
+        with self._sync_lock:
+            symbols = list(self.symbol_to_spot.keys())
+            symbols.extend(list(self.symbol_to_strike.keys()))
+            return list(set(symbols))
+
+    def get_ws_priority_symbols(self, strike_range: Optional[int] = None) -> List[str]:
+        """
+        Returns spot indices + ATM +- strike_range CE/PE symbols (default ATM +- 10,
+        expanding dynamically when user selects a wider range in the dropdown).
+        """
+        effective_range = max(10, strike_range if strike_range is not None else self.active_strike_range)
+        with self._sync_lock:
+            symbols = set(self.symbol_to_spot.keys())
+            for inst in ("NIFTY", "SENSEX"):
+                chain = self.chain_cache.get(inst, {})
+                if not chain:
+                    continue
+                atm = self.get_atm_strike(inst)
+                step = self.strike_steps.get(inst, 50)
+                min_s = atm - (effective_range * step)
+                max_s = atm + (effective_range * step)
+                for strike, row in chain.items():
+                    if min_s <= strike <= max_s:
+                        if row.ce_symbol:
+                            symbols.add(row.ce_symbol)
+                        if row.pe_symbol:
+                            symbols.add(row.pe_symbol)
+            return list(symbols)
+
+    def apply_tick_update(self, instrument: str, strike: int, is_ce: bool, ltp: float, high: Optional[float] = None, low: Optional[float] = None):
+        """Updates strike cache with live incoming WebSocket tick."""
+        inst = instrument.upper()
+        if inst in self.chain_cache and strike in self.chain_cache[inst]:
+            row = self.chain_cache[inst][strike]
+            if is_ce:
+                row.ce_ltp = ltp
+                if high is not None: row.ce_high = high
+                if low is not None: row.ce_low = low
+            else:
+                row.pe_ltp = ltp
+                if high is not None: row.pe_high = high
+                if low is not None: row.pe_low = low
+            
+            # Recalculate straddle values
+            row.straddle_ltp = round(row.ce_ltp + row.pe_ltp, 2)
+            row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
+            if row.straddle_prev_close > 0:
+                row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+
+    def simulate_tick_drift(self, instrument: str, fyers_connected: bool = False):
+        """
+        Simulates micro-ticks drift ONLY when market is open AND live broker is not connected.
+        NEVER drifts when market is closed or when authentic FYERS feed is active!
+        """
+        if not self.is_market_open() or fyers_connected:
+            return
+        
+        inst = instrument.upper()
+        if inst not in self.chain_cache:
+            return
+        
+        # Micro drift spot
+        drift = random.choice([-2.5, -1.0, 0, 1.0, 2.5])
+        self.spot_prices[inst] = round(self.spot_prices[inst] + drift, 2)
+        
+        for strike, row in self.chain_cache[inst].items():
+            if random.random() < 0.35: # update some strikes
+                ce_delta = random.choice([-0.4, -0.2, 0.1, 0.2, 0.5])
+                pe_delta = random.choice([-0.5, -0.2, 0.05, 0.2, 0.4])
+                
+                new_ce = max(0.5, round(row.ce_ltp + ce_delta, 2))
+                new_pe = max(0.5, round(row.pe_ltp + pe_delta, 2))
+                
+                row.ce_ltp = new_ce
+                row.ce_high = max(row.ce_high, new_ce)
+                row.ce_low = min(row.ce_low, new_ce)
+                
+                row.pe_ltp = new_pe
+                row.pe_high = max(row.pe_high, new_pe)
+                row.pe_low = min(row.pe_low, new_pe)
+                
+                row.straddle_ltp = round(new_ce + new_pe, 2)
+                row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
+                if row.straddle_prev_close > 0:
+                    row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+
+    def get_hedge_strike(self, instrument: str, strike: int, action: str, offset_strikes: int = 5) -> Tuple[int, int]:
+        """
+        Returns (CE_Hedge_Strike, PE_Hedge_Strike):
+        - For CE short: Hedge is further OTM call (strike + offset)
+        - For PE short: Hedge is further OTM put (strike - offset)
+        """
+        step = self.strike_steps.get(instrument.upper(), 50)
+        ce_hedge = strike + (offset_strikes * step)
+        pe_hedge = strike - (offset_strikes * step)
+        return ce_hedge, pe_hedge
+
+option_chain_engine = OptionChainEngine()

@@ -1,0 +1,35 @@
+# Secrets & Environment Files
+.env
+**/.env
+!**/.env.example
+.fyers_token.json
+**/.fyers_token.json
+*.key
+*.pem
+
+# Logs
+*.log
+
+# Runtime Data & Browser Temp Profiles
+backend/data/
+temp_chrome/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# Node / Frontend (frontend/dist is intentionally tracked for PCs without Node.js)
+node_modules/
+frontend/node_modules/
+.vite/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

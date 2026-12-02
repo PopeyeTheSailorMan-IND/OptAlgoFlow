@@ -1,0 +1,1213 @@
+import os
+import sys
+from pathlib import Path
+
+# Ensure backend directory is in sys.path
+backend_dir = Path(__file__).resolve().parent
+if str(backend_dir) not in sys.path:
+    sys.path.insert(0, str(backend_dir))
+
+import json
+import re
+import asyncio
+from typing import Optional, Dict, Any
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from config import settings, BASE_DIR
+from models import (
+    CredentialsPayload,
+    OrderRequest,
+    StraddleOrderRequest,
+    PositionItem,
+    MarketOverview,
+    StrikeRow,
+    RollPositionRequest,
+    TargetSLRequest,
+    PaperMarginRequest,
+    GlobalMtmTargetSLRequest
+)
+from fyers_auth import auth_manager
+from fyers_client import fyers_client_wrapper
+from xts_client import xts_client
+from execution_engine import execution_engine
+from option_chain_engine import option_chain_engine
+from feed_monitor import feed_monitor
+from instrument_master import instrument_master
+from fyers_ws_manager import fyers_ws_manager
+from telegram_notifier import telegram_notifier
+from rangeflow_engine import rangeflow_engine
+from sensex_vwap_engine import sensex_vwap_engine
+from supertrend_apex_engine import supertrend_apex_engine
+from nifty_martingale_engine import nifty_martingale_engine
+from mtm_recorder import mtm_recorder
+from fastapi.responses import HTMLResponse
+
+app = FastAPI(title="OptAlgoFlow API", version="1.0.0")
+
+# Enable CORS for frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Attach fyers & xts clients to execution engine
+execution_engine.fyers_client = fyers_client_wrapper.fyers
+execution_engine.xts_client = xts_client
+
+# Active WebSocket connections and per-client non-blocking send queues
+ws_queues: Dict[WebSocket, asyncio.Queue] = {}
+_latest_ws_payload: Optional[str] = None
+
+@app.get("/api/fyers/login-url")
+async def get_fyers_login_url():
+    """Generates official FYERS OAuth login URL."""
+    client_id = settings.FYERS_APP_ID
+    redirect_uri = settings.FYERS_REDIRECT_URI
+    url = f"https://api-t1.fyers.in/api/v3/generate-authcode?client_id={client_id}&redirect_uri={redirect_uri}&response_type=code&state=OptAlgoFlow"
+    return {"url": url}
+
+async def _complete_fyers_connection(access_token: str):
+    """Initializes FYERS REST client, syncs option chain, and starts WebSocket stream without blocking OAuth."""
+    try:
+        connected = await asyncio.to_thread(fyers_client_wrapper.initialize, access_token)
+        execution_engine.fyers_client = fyers_client_wrapper.fyers
+        if connected:
+            await asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
+            await asyncio.to_thread(fyers_ws_manager.start, access_token)
+            await asyncio.gather(
+                asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
+                asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
+                asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
+                asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                return_exceptions=True,
+            )
+        else:
+            await asyncio.to_thread(fyers_ws_manager.start, access_token)
+    except Exception as exc:
+        print(f"[FYERS] Post-auth background setup error: {exc}")
+
+@app.get("/api/fyers/callback", response_class=HTMLResponse)
+async def fyers_callback(
+    auth_code: Optional[str] = None,
+    s: Optional[str] = None,
+    message: Optional[str] = None,
+):
+    """
+    Receives auth_code from FYERS redirect URL:
+    http://127.0.0.1:8000/api/fyers/callback?auth_code=...
+    Exchanges code for access token and connects data socket.
+    """
+    if not auth_code:
+        err_msg = message or (f"FYERS returned status '{s}'." if s else "No auth_code received from FYERS.")
+        return HTMLResponse(f"<h3>Error: {err_msg}</h3>", status_code=400)
+    
+    success, res = await asyncio.to_thread(
+        auth_manager.exchange_manual_auth_code,
+        auth_code=auth_code,
+        app_id=settings.FYERS_APP_ID,
+        secret_key=settings.FYERS_SECRET_KEY
+    )
+    if success:
+        asyncio.create_task(_complete_fyers_connection(res))
+        return HTMLResponse("""
+        <html>
+            <head>
+                <title>FYERS Connected | OptAlgoFlow</title>
+                <style>
+                    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #f8fafc; color: #1e293b; margin: 0; }
+                    .card { background: white; padding: 32px 48px; border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.06); text-align: center; border: 1px solid #e2e8f0; }
+                    h2 { color: #059669; margin-top: 0; font-size: 22px; }
+                    p { color: #64748b; font-size: 14px; margin-bottom: 24px; }
+                    .btn { background: #2563eb; color: white; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <h2>✓ FYERS Connected Successfully!</h2>
+                    <p>Live market data socket is now authorized for OptAlgoFlow.</p>
+                    <a href="/" onclick="window.close(); return false;" class="btn">Return to Terminal</a>
+                </div>
+                <script>
+                    try {
+                        if (window.opener && !window.opener.closed) {
+                            window.opener.postMessage({ type: "FYERS_CONNECTED" }, "*");
+                        }
+                    } catch (e) {}
+                    setTimeout(function() { window.close(); }, 1200);
+                </script>
+            </body>
+        </html>
+        """)
+    else:
+        return HTMLResponse(f"<h3>Failed to exchange code: {res}</h3>", status_code=500)
+
+class XTSCredentialsPayload(BaseModel):
+    base_url: str
+    app_key: str
+    secret_key: str
+    user_id: Optional[str] = ""
+
+@app.post("/api/save-xts-credentials")
+async def save_xts_credentials(creds: XTSCredentialsPayload):
+    """Saves XTS credentials to .env file."""
+    settings.XTS_BASE_URL = creds.base_url
+    settings.XTS_APP_KEY = creds.app_key
+    settings.XTS_SECRET_KEY = creds.secret_key
+    settings.XTS_USER_ID = creds.user_id or ""
+    xts_client.configure(creds.base_url, creds.app_key, creds.secret_key, creds.user_id or "")
+    
+    # Save to .env
+    env_path = BASE_DIR / ".env"
+    existing_lines = []
+    if env_path.exists():
+        with open(env_path, "r", encoding="utf-8") as f:
+            existing_lines = f.readlines()
+    
+    # Update or append XTS keys
+    new_vars = {
+        "XTS_BASE_URL": creds.base_url,
+        "XTS_APP_KEY": creds.app_key,
+        "XTS_SECRET_KEY": creds.secret_key,
+        "XTS_USER_ID": creds.user_id or ""
+    }
+    updated_lines = []
+    found_keys = set()
+    for line in existing_lines:
+        line_clean = line.strip()
+        matched = False
+        for k, v in new_vars.items():
+            if line_clean.startswith(f"{k}="):
+                updated_lines.append(f"{k}={v}\n")
+                found_keys.add(k)
+                matched = True
+                break
+        if not matched:
+            updated_lines.append(line)
+    
+    for k, v in new_vars.items():
+        if k not in found_keys:
+            updated_lines.append(f"{k}={v}\n")
+            
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(updated_lines)
+
+    return {"success": True, "message": "XTS Credentials saved."}
+
+@app.post("/api/connect-xts")
+async def connect_xts():
+    """Authenticates XTS Interactive Client."""
+    res = await xts_client.login()
+    return res
+
+async def _init_xts_connection():
+    try:
+        xts_res = await xts_client.login()
+        if xts_res.get("success"):
+            print(f"[XTS] Connected automatically! User: {xts_res.get('user_id')} | Client: {settings.XTS_CLIENT_ID}")
+            await xts_client.get_positions(force=True)
+            pos_syms = fyers_ws_manager._collect_position_fyers_symbols()
+            if pos_syms and fyers_client_wrapper.is_connected:
+                await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_syms)
+            if pos_syms:
+                await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
+        else:
+            print(f"[XTS] Startup connection warning: {xts_res.get('message')}")
+    except Exception as e:
+        print(f"[XTS] Startup login error: {e}")
+
+async def _init_fyers_connection():
+    try:
+        cached_token = auth_manager.load_cached_token()
+        if cached_token:
+            connected = await asyncio.to_thread(fyers_client_wrapper.initialize, cached_token)
+            execution_engine.fyers_client = fyers_client_wrapper.fyers
+            if connected:
+                await asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
+            # Start FYERS live tick-by-tick WebSocket stream in worker thread (connect() sleeps 2s)
+            await asyncio.to_thread(fyers_ws_manager.start, cached_token)
+            if connected:
+                await asyncio.gather(
+                    asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
+                    asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
+                    asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
+                    asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                    return_exceptions=True,
+                )
+    except Exception as e:
+        print(f"[FYERS] Startup token error: {e}")
+
+async def _init_broker_connections():
+    await asyncio.gather(
+        _init_xts_connection(),
+        _init_fyers_connection(),
+        return_exceptions=True,
+    )
+
+@app.on_event("startup")
+async def startup_event():
+    # Start streaming & watchdog immediately so UI never waits 30-40s on cold boot
+    asyncio.create_task(background_tick_stream())
+    asyncio.create_task(background_xts_sync())
+    asyncio.create_task(fyers_ws_manager.run_watchdog_loop())
+
+    async def _boot_tasks():
+        await asyncio.sleep(0.05)
+        await asyncio.gather(
+            asyncio.to_thread(instrument_master.ensure_loaded),
+            _init_broker_connections(),
+            return_exceptions=True,
+        )
+    asyncio.create_task(_boot_tasks())
+
+async def background_xts_sync():
+    """Synchronizes XTS balance and positions every 3 seconds independently of tick streaming."""
+    import time
+    last_login_retry = 0.0
+    while True:
+        try:
+            if xts_client.is_connected:
+                await asyncio.gather(
+                    xts_client.get_balance(force=True),
+                    xts_client.get_positions(force=True),
+                    return_exceptions=True,
+                )
+            elif xts_client.app_key and xts_client.secret_key and (time.time() - last_login_retry) >= 20.0:
+                last_login_retry = time.time()
+                res = await xts_client.login()
+                if res.get("success"):
+                    print(f"[XTS] Auto-reconnected! User: {res.get('user_id')}")
+        except Exception as e:
+            print(f"[XTS] 3s Sync Error: {e}")
+        await asyncio.sleep(3.0)
+
+async def _ws_sender_loop(ws: WebSocket, q: asyncio.Queue) -> None:
+    """Dedicated per-client WebSocket writer so a slow/stalled client never delays others."""
+    try:
+        while True:
+            payload = await q.get()
+            await asyncio.wait_for(ws.send_text(payload), timeout=4.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        try:
+            await asyncio.wait_for(ws.close(), timeout=0.5)
+        except Exception:
+            pass
+
+def _sync_chain_and_ws() -> bool:
+    """Syncs FYERS option chain + any out-of-range position hedges and subscribes them on WS."""
+    ok = option_chain_engine.sync_with_fyers(fyers_client_wrapper)
+    pos_syms = fyers_ws_manager._collect_position_fyers_symbols()
+    if pos_syms and fyers_client_wrapper.is_connected:
+        option_chain_engine.sync_extra_position_quotes(fyers_client_wrapper, pos_syms)
+    if ok or pos_syms:
+        fyers_ws_manager.sync_new_symbols()
+    return ok
+
+
+async def background_tick_stream():
+    """Event-driven tick stream: wakes on FYERS ticks (up to ~10-12 Hz) with 1.5s heartbeat."""
+    global _latest_ws_payload
+    import time
+    tick_event = asyncio.Event()
+    option_chain_engine.set_tick_notifier(asyncio.get_running_loop(), tick_event)
+
+    chain_sync_task: Optional[asyncio.Task] = None
+    strategy_sync_task: Optional[asyncio.Task] = None
+    mtm_flush_task: Optional[asyncio.Task] = None
+    last_strategy_payload_at: float = 0.0
+    last_ui_push_at: float = 0.0
+    last_ui_tick_seq: int = -1
+    last_err_log_at = 0.0
+
+    while True:
+        loop_started_at = time.time()
+        try:
+            now = loop_started_at
+            market_open = option_chain_engine.is_market_open()
+            feed_health = feed_monitor.get_health_report(market_open=market_open)
+            ws_streaming = (
+                fyers_ws_manager.is_running
+                and feed_health.get("is_connected")
+                and not feed_health.get("is_stalled")
+                and not feed_health.get("is_quiet")
+                and feed_monitor.total_ticks > 0
+            )
+
+            # During market hours, sync option chain periodically (45s when WS live, 4s when WS quiet/stalled)
+            # When market is closed, do NOT poll FYERS REST every 6s endlessly.
+            if fyers_client_wrapper.is_connected and market_open:
+                sync_interval = 45.0 if ws_streaming else 4.0
+                if (now - getattr(background_tick_stream, "last_fyers_sync", 0)) > sync_interval:
+                    if chain_sync_task is None or chain_sync_task.done():
+                        background_tick_stream.last_fyers_sync = now
+                        chain_sync_task = asyncio.create_task(
+                            asyncio.to_thread(_sync_chain_and_ws)
+                        )
+
+                # Strategy historical reconciliation every 120s (candles update live from WS ticks in RAM)
+                if (now - getattr(background_tick_stream, "last_strategy_sync", 0)) > 120.0:
+                    if strategy_sync_task is None or strategy_sync_task.done():
+                        background_tick_stream.last_strategy_sync = now
+                        strategy_sync_task = asyncio.create_task(asyncio.gather(
+                            asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
+                            asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
+                            asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
+                            asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                            return_exceptions=True,
+                        ))
+
+            # Simulate slight drift ONLY when market is open AND live broker is not connected AND WS is not streaming
+            option_chain_engine.simulate_tick_drift("NIFTY", fyers_connected=(fyers_client_wrapper.is_connected or ws_streaming))
+            option_chain_engine.simulate_tick_drift("SENSEX", fyers_connected=(fyers_client_wrapper.is_connected or ws_streaming))
+            
+            # Feed SENSEX Spot into RangeFlow & VWAP Breakdown Engines
+            sensex_spot = option_chain_engine.spot_prices.get("SENSEX")
+            if sensex_spot:
+                if not rangeflow_engine.is_simulation:
+                    await rangeflow_engine.on_spot_tick(sensex_spot)
+                sensex_chain = option_chain_engine.chain_cache.get("SENSEX", {})
+                await sensex_vwap_engine.on_market_tick(sensex_spot, sensex_chain)
+            
+            # Feed Spot into Supertrend Apex Shield Engine
+            apex_inst = supertrend_apex_engine.instrument
+            apex_spot = option_chain_engine.spot_prices.get(apex_inst)
+            if apex_spot:
+                apex_chain = option_chain_engine.chain_cache.get(apex_inst, {})
+                await supertrend_apex_engine.on_market_tick(apex_spot, apex_chain)
+            
+            # Feed Spot & Chain into NIFTY Martingale Ladder Engine
+            nifty_spot = option_chain_engine.spot_prices.get("NIFTY")
+            if nifty_spot:
+                nifty_chain = option_chain_engine.chain_cache.get("NIFTY", {})
+                await nifty_martingale_engine.on_market_tick(nifty_spot, nifty_chain)
+            
+            # Build current price map for position updates (active chain + extra OTM position/hedge ticks)
+            price_map = dict(option_chain_engine.extra_symbol_ltps)
+            for inst in ["NIFTY", "SENSEX"]:
+                chain = option_chain_engine.chain_cache.get(inst, {})
+                for row in chain.values():
+                    price_map[row.ce_symbol] = row.ce_ltp
+                    price_map[row.pe_symbol] = row.pe_ltp
+
+            # Update paper positions
+            execution_engine.update_live_position_prices(price_map)
+
+            # 5-minute periodic auto-save of live market data snapshot to disk
+            last_market_save = getattr(background_tick_stream, "last_market_save", None)
+            if last_market_save is None:
+                background_tick_stream.last_market_save = now
+            elif (now - last_market_save) >= 300.0:  # 5 minutes
+                background_tick_stream.last_market_save = now
+                try:
+                    asyncio.create_task(asyncio.to_thread(option_chain_engine.save_market_state))
+                except Exception as e:
+                    print(f"[Main] 5-min market save error: {e}")
+
+            # Compute positions ONCE per cycle and reuse for MTM summaries
+            live_pos_objs = execution_engine.get_positions(is_paper=False)
+            paper_pos_objs = execution_engine.get_positions(is_paper=True)
+            mtm_live = execution_engine.get_mtm_summary(is_paper=False, positions_cache=live_pos_objs)
+            mtm_paper = execution_engine.get_mtm_summary(is_paper=True, positions_cache=paper_pos_objs)
+
+            # Continuously record intraday MTM line chart points to memory and flush asynchronously to disk
+            mtm_snapshot = mtm_recorder.record_snapshot(mtm_live, mtm_paper, flush=False)
+            if (now - mtm_recorder.last_disk_flush_ts) >= mtm_recorder.disk_flush_interval_sec:
+                if mtm_flush_task is None or mtm_flush_task.done():
+                    mtm_flush_task = asyncio.create_task(asyncio.to_thread(mtm_recorder.flush_to_disk))
+
+            positions_live = [p.dict() for p in live_pos_objs]
+            positions_paper = [p.dict() for p in paper_pos_objs]
+
+            # Global Total MTM Target & Stop-Loss Auto-Book Watchdog (isolated per Live vs Paper mode)
+            # Single authoritative executor: squares off immediately with zero confirmation prompt when hit!
+            live_cfg = execution_engine.get_global_mtm_target_sl(is_paper=False)
+            live_tgt = live_cfg["target_mtm"]
+            live_sl = live_cfg["sl_mtm"]
+            live_tgt_pct = live_cfg["target_pct"]
+            live_sl_pct = live_cfg["sl_pct"]
+
+            if len(positions_live) > 0 and (live_tgt is not None or live_sl is not None):
+                live_pnl = mtm_live.get("total_pnl", 0.0)
+                if live_tgt is not None and live_pnl >= live_tgt:
+                    execution_engine.set_global_mtm_target_sl(None, live_sl, live_tgt_pct, live_sl_pct, is_paper=False)
+                    print(f"🎯 [AUTO BOOK LIVE] Target MTM Hit! PnL: ₹{live_pnl:,.2f} >= Target: ₹{live_tgt:,.2f}. Squaring off {live_tgt_pct}% of live positions!")
+                    asyncio.create_task(execution_engine.square_off_all(is_paper=False, pct=live_tgt_pct))
+                    asyncio.create_task(telegram_notifier.send_message(
+                        f"🎯 <b>TARGET MTM REACHED!</b>\n"
+                        f"Total Net MTM reached <b>+₹{live_pnl:,.2f}</b> (Target: +₹{live_tgt:,.2f}).\n"
+                        f"⚡ <b>Auto booking {live_tgt_pct}% of portfolio</b> - legs squared off immediately!"
+                    ))
+                elif live_sl is not None and live_pnl <= live_sl:
+                    execution_engine.set_global_mtm_target_sl(live_tgt, None, live_tgt_pct, live_sl_pct, is_paper=False)
+                    print(f"🛑 [AUTO BOOK LIVE] Stop Loss MTM Hit! PnL: ₹{live_pnl:,.2f} <= SL: ₹{live_sl:,.2f}. Squaring off {live_sl_pct}% of live positions!")
+                    asyncio.create_task(execution_engine.square_off_all(is_paper=False, pct=live_sl_pct))
+                    asyncio.create_task(telegram_notifier.send_message(
+                        f"🛑 <b>STOP LOSS MTM REACHED!</b>\n"
+                        f"Total Net MTM dropped to <b>₹{live_pnl:,.2f}</b> (SL: ₹{live_sl:,.2f}).\n"
+                        f"⚡ <b>Auto booking {live_sl_pct}% of portfolio</b> - legs squared off immediately to cap risk!"
+                    ))
+
+            paper_cfg = execution_engine.get_global_mtm_target_sl(is_paper=True)
+            paper_tgt = paper_cfg["target_mtm"]
+            paper_sl = paper_cfg["sl_mtm"]
+            paper_tgt_pct = paper_cfg["target_pct"]
+            paper_sl_pct = paper_cfg["sl_pct"]
+
+            if len(positions_paper) > 0 and (paper_tgt is not None or paper_sl is not None):
+                paper_pnl = mtm_paper.get("total_pnl", 0.0)
+                if paper_tgt is not None and paper_pnl >= paper_tgt:
+                    execution_engine.set_global_mtm_target_sl(None, paper_sl, paper_tgt_pct, paper_sl_pct, is_paper=True)
+                    print(f"🎯 [AUTO BOOK PAPER] Target MTM Hit! PnL: ₹{paper_pnl:,.2f} >= Target: ₹{paper_tgt:,.2f}. Squaring off {paper_tgt_pct}% of paper positions!")
+                    asyncio.create_task(execution_engine.square_off_all(is_paper=True, pct=paper_tgt_pct))
+                    asyncio.create_task(telegram_notifier.send_message(
+                        f"🎯 <b>[PAPER] TARGET MTM REACHED!</b>\n"
+                        f"Total Net MTM reached <b>+₹{paper_pnl:,.2f}</b> (Target: +₹{paper_tgt:,.2f}).\n"
+                        f"⚡ Auto squared off {paper_tgt_pct}% of paper positions!"
+                    ))
+                elif paper_sl is not None and paper_pnl <= paper_sl:
+                    execution_engine.set_global_mtm_target_sl(paper_tgt, None, paper_tgt_pct, paper_sl_pct, is_paper=True)
+                    print(f"🛑 [AUTO BOOK PAPER] Stop Loss MTM Hit! PnL: ₹{paper_pnl:,.2f} <= SL: ₹{paper_sl:,.2f}. Squaring off {paper_sl_pct}% of paper positions!")
+                    asyncio.create_task(execution_engine.square_off_all(is_paper=True, pct=paper_sl_pct))
+                    asyncio.create_task(telegram_notifier.send_message(
+                        f"🛑 <b>[PAPER] STOP LOSS MTM REACHED!</b>\n"
+                        f"Total Net MTM dropped to <b>₹{paper_pnl:,.2f}</b> (SL: ₹{paper_sl:,.2f}).\n"
+                        f"⚡ Auto squared off {paper_sl_pct}% of paper positions!"
+                    ))
+
+            cur_seq = option_chain_engine.get_tick_seq()
+            should_push_ui = (
+                ws_queues
+                and (now - last_ui_push_at) >= 0.16
+                and (cur_seq != last_ui_tick_seq or (now - last_ui_push_at) >= 1.5)
+            )
+            if should_push_ui:
+                last_ui_push_at = now
+                last_ui_tick_seq = cur_seq
+                nifty_overview = option_chain_engine.get_market_overview("NIFTY").dict()
+                sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
+                
+                # Stream active strike range (default ATM +- 10, expands dynamically when user picks wider range)
+                stream_range = max(10, option_chain_engine.active_strike_range)
+                nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range)]
+                sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range)]
+
+                include_strategy_full = (now - last_strategy_payload_at) >= 1.0
+                if include_strategy_full:
+                    last_strategy_payload_at = now
+                rf_active = bool(rangeflow_engine.is_active or rangeflow_engine.active_trade or rangeflow_engine.is_simulation)
+                vwap_active = bool(sensex_vwap_engine.is_active or any(sensex_vwap_engine.positions.values()) or sensex_vwap_engine.is_simulation)
+                apex_active = bool(supertrend_apex_engine.is_active or supertrend_apex_engine.active_position or supertrend_apex_engine.is_simulation)
+                mart_active = bool(
+                    nifty_martingale_engine.is_active
+                    or nifty_martingale_engine.is_simulation
+                    or nifty_martingale_engine.ce_leg.get("state") == "IN_TRADE"
+                    or nifty_martingale_engine.pe_leg.get("state") == "IN_TRADE"
+                )
+
+                payload_dict = {
+                    "type": "TICK_UPDATE",
+                    "nifty": nifty_overview,
+                    "sensex": sensex_overview,
+                    "nifty_strikes": nifty_strikes,
+                    "sensex_strikes": sensex_strikes,
+                    "positions_live": positions_live,
+                    "positions_paper": positions_paper,
+                    "mtm_live": mtm_live,
+                    "mtm_paper": mtm_paper,
+                    "mtm_snapshot": mtm_snapshot,
+                    "margin": xts_client.cached_balance,
+                    "global_target_mtm": execution_engine.global_target_mtm,
+                    "global_sl_mtm": execution_engine.global_sl_mtm,
+                    "global_target_pct": execution_engine.global_target_pct,
+                    "global_sl_pct": execution_engine.global_sl_pct,
+                    "global_mtm_live": execution_engine.get_global_mtm_target_sl(is_paper=False),
+                    "global_mtm_paper": execution_engine.get_global_mtm_target_sl(is_paper=True),
+                    "feed_health": {
+                        "status": feed_health.get("status"),
+                        "feed_mode": feed_health.get("feed_mode"),
+                        "is_connected": feed_health.get("is_connected"),
+                        "is_quiet": feed_health.get("is_quiet"),
+                        "is_stalled": feed_health.get("is_stalled"),
+                        "seconds_since_last_tick": feed_health.get("seconds_since_last_tick"),
+                        "last_rest_sync_seconds_ago": feed_health.get("last_rest_sync_seconds_ago"),
+                        "seconds_since_last_update": feed_health.get("seconds_since_last_update"),
+                        "current_tps": feed_health.get("current_tps"),
+                        "fyers_connected": fyers_client_wrapper.is_connected,
+                        "xts_connected": xts_client.is_connected,
+                    }
+                }
+                if include_strategy_full or rf_active:
+                    payload_dict["rangeflow"] = rangeflow_engine.get_status()
+                if include_strategy_full or vwap_active:
+                    payload_dict["sensex_vwap"] = sensex_vwap_engine.get_status()
+                if include_strategy_full or apex_active:
+                    payload_dict["supertrend_apex"] = supertrend_apex_engine.get_status()
+                if include_strategy_full or mart_active:
+                    payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
+
+                payload = json.dumps(payload_dict)
+                _latest_ws_payload = payload
+
+                # Non-blocking per-client fan-out: slow/stalled clients drop stale frames and never block the stream
+                for q in list(ws_queues.values()):
+                    if q.full():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    try:
+                        q.put_nowait(payload)
+                    except asyncio.QueueFull:
+                        pass
+        except Exception as e:
+            err_now = time.time()
+            if (err_now - last_err_log_at) >= 5.0:
+                last_err_log_at = err_now
+                print(f"[Stream] background_tick_stream error: {e}")
+
+        # Coalesce rapid tick bursts (~10-12 Hz ceiling) while waking immediately on quiet ticks or 1.5s heartbeat
+        elapsed = time.time() - loop_started_at
+        if elapsed < 0.085:
+            await asyncio.sleep(0.085 - elapsed)
+        try:
+            await asyncio.wait_for(tick_event.wait(), timeout=1.5)
+        except asyncio.TimeoutError:
+            pass
+        tick_event.clear()
+
+# -------------------------------------------------------------
+# Live Feed Health & Telemetry Diagnostics Endpoints
+# -------------------------------------------------------------
+@app.get("/api/diagnostics/feed-status")
+async def get_feed_status():
+    """Returns complete real-time telemetry and health report of the live feed."""
+    return feed_monitor.get_health_report(market_open=option_chain_engine.is_market_open())
+
+@app.get("/api/diagnostics/overview")
+async def get_diagnostics_overview():
+    """Returns 1-shot pre-market & live-feed diagnostic snapshot for the UI Diagnostics Dashboard."""
+    import base64
+    import time as _time
+    from datetime import datetime, timezone, timedelta
+
+    market_open = option_chain_engine.is_market_open()
+    feed_report = feed_monitor.get_health_report(market_open=market_open)
+
+    token_info = {
+        "has_token": False,
+        "is_valid": False,
+        "expires_at": "Not found",
+        "ttl_hours": 0.0,
+    }
+    token_str = auth_manager.access_token or auth_manager.load_cached_token() or ""
+    if not token_str:
+        token_file = BASE_DIR / ".fyers_token.json"
+        if token_file.exists():
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    token_str = json.load(f).get("access_token", "")
+            except Exception:
+                token_str = ""
+    if token_str:
+        token_info["has_token"] = True
+        if token_str.count(".") == 2:
+            try:
+                payload_b64 = token_str.split(".")[1]
+                payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "===").decode("utf-8"))
+                exp = float(payload.get("exp", 0) or 0)
+                now_ts = _time.time()
+                ist_tz = timezone(timedelta(hours=5, minutes=30))
+                exp_str = datetime.fromtimestamp(exp, ist_tz).strftime("%d-%b %H:%M IST") if exp > 0 else "Unknown"
+                token_info["expires_at"] = exp_str
+                if exp > now_ts:
+                    token_info["is_valid"] = True
+                    token_info["ttl_hours"] = round((exp - now_ts) / 3600.0, 1)
+            except Exception:
+                token_info["is_valid"] = bool(fyers_client_wrapper.is_connected)
+                token_info["expires_at"] = "Active session"
+        else:
+            token_info["is_valid"] = bool(fyers_client_wrapper.is_connected)
+            token_info["expires_at"] = "Active session"
+
+    events = list(reversed(feed_monitor.get_flight_recorder_events(limit=30)))
+
+    return {
+        "market_open": market_open,
+        "feed": feed_report,
+        "token": token_info,
+        "brokers": {
+            "fyers_connected": fyers_client_wrapper.is_connected,
+            "fyers_user": fyers_client_wrapper.user_profile.get("name", ""),
+            "fyers_id": fyers_client_wrapper.user_profile.get("fy_id", settings.FYERS_USER_ID or ""),
+            "xts_connected": xts_client.is_connected,
+            "xts_user_id": xts_client.session_data.get("userID", "SB01"),
+            "xts_client_code": settings.XTS_CLIENT_ID,
+        },
+        "events": events,
+    }
+
+@app.get("/api/diagnostics/flight-recorder")
+async def get_flight_recorder(limit: int = Query(default=150, ge=1, le=1000)):
+    """Returns blackbox rolling event buffer for troubleshooting."""
+    return feed_monitor.get_flight_recorder_events(limit=limit)
+
+@app.post("/api/diagnostics/reconnect")
+async def force_feed_reconnect():
+    """Forces an immediate graceful reconnect and symbol resubscription."""
+    fyers_ws_manager.trigger_reconnect()
+    return {"success": True, "message": "WebSocket reconnect triggered."}
+
+@app.get("/api/status")
+async def get_system_status():
+    cached = auth_manager.access_token or auth_manager.load_cached_token()
+    return {
+        "fyers_connected": fyers_client_wrapper.is_connected,
+        "token_available": bool(cached or auth_manager.access_token),
+        "xts_connected": xts_client.is_connected,
+        "xts_user_id": xts_client.session_data.get("userID", "SB01"),
+        "xts_client_code": settings.XTS_CLIENT_ID,
+        "user_name": fyers_client_wrapper.user_profile.get("name", "Trader"),
+        "user_id": fyers_client_wrapper.user_profile.get("fy_id", settings.FYERS_USER_ID or "FYERS-USER"),
+        "has_credentials": True
+    }
+
+@app.post("/api/save-credentials")
+async def save_credentials(creds: CredentialsPayload):
+    """Saves FYERS credentials to .env file for permanent reuse."""
+    env_path = BASE_DIR / ".env"
+    lines = [
+        f"FYERS_APP_ID={creds.app_id}",
+        f"FYERS_SECRET_KEY={creds.secret_key}",
+        f"FYERS_USER_ID={creds.user_id or ''}",
+        f"FYERS_PIN={creds.pin or ''}",
+        f"FYERS_TOTP_KEY={creds.totp_key or ''}",
+        f"FYERS_REDIRECT_URI={creds.redirect_uri or settings.FYERS_REDIRECT_URI}"
+    ]
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    
+    # Reload settings
+    settings.FYERS_APP_ID = creds.app_id
+    settings.FYERS_SECRET_KEY = creds.secret_key
+    settings.FYERS_USER_ID = creds.user_id or ""
+    settings.FYERS_PIN = creds.pin or ""
+    settings.FYERS_TOTP_KEY = creds.totp_key or ""
+    settings.FYERS_REDIRECT_URI = creds.redirect_uri or settings.FYERS_REDIRECT_URI
+
+    return {"success": True, "message": "Credentials saved to .env"}
+
+@app.post("/api/connect-fyers")
+async def connect_fyers():
+    """
+    Automates 1-Click FYERS connection using saved TOTP/PIN credentials.
+    Generates token, saves it, and connects client.
+    """
+    success, res = await auth_manager.generate_token_automated()
+    if not success:
+        return {"success": False, "message": res}
+
+    connected = await asyncio.to_thread(fyers_client_wrapper.initialize, res)
+    execution_engine.fyers_client = fyers_client_wrapper.fyers
+    if connected:
+        asyncio.create_task(_complete_fyers_connection(res))
+    
+    return {
+        "success": connected,
+        "message": "Connected to FYERS successfully!" if connected else "Token obtained but profile initialization failed."
+    }
+
+@app.get("/api/overview/{instrument}")
+async def get_overview(instrument: str):
+    overview = option_chain_engine.get_market_overview(instrument.upper())
+    return overview
+
+@app.get("/api/strikes/{instrument}")
+async def get_strikes(instrument: str, range_count: int = Query(5, alias="range")):
+    """Returns strikes filtered around ATM (default UI +-5, baseline fetch +-10, expandable via dropdown)."""
+    if option_chain_engine.set_requested_strike_range(range_count) and fyers_client_wrapper.is_connected:
+        await asyncio.to_thread(_sync_chain_and_ws)
+    strikes = option_chain_engine.get_strikes(instrument.upper(), strike_range=range_count)
+    return strikes
+
+@app.get("/api/strikes-all")
+async def get_all_strikes(range_count: int = Query(5, alias="range")):
+    """Returns strikes for both NIFTY and SENSEX simultaneously, expanding FYERS fetch & WS on demand."""
+    if option_chain_engine.set_requested_strike_range(range_count) and fyers_client_wrapper.is_connected:
+        await asyncio.to_thread(_sync_chain_and_ws)
+    return {
+        "NIFTY": option_chain_engine.get_strikes("NIFTY", strike_range=range_count),
+        "SENSEX": option_chain_engine.get_strikes("SENSEX", strike_range=range_count)
+    }
+
+@app.post("/api/order")
+async def execute_order(req: OrderRequest):
+    """Executes single leg order with Market Protection Order (MPO), Auto-Hedge and Auto-Slicing."""
+    if req.use_hedge and req.action.upper() == "SELL" and not req.hedge_symbol:
+        inst = req.instrument.upper()
+        step = option_chain_engine.strike_steps.get(inst, 100 if inst == "SENSEX" else 50)
+        offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+        
+        opt_type = req.opt_type
+        if not opt_type:
+            opt_type = "CE" if "CE" in req.symbol.upper() else ("PE" if "PE" in req.symbol.upper() else "CE")
+            
+        strike = req.strike
+        if not strike:
+            m = re.search(r'(\d{4,5})', req.symbol)
+            strike = int(m.group(1)) if m else option_chain_engine.get_atm_strike(inst)
+            
+        hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
+        req.strike = strike
+        req.opt_type = opt_type
+        
+        chain = option_chain_engine.chain_cache.get(inst, {})
+        if hedge_strike in chain:
+            row = chain[hedge_strike]
+            if opt_type == "CE":
+                req.hedge_symbol = row.ce_symbol
+                req.hedge_ltp = max(0.5, row.ce_ltp)
+            else:
+                req.hedge_symbol = row.pe_symbol
+                req.hedge_ltp = max(0.5, row.pe_ltp)
+        else:
+            token, seg = instrument_master.resolve_token("", inst, strike=hedge_strike, opt_type=opt_type)
+            key = f"{inst}_{hedge_strike}_{opt_type}"
+            cat = instrument_master.catalog.get(key, [])
+            req.hedge_symbol = cat[0]["tsym"] if cat else f"{inst} {hedge_strike} {opt_type}"
+            req.hedge_ltp = 5.0
+
+    result = await execution_engine.execute_order(req)
+    asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    return result
+
+@app.post("/api/straddle-order")
+async def execute_straddle_order(req: StraddleOrderRequest):
+    """
+    1-Click Straddle Order:
+    - If HEDGE active: buys hedge strikes first for broker margin benefit.
+    - Concurrently sells CE and PE legs simultaneously with MPO and auto-slicing.
+    """
+    # If hedge is requested but hedge symbols not supplied, auto-compute hedge strikes
+    if req.use_hedge and req.action.upper() == "SELL":
+        offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+        ce_hedge_strike, pe_hedge_strike = option_chain_engine.get_hedge_strike(
+            req.instrument, req.strike, req.action, offset_strikes=offset
+        )
+        chain = option_chain_engine.chain_cache.get(req.instrument.upper(), {})
+        
+        if not req.hedge_ce_symbol:
+            if ce_hedge_strike in chain:
+                req.hedge_ce_symbol = chain[ce_hedge_strike].ce_symbol
+                req.hedge_ce_ltp = max(0.5, chain[ce_hedge_strike].ce_ltp)
+            else:
+                token, seg = instrument_master.resolve_token("", req.instrument, strike=ce_hedge_strike, opt_type="CE")
+                key = f"{req.instrument.upper()}_{ce_hedge_strike}_CE"
+                cat = instrument_master.catalog.get(key, [])
+                req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {ce_hedge_strike} CE"
+                req.hedge_ce_ltp = 5.0
+                
+        if not req.hedge_pe_symbol:
+            if pe_hedge_strike in chain:
+                req.hedge_pe_symbol = chain[pe_hedge_strike].pe_symbol
+                req.hedge_pe_ltp = max(0.5, chain[pe_hedge_strike].pe_ltp)
+            else:
+                token, seg = instrument_master.resolve_token("", req.instrument, strike=pe_hedge_strike, opt_type="PE")
+                key = f"{req.instrument.upper()}_{pe_hedge_strike}_PE"
+                cat = instrument_master.catalog.get(key, [])
+                req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {pe_hedge_strike} PE"
+                req.hedge_pe_ltp = 5.0
+
+    result = await execution_engine.execute_straddle_order(req)
+    asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    return result
+
+@app.get("/api/positions")
+async def get_positions(is_paper: bool = False):
+    if not is_paper:
+        if xts_client.is_connected:
+            await xts_client.get_positions(force=False)
+    positions = execution_engine.get_positions(is_paper=is_paper)
+    return positions
+
+@app.get("/api/mtm")
+async def get_mtm(is_paper: bool = False):
+    if not is_paper:
+        if xts_client.is_connected:
+            await xts_client.get_balance(force=False)
+    return execution_engine.get_mtm_summary(is_paper=is_paper)
+
+@app.get("/api/mtm-history")
+async def get_mtm_history(is_paper: bool = False, limit: Optional[int] = Query(default=None, ge=10, le=20000)):
+    """Returns persistent intraday MTM line chart history with statistics."""
+    return mtm_recorder.get_history(is_paper=is_paper, limit=limit)
+
+@app.post("/api/mtm-history/clear")
+async def clear_mtm_history(is_paper: Optional[bool] = None):
+    """Resets intraday MTM history points."""
+    return mtm_recorder.clear_history(is_paper=is_paper)
+
+@app.get("/api/margin")
+async def get_margin():
+    """Fetches real-time RMS Margins directly from XTS broker."""
+    if xts_client.is_connected:
+        return await xts_client.get_balance(force=False)
+    return xts_client.cached_balance
+
+@app.post("/api/square-off-all")
+async def square_off_all(is_paper: bool = True, pct: int = Query(100, description="Percentage of position to close (25, 50, 75, 100)")):
+    """Panic / Kill Switch or partial booking: market closes positions immediately."""
+    result = await execution_engine.square_off_all(is_paper=is_paper, pct=pct)
+    return result
+
+@app.post("/api/square-off-strategy")
+async def square_off_strategy(strategy: str = Query(..., description="Strategy name e.g. RANGEFLOW, STRADDLE, MANUAL"), is_paper: bool = True):
+    """Squares off only positions matching the specified strategy tag."""
+    result = await execution_engine.square_off_strategy(strategy=strategy, is_paper=is_paper)
+    return result
+
+@app.post("/api/roll-position")
+async def roll_position(req: RollPositionRequest):
+    """Rolls/shifts position closer to ATM or farther OTM."""
+    try:
+        result = await execution_engine.roll_position(req)
+        return result
+    except Exception as e:
+        print(f"[API] roll_position error: {e}")
+        return {"success": False, "message": str(e)}
+
+@app.post("/api/set-target-sl")
+async def set_target_sl(req: TargetSLRequest):
+    """Sets target and stop loss price for a position."""
+    try:
+        result = execution_engine.set_target_sl(req)
+        return result
+    except Exception as e:
+        print(f"[API] set_target_sl error: {e}")
+        return {"success": False, "message": str(e)}
+
+@app.post("/api/paper-margin")
+async def set_paper_margin(req: PaperMarginRequest):
+    """Updates virtual paper margin / capital."""
+    result = execution_engine.set_paper_margin(req.margin)
+    return result
+
+@app.post("/api/set-global-mtm-target-sl")
+async def set_global_mtm_target_sl(req: GlobalMtmTargetSLRequest):
+    """Sets global Total Net MTM Target and Stop Loss with percentage allocation for auto booking."""
+    result = execution_engine.set_global_mtm_target_sl(
+        target_mtm=req.target_mtm,
+        sl_mtm=req.sl_mtm,
+        target_pct=req.target_pct,
+        sl_pct=req.sl_pct,
+        is_paper=req.is_paper,
+    )
+    return result
+
+@app.get("/api/get-global-mtm-target-sl")
+async def get_global_mtm_target_sl(is_paper: bool = False):
+    """Gets current global Total Net MTM Target and Stop Loss."""
+    return execution_engine.get_global_mtm_target_sl(is_paper=is_paper)
+
+@app.post("/api/save-market-data")
+async def save_market_data():
+    """Manually triggers saving current market state & option chain snapshot to disk."""
+    success = await asyncio.to_thread(option_chain_engine.save_market_state)
+    return {
+        "success": success,
+        "last_saved_time": option_chain_engine.last_saved_time,
+        "message": f"Market data snapshot saved at {option_chain_engine.last_saved_time}"
+    }
+
+# ==========================================
+# RANGEFLOW STRATEGY REST ENDPOINTS
+# ==========================================
+@app.get("/api/rangeflow/status")
+async def get_rangeflow_status():
+    """Returns current live RangeFlow strategy status and channel metrics."""
+    if fyers_client_wrapper.is_connected and len(rangeflow_engine.closed_candles) < 4:
+        await asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper)
+    return rangeflow_engine.get_status()
+
+@app.post("/api/rangeflow/config")
+async def update_rangeflow_config(payload: Dict[str, Any]):
+    """Updates RangeFlow configuration (is_active, lots, use_hedge, hedge_distance, use_mid_sl, is_simulation)."""
+    updated = rangeflow_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/rangeflow/simulation-action")
+async def trigger_rangeflow_simulation_action(payload: Dict[str, Any]):
+    """Triggers an interactive simulation event (bullish_breakout, bearish_breakdown, mid_sl, reset, custom)."""
+    action = payload.get("action", "")
+    custom_spot = payload.get("spot")
+    result = await rangeflow_engine.trigger_simulation_action(action, custom_spot=custom_spot)
+    return {"success": True, "data": result}
+
+@app.post("/api/rangeflow/exit")
+async def exit_rangeflow_trade():
+    """Manually squares off active RangeFlow trade positions."""
+    result = await rangeflow_engine.exit_active_position(reason="MANUAL_UI_EXIT")
+    return result
+
+@app.post("/api/rangeflow/stop-and-square-off")
+async def stop_and_square_off_rangeflow():
+    """Squares off all active RangeFlow trade positions AND disables automation completely."""
+    result = await rangeflow_engine.square_off_and_stop()
+    return result
+
+# ==========================================
+# SENSEX 10m VWAP BREAKDOWN STRATEGY ENDPOINTS
+# ==========================================
+@app.get("/api/sensex-vwap/status")
+async def get_sensex_vwap_status():
+    """Returns current live status, Synthetic ATM selection, 10m candles and active positions."""
+    if fyers_client_wrapper.is_connected and (not sensex_vwap_engine.candles_10m.get("CE") or not sensex_vwap_engine.atm_locked_today):
+        await asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper)
+    return sensex_vwap_engine.get_status()
+
+@app.post("/api/sensex-vwap/sync")
+async def sync_sensex_vwap():
+    """Forces re-sync of SENSEX 09:25 Synthetic ATM and 10m VWAP candles from FYERS."""
+    if not fyers_client_wrapper.is_connected:
+        return {"success": False, "message": "FYERS is not connected."}
+    sensex_vwap_engine.atm_locked_today = False
+    sensex_vwap_engine.atm_strike = None
+    ok = await asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper)
+    return {"success": ok, "data": sensex_vwap_engine.get_status()}
+
+@app.post("/api/sensex-vwap/config")
+async def update_sensex_vwap_config(payload: Dict[str, Any]):
+    """Updates SENSEX VWAP configuration (is_active, lots, fixed_sl_pts, fixed_target_pts, smart_target, max_daily_trades, is_simulation, is_paper, use_hedge, hedge_distance)."""
+    updated = sensex_vwap_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/sensex-vwap/simulation-action")
+async def trigger_sensex_vwap_simulation_action(payload: Dict[str, Any]):
+    """Triggers interactive simulation actions (select_atm, ce_breakdown, pe_breakdown, hit_sl, reclaim_vwap, hit_target, eod_exit, reset_day)."""
+    action = payload.get("action", "")
+    params = {k: v for k, v in payload.items() if k != "action"}
+    result = await sensex_vwap_engine.trigger_simulation_action(action, **params)
+    return {"success": True, "data": result}
+
+@app.post("/api/sensex-vwap/exit")
+async def exit_sensex_vwap_trade(payload: Optional[Dict[str, Any]] = None):
+    """Manually squares off active SENSEX VWAP trade positions."""
+    leg = payload.get("leg") if payload else None
+    if leg:
+        pos = sensex_vwap_engine.positions.get(leg)
+        if pos:
+            await sensex_vwap_engine._close_position(leg, pos["current_ltp"], reason="MANUAL_EXIT")
+    else:
+        for l in ["CE", "PE"]:
+            pos = sensex_vwap_engine.positions.get(l)
+            if pos:
+                await sensex_vwap_engine._close_position(l, pos["current_ltp"], reason="MANUAL_EXIT")
+    return {"success": True, "data": sensex_vwap_engine.get_status()}
+
+@app.post("/api/sensex-vwap/stop-and-square-off")
+async def stop_and_square_off_sensex_vwap():
+    """Squares off all active SENSEX VWAP positions AND pauses automation."""
+    sensex_vwap_engine.is_active = False
+    for l in ["CE", "PE"]:
+        pos = sensex_vwap_engine.positions.get(l)
+        if pos:
+            await sensex_vwap_engine._close_position(l, pos["current_ltp"], reason="STOP_AND_SQUARE_OFF")
+    sensex_vwap_engine.state = "IDLE"
+    sensex_vwap_engine.last_status_message = "Strategy stopped and all open positions squared off."
+    sensex_vwap_engine._save_persisted_state()
+    return {"success": True, "data": sensex_vwap_engine.get_status()}
+
+@app.post("/api/sensex-vwap/reset")
+async def reset_sensex_vwap():
+    """Resets daily state, counters, and positions without enabling simulation mode."""
+    result = sensex_vwap_engine.reset_day()
+    if fyers_client_wrapper.is_connected:
+        await asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper)
+    return {"success": True, "data": sensex_vwap_engine.get_status(), "result": result}
+
+@app.post("/api/backtest")
+async def execute_backtest(payload: Dict[str, Any]):
+    """
+    Page 4 Specification REST API Payload:
+    Executes Pure Baseline Strategy Backtest / Simulation Study.
+    Payload:
+    {
+      "strategy_type": "sensex_vwap",
+      "vwap_timeframe": "10m",
+      "vwap_window_start": "09:25:00",
+      "vwap_window_end": "12:05:00",
+      "vwap_exit_time": "15:28:00",
+      "vwap_sl_pts": 60.0,
+      "vwap_target_pts": 328.0,
+      "vwap_smart_target": true,
+      "vwap_max_trades": 4,
+      "vwap_reentry_filter": true,
+      "vwap_half_sizing": false,
+      "lot_size_sensex": 20,
+      "num_lots": 10,
+      "slippage_pts": 1.0,
+      "brokerage_per_order": 20.0
+    }
+    """
+    result = sensex_vwap_engine.run_backtest_simulation(payload)
+    return result
+
+# =============================================================
+# SUPERTREND APEX SHIELD STRATEGY REST ENDPOINTS
+# =============================================================
+
+@app.get("/api/supertrend-apex/status")
+async def get_supertrend_apex_status():
+    """Returns current Supertrend Apex Shield status, telemetry and metrics."""
+    if fyers_client_wrapper.is_connected and not supertrend_apex_engine.candles_3m:
+        await asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper)
+    return supertrend_apex_engine.get_status()
+
+@app.post("/api/supertrend-apex/config")
+async def update_supertrend_apex_config(payload: Dict[str, Any]):
+    """Updates Supertrend Apex Shield configuration."""
+    updated = supertrend_apex_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/supertrend-apex/simulation-action")
+async def trigger_supertrend_apex_simulation_action(payload: Dict[str, Any]):
+    """Triggers interactive simulation actions for Supertrend Apex Shield."""
+    action = payload.get("action", "")
+    params = payload.get("params", {})
+    result = await supertrend_apex_engine.trigger_simulation_action(action, **params)
+    return {"success": True, "data": result}
+
+@app.post("/api/supertrend-apex/exit")
+async def exit_supertrend_apex_trade():
+    """Manually exits active position."""
+    if supertrend_apex_engine.active_position:
+        pos = supertrend_apex_engine.active_position
+        await supertrend_apex_engine._close_active_position(pos["current_ltp"], "MANUAL_EXIT")
+    return {"success": True, "data": supertrend_apex_engine.get_status()}
+
+@app.post("/api/supertrend-apex/stop-and-square-off")
+async def stop_and_square_off_supertrend_apex():
+    """Stops automation and squares off any open position."""
+    supertrend_apex_engine.is_active = False
+    if supertrend_apex_engine.active_position:
+        pos = supertrend_apex_engine.active_position
+        await supertrend_apex_engine._close_active_position(pos["current_ltp"], "STOP_AND_SQUARE_OFF")
+    supertrend_apex_engine.state = "IDLE"
+    supertrend_apex_engine.last_status_message = "Strategy stopped and all open positions squared off."
+    supertrend_apex_engine._save_persisted_state()
+    return {"success": True, "data": supertrend_apex_engine.get_status()}
+
+@app.post("/api/supertrend-apex/reset")
+async def reset_supertrend_apex():
+    """Resets day session state."""
+    result = await supertrend_apex_engine.trigger_simulation_action("reset_day")
+    return {"success": True, "data": result}
+
+# =============================================================
+# NIFTY OPTIONS STRANGLE MARTINGALE LADDER REST ENDPOINTS
+# =============================================================
+
+@app.get("/api/nifty-martingale/status")
+async def get_nifty_martingale_status():
+    """Returns current NIFTY Martingale Ladder status, telemetry and leg metrics."""
+    return nifty_martingale_engine.get_status()
+
+@app.post("/api/nifty-martingale/config")
+async def update_nifty_martingale_config(payload: Dict[str, Any]):
+    """Updates NIFTY Martingale Ladder configuration (tranches, hedge, thursday filter, active state)."""
+    updated = nifty_martingale_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/nifty-martingale/simulation-action")
+async def trigger_nifty_martingale_simulation_action(payload: Dict[str, Any]):
+    """Triggers interactive simulation actions for NIFTY Martingale Ladder."""
+    action = payload.get("action", "")
+    params = payload.get("params", {})
+    result = await nifty_martingale_engine.trigger_simulation_action(action, **params)
+    return {"success": True, "data": result}
+
+@app.post("/api/nifty-martingale/exit-leg")
+async def exit_nifty_martingale_leg(payload: Dict[str, Any]):
+    """Manually exits a specific leg (CE or PE or BOTH)."""
+    side = payload.get("side", "BOTH").upper()
+    if side in ["CE", "BOTH"] and nifty_martingale_engine.ce_leg["state"] == "IN_TRADE":
+        await nifty_martingale_engine._close_leg("CE", "MANUAL_EXIT", nifty_martingale_engine.ce_leg["current_ltp"], nifty_martingale_engine.ce_leg["hedge_ltp"])
+    if side in ["PE", "BOTH"] and nifty_martingale_engine.pe_leg["state"] == "IN_TRADE":
+        await nifty_martingale_engine._close_leg("PE", "MANUAL_EXIT", nifty_martingale_engine.pe_leg["current_ltp"], nifty_martingale_engine.pe_leg["hedge_ltp"])
+    return {"success": True, "data": nifty_martingale_engine.get_status()}
+
+@app.post("/api/nifty-martingale/stop-and-square-off")
+async def stop_and_square_off_nifty_martingale():
+    """Stops automation and squares off any open CE or PE positions."""
+    nifty_martingale_engine.is_active = False
+    if nifty_martingale_engine.ce_leg["state"] == "IN_TRADE":
+        await nifty_martingale_engine._close_leg("CE", "STOP_AND_SQUARE_OFF", nifty_martingale_engine.ce_leg["current_ltp"], nifty_martingale_engine.ce_leg["hedge_ltp"])
+    if nifty_martingale_engine.pe_leg["state"] == "IN_TRADE":
+        await nifty_martingale_engine._close_leg("PE", "STOP_AND_SQUARE_OFF", nifty_martingale_engine.pe_leg["current_ltp"], nifty_martingale_engine.pe_leg["hedge_ltp"])
+    if nifty_martingale_engine.ce_hedge.get("is_open"):
+        await nifty_martingale_engine._close_peak_hedge("CE", nifty_martingale_engine.ce_hedge.get("current_ltp", 0.5), "STOP_AND_SQUARE_OFF")
+    if nifty_martingale_engine.pe_hedge.get("is_open"):
+        await nifty_martingale_engine._close_peak_hedge("PE", nifty_martingale_engine.pe_hedge.get("current_ltp", 0.5), "STOP_AND_SQUARE_OFF")
+    nifty_martingale_engine.state = "IDLE"
+    nifty_martingale_engine.last_status_message = "Strategy stopped and all open Martingale legs squared off."
+    nifty_martingale_engine._save_persisted_state()
+    return {"success": True, "data": nifty_martingale_engine.get_status()}
+
+@app.post("/api/nifty-martingale/reset")
+async def reset_nifty_martingale():
+    """Resets day session state."""
+    result = await nifty_martingale_engine.trigger_simulation_action("reset_session")
+    return {"success": True, "data": result}
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    try:
+        print("[App] Saving market snapshot and flushing MTM history before shutdown...")
+        option_chain_engine.save_market_state()
+        mtm_recorder.flush_to_disk(force=True)
+    except Exception as e:
+        print(f"[App] Shutdown save error: {e}")
+
+@app.websocket("/ws/stream")
+async def websocket_stream(websocket: WebSocket):
+    await websocket.accept()
+    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+    if _latest_ws_payload is not None:
+        try:
+            q.put_nowait(_latest_ws_payload)
+        except asyncio.QueueFull:
+            pass
+    ws_queues[websocket] = q
+    sender_task = asyncio.create_task(_ws_sender_loop(websocket, q))
+
+    async def _recv_loop():
+        while True:
+            await websocket.receive_text()
+
+    recv_task = asyncio.create_task(_recv_loop())
+    try:
+        done, pending = await asyncio.wait(
+            {sender_task, recv_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        ws_queues.pop(websocket, None)
+        for t in (sender_task, recv_task):
+            if not t.done():
+                t.cancel()
+
+# Mount frontend production build directly on FastAPI
+from fastapi.staticfiles import StaticFiles
+frontend_dist = BASE_DIR.parent / "frontend" / "dist"
+if frontend_dist.exists():
+    app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="static_frontend")

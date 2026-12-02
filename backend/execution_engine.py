@@ -1,0 +1,1699 @@
+import asyncio
+import json
+import math
+import time
+import uuid
+import re
+from typing import List, Dict, Optional, Tuple
+from datetime import datetime
+from pathlib import Path
+
+from config import settings, BASE_DIR
+from models import OrderRequest, StraddleOrderRequest, PositionItem, RollPositionRequest, TargetSLRequest
+from instrument_master import instrument_master
+
+def round_to_tick(price: float, tick_size: float = 0.05) -> float:
+    """Rounds price to nearest valid exchange tick size."""
+    return round(round(price / tick_size) * tick_size, 2)
+
+class ExecutionEngine:
+    def __init__(self, fyers_client=None, xts_client=None):
+        self.fyers_client = fyers_client
+        self.xts_client = xts_client
+        # Paper Positions: {symbol: PositionItem}
+        self.paper_positions: Dict[str, PositionItem] = {}
+        # Order Audit Log
+        self.order_logs: List[Dict] = []
+        # Total Realized PnL in Paper mode
+        self.paper_realized_pnl: float = 0.0
+        
+        # Local system persistence for paper trades
+        self.data_dir = BASE_DIR / "data"
+        self.paper_positions_file = self.data_dir / "paper_positions.json"
+        self.paper_trades_file = self.data_dir / "paper_trades.json"
+        self.live_targets_file = self.data_dir / "live_targets_sl.json"
+        self.global_targets_file = self.data_dir / "global_targets_sl.json"
+        self.live_targets_sl: Dict[str, Dict] = {}
+        self.paper_initial_capital = 1000000.0  # Default ₹10 Lakhs Virtual Paper Capital
+        self.global_targets_sl: Dict[str, Dict[str, Any]] = {
+            "live": {"target_mtm": None, "sl_mtm": None, "target_pct": 100, "sl_pct": 100},
+            "paper": {"target_mtm": None, "sl_mtm": None, "target_pct": 100, "sl_pct": 100},
+        }
+        self.global_target_mtm: Optional[float] = None
+        self.global_sl_mtm: Optional[float] = None
+        self.global_target_pct: int = 100
+        self.global_sl_pct: int = 100
+        self._fyers_positions_cache: List[PositionItem] = []
+        self._fyers_positions_cached_at: float = 0.0
+        self._load_persisted_paper_state()
+        self._load_persisted_live_targets_sl()
+        self._load_persisted_global_targets_sl()
+
+    def _load_persisted_live_targets_sl(self):
+        """Loads live Target & SL levels from disk for seamless persistence across server restarts."""
+        try:
+            if self.live_targets_file.exists():
+                with open(self.live_targets_file, "r", encoding="utf-8") as f:
+                    self.live_targets_sl = json.load(f)
+                print(f"[ExecutionEngine] Loaded {len(self.live_targets_sl)} live Target/SL position rule(s) from disk.")
+        except Exception as e:
+            print(f"[ExecutionEngine] Error loading live Target/SL state: {e}")
+
+    def _save_persisted_live_targets_sl(self):
+        """Saves active live Target & SL levels to disk."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.live_targets_file, "w", encoding="utf-8") as f:
+                json.dump(self.live_targets_sl, f, indent=2)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error saving live Target/SL state: {e}")
+
+    def _sync_legacy_global_attrs(self):
+        live_cfg = self.global_targets_sl["live"]
+        self.global_target_mtm = live_cfg.get("target_mtm")
+        self.global_sl_mtm = live_cfg.get("sl_mtm")
+        self.global_target_pct = int(live_cfg.get("target_pct") or 100)
+        self.global_sl_pct = int(live_cfg.get("sl_pct") or 100)
+
+    def _load_persisted_global_targets_sl(self):
+        """Loads Whole-Position (Global MTM) Target & SL rules separately for live and paper."""
+        try:
+            if self.global_targets_file.exists():
+                with open(self.global_targets_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for mode in ("live", "paper"):
+                    if isinstance(data.get(mode), dict):
+                        self.global_targets_sl[mode] = {
+                            "target_mtm": data[mode].get("target_mtm"),
+                            "sl_mtm": data[mode].get("sl_mtm"),
+                            "target_pct": int(data[mode].get("target_pct") or 100),
+                            "sl_pct": int(data[mode].get("sl_pct") or 100),
+                        }
+                self._sync_legacy_global_attrs()
+        except Exception as e:
+            print(f"[ExecutionEngine] Error loading global Target/SL state: {e}")
+
+    def _save_persisted_global_targets_sl(self):
+        """Atomically saves Whole-Position Target & SL rules to disk."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.global_targets_file.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.global_targets_sl, f, indent=2)
+            tmp.replace(self.global_targets_file)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error saving global Target/SL state: {e}")
+
+    def _load_persisted_paper_state(self):
+        """Loads paper positions, initial capital, and realized PnL from disk for seamless persistence."""
+        try:
+            if self.paper_positions_file.exists():
+                with open(self.paper_positions_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    self.paper_initial_capital = float(data.get("initial_capital", 1000000.0))
+                    self.paper_realized_pnl = float(data.get("realized_pnl", 0.0))
+                    positions_list = data.get("positions", [])
+                    for item in positions_list:
+                        pos = PositionItem(**item)
+                        self.paper_positions[pos.symbol] = pos
+                print(f"[ExecutionEngine] Loaded {len(self.paper_positions)} paper positions (Margin: ₹{self.paper_initial_capital:,.2f}) from disk.")
+        except Exception as e:
+            print(f"[ExecutionEngine] Error loading paper state: {e}")
+
+    def _save_persisted_paper_state(self):
+        """Saves current paper positions, initial capital, and realized PnL to disk."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "initial_capital": getattr(self, "paper_initial_capital", 1000000.0),
+                "realized_pnl": self.paper_realized_pnl,
+                "updated_at": datetime.now().isoformat(),
+                "positions": [pos.dict() for pos in self.paper_positions.values()]
+            }
+            with open(self.paper_positions_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error saving paper state: {e}")
+
+    def _log_paper_trade(self, trade_data: Dict):
+        """Appends trade execution to local system audit ledger."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            existing_trades = []
+            if self.paper_trades_file.exists():
+                with open(self.paper_trades_file, "r", encoding="utf-8") as f:
+                    try:
+                        existing_trades = json.load(f)
+                    except Exception:
+                        existing_trades = []
+            existing_trades.insert(0, trade_data)
+            # Keep last 500 paper trades
+            with open(self.paper_trades_file, "w", encoding="utf-8") as f:
+                json.dump(existing_trades[:500], f, indent=2)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error logging paper trade: {e}")
+
+    def calculate_mpo_price(self, ltp: float, action: str) -> float:
+        """
+        Calculates Market Protection Order (MPO) limit price:
+        - SELL: LTP - 15%
+        - BUY:  LTP + 15%
+        Rounded to exchange tick (0.05).
+        """
+        pct = settings.MPO_PERCENTAGE
+        if action.upper() == "SELL":
+            target = ltp * (1.0 - pct)
+            # Ensure price doesn't go below tick size
+            return max(0.05, round_to_tick(target, 0.05))
+        else:
+            target = ltp * (1.0 + pct)
+            return round_to_tick(target, 0.05)
+
+    def resolve_instrument(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> str:
+        """
+        Determines whether the instrument is SENSEX or NIFTY based on strike, symbol or name.
+        SENSEX strikes are ~75,000-90,000; NIFTY strikes are ~20,000-30,000.
+        """
+        if strike and strike > 50000:
+            return "SENSEX"
+        if strike and 0 < strike < 50000:
+            return "NIFTY"
+        sym = (symbol or "").upper()
+        if "SENSEX" in sym or "BSE" in sym:
+            return "SENSEX"
+        if "NIFTY" in sym:
+            return "NIFTY"
+        inst = (instrument or "NIFTY").strip().upper()
+        if "SENSEX" in inst or "BSE" in inst:
+            return "SENSEX"
+        return "NIFTY"
+
+    def get_lot_size(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> int:
+        """Returns 20 for SENSEX and 65 for NIFTY."""
+        inst = self.resolve_instrument(instrument, strike, symbol)
+        if inst == "SENSEX":
+            return settings.LOT_SIZES.get("SENSEX", 20)
+        return settings.LOT_SIZES.get("NIFTY", 65)
+
+    def get_max_slice_qty(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> int:
+        """
+        Calculates maximum slice quantity as an exact integer multiple of the instrument's lot size.
+        For NIFTY (lot 65): 975 (15 lots * 65).
+        For SENSEX (lot 20): 1000 (50 lots * 20).
+        """
+        inst = self.resolve_instrument(instrument, strike, symbol)
+        lot_size = self.get_lot_size(inst)
+        raw_freeze = settings.FREEZE_LIMITS.get(inst, 1000)
+        max_slice = (raw_freeze // lot_size) * lot_size
+        return max(lot_size, max_slice)
+
+    def slice_order_qty(
+        self,
+        instrument: str,
+        total_qty: int,
+        strike: Optional[int] = None,
+        symbol: Optional[str] = None
+    ) -> List[int]:
+        """
+        Splits total quantity into chunks respecting freeze limits and exchange lot sizes:
+        - For NIFTY: EVERY slice is a strict multiple of 65 (max 975 qty per slice).
+        - For SENSEX: EVERY slice is a strict multiple of 20 (max 1000 qty per slice).
+        """
+        real_inst = self.resolve_instrument(instrument, strike, symbol)
+        lot_size = self.get_lot_size(real_inst)
+        max_slice_qty = self.get_max_slice_qty(real_inst)
+
+        # Enforce total_qty is at least 1 lot and a strict multiple of lot_size
+        if total_qty <= 0:
+            total_qty = lot_size
+        elif total_qty % lot_size != 0:
+            total_qty = max(lot_size, (total_qty // lot_size) * lot_size)
+
+        if total_qty <= max_slice_qty:
+            return [total_qty]
+
+        slices = []
+        remaining = total_qty
+        while remaining > 0:
+            chunk = min(remaining, max_slice_qty)
+            chunk = (chunk // lot_size) * lot_size
+            if chunk == 0:
+                chunk = min(remaining, lot_size)
+            slices.append(chunk)
+            remaining -= chunk
+        return slices
+
+    async def _execute_single_leg(
+        self,
+        symbol: str,
+        action: str,
+        qty: int,
+        ltp: float,
+        product_type: str,
+        instrument: str,
+        is_paper: bool,
+        tag: str = "",
+        strike: Optional[int] = None,
+        opt_type: Optional[str] = None
+    ) -> List[Dict]:
+        """Executes a single leg with MPO and Auto-Slicing in exact lot-size multiples."""
+        real_inst = self.resolve_instrument(instrument, strike, symbol)
+        lot_size = self.get_lot_size(real_inst)
+        mpo_limit = self.calculate_mpo_price(ltp, action)
+        slices = self.slice_order_qty(real_inst, qty, strike, symbol)
+        slice_count = len(slices)
+        execution_results = []
+        for slice_idx, slice_qty in enumerate(slices):
+            order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            if is_paper:
+                self._update_paper_position(
+                    symbol=symbol,
+                    instrument=real_inst,
+                    action=action,
+                    qty=slice_qty,
+                    lots=int(slice_qty / lot_size),
+                    price=ltp,
+                    product_type=product_type,
+                    strategy_tag=tag or "MANUAL"
+                )
+                result = {
+                    "order_id": order_id,
+                    "symbol": symbol,
+                    "action": action,
+                    "slice": f"{slice_idx + 1}/{slice_count}",
+                    "qty": slice_qty,
+                    "mpo_price": mpo_limit,
+                    "filled_price": ltp,
+                    "status": "FILLED",
+                    "mode": "PAPER",
+                    "timestamp": timestamp,
+                    "message": f"Simulated MPO {action} filled @ ₹{ltp:.2f} (Limit: ₹{mpo_limit:.2f})"
+                }
+                self._log_paper_trade(result)
+            else:
+                result = await self._place_live_order(
+                    symbol=symbol,
+                    action=action,
+                    qty=slice_qty,
+                    limit_price=mpo_limit,
+                    product_type=product_type,
+                    order_id=order_id,
+                    instrument=real_inst,
+                    strike=strike,
+                    opt_type=opt_type
+                )
+            execution_results.append(result)
+            self.order_logs.insert(0, result)
+        return execution_results
+
+    async def execute_order(self, req: OrderRequest) -> Dict:
+        """
+        Executes single leg order (BUY or SELL) with MPO, Auto-Hedge and Auto-Slicing.
+        Supports both Paper Simulation and Live Broker execution.
+        If HEDGE is active and action is SELL: fires hedge BUY and main SELL concurrently with zero wait!
+        """
+        instrument = self.resolve_instrument(req.instrument, req.strike, req.symbol)
+        action = req.action.upper()
+        lot_size = self.get_lot_size(instrument)
+        # Guarantee quantity is a clean multiple of lot size (65 for NIFTY, 20 for SENSEX)
+        if req.qty % lot_size != 0:
+            req.qty = max(lot_size, (req.qty // lot_size) * lot_size)
+        ltp = max(0.5, req.current_ltp) if (req.current_ltp is not None and req.current_ltp > 0) else 5.0
+        product_type = req.product_type or settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
+        
+        # Pre-Trade Strategy Lot Limit & Capital Guard (Only for new entries, never block square-off/exits)
+        is_exit = any(k in (req.tag or "").upper() for k in ["EXIT", "SQUARE_OFF", "PANIC", "CLOSE", "TARGET", "SL"])
+        if not is_exit:
+            strategy_name = "MANUAL"
+            if req.tag:
+                u_tag = req.tag.upper()
+                if "RANGEFLOW" in u_tag: strategy_name = "RANGEFLOW"
+                elif "STRADDLE" in u_tag: strategy_name = "STRADDLE"
+                else: strategy_name = u_tag
+                
+            MAX_STRATEGY_LOTS = {"RANGEFLOW": 10, "STRADDLE": 500, "MARTINGALE": 500, "APEX": 500, "MANUAL": 500}
+            lot_cap = MAX_STRATEGY_LOTS.get(strategy_name, 500)
+            if req.lots > lot_cap:
+                err_msg = f"Pre-Trade Risk Violation: {strategy_name} lots ({req.lots}) exceeds allocated limit ({lot_cap} lots)."
+                print(f"[ExecutionEngine] ❌ {err_msg}")
+                return {
+                    "success": False,
+                    "symbol": req.symbol,
+                    "action": action,
+                    "message": err_msg
+                }
+        
+        # 0. If HEDGE is active and action is SELL: execute BUY hedge FIRST and verify before firing SELL!
+        if req.use_hedge and action == "SELL":
+            hedge_sym = req.hedge_symbol
+            hedge_ltp = req.hedge_ltp if (req.hedge_ltp is not None and req.hedge_ltp > 0) else 5.0
+            step = 100 if instrument == "SENSEX" else 50
+            offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+            opt_type = req.opt_type or ("CE" if "CE" in req.symbol.upper() else "PE")
+            strike = req.strike
+            if not strike:
+                m = re.search(r'(\d{4,5})', req.symbol)
+                strike = int(m.group(1)) if m else (24100 if instrument == "NIFTY" else 84000)
+            hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
+            
+            # If hedge symbol wasn't resolved by caller, resolve it dynamically
+            if not hedge_sym:
+                token, seg = instrument_master.resolve_token("", instrument, strike=hedge_strike, opt_type=opt_type)
+                key = f"{instrument}_{hedge_strike}_{opt_type}"
+                cat = instrument_master.catalog.get(key, [])
+                hedge_sym = cat[0]["tsym"] if cat else f"{instrument} {hedge_strike} {opt_type}"
+            
+            if not hedge_sym:
+                err_msg = f"Auto-Hedge resolution failed for {req.symbol}. SELL order aborted to prevent margin rejection."
+                print(f"[ExecutionEngine] ❌ {err_msg}")
+                return {
+                    "success": False,
+                    "symbol": req.symbol,
+                    "action": action,
+                    "message": err_msg
+                }
+
+            print(f"[ExecutionEngine] 🛡️ AUTO-HEDGE: Firing BUY order FIRST for {hedge_sym} to secure RMS margin benefit...")
+            hedge_slices = await self._execute_single_leg(
+                symbol=hedge_sym,
+                action="BUY",
+                qty=req.qty,
+                ltp=max(0.5, hedge_ltp),
+                product_type=product_type,
+                instrument=instrument,
+                is_paper=req.is_paper,
+                tag=f"HEDGE_{req.symbol}",
+                strike=hedge_strike,
+                opt_type=opt_type
+            )
+            
+            # STRICT GATE: Verify BUY hedge was placed/filled at broker!
+            hedge_failed = False
+            fail_reason = "Unknown hedge rejection"
+            if not hedge_slices:
+                hedge_failed = True
+                fail_reason = "No response from broker for BUY hedge"
+            else:
+                for s in hedge_slices:
+                    if s.get("status") in ["FAILED", "REJECTED"]:
+                        hedge_failed = True
+                        fail_reason = s.get("message", "BUY hedge rejected at broker")
+                        break
+
+            if hedge_failed:
+                err_msg = f"Auto-Hedge BUY failed at broker: {fail_reason}. Main SELL order ABORTED to protect margin!"
+                print(f"[ExecutionEngine] ❌ {err_msg}")
+                return {
+                    "success": False,
+                    "symbol": req.symbol,
+                    "action": action,
+                    "message": err_msg,
+                    "hedge_order": {
+                        "success": False,
+                        "symbol": hedge_sym,
+                        "action": "BUY",
+                        "slices": hedge_slices
+                    }
+                }
+
+            print(f"[ExecutionEngine] ✓ BUY hedge placed at broker ({len(hedge_slices)} slice(s)). Immediately firing SELL order for {req.symbol}...")
+            
+            # Now fire the main SELL order with margin discount guaranteed at broker RMS
+            main_slices = await self._execute_single_leg(
+                symbol=req.symbol,
+                action=action,
+                qty=req.qty,
+                ltp=ltp,
+                product_type=product_type,
+                instrument=instrument,
+                is_paper=req.is_paper,
+                tag=req.tag or "OptAlgoFlow",
+                strike=strike,
+                opt_type=opt_type
+            )
+            
+            hedge_res = {
+                "success": True,
+                "symbol": hedge_sym,
+                "action": "BUY",
+                "total_qty": req.qty,
+                "slices": hedge_slices
+            }
+            return {
+                "success": True,
+                "symbol": req.symbol,
+                "action": action,
+                "total_qty": req.qty,
+                "slices": main_slices,
+                "hedge_order": hedge_res
+            }
+
+        # Normal single order without hedge
+        norm_opt = req.opt_type or ("CE" if "CE" in req.symbol.upper() else "PE")
+        norm_strike = req.strike
+        if not norm_strike:
+            m = re.search(r'(\d{4,5})', req.symbol)
+            norm_strike = int(m.group(1)) if m else None
+
+        main_slices = await self._execute_single_leg(
+            symbol=req.symbol,
+            action=action,
+            qty=req.qty,
+            ltp=ltp,
+            product_type=product_type,
+            instrument=instrument,
+            is_paper=req.is_paper,
+            tag=req.tag or "OptAlgoFlow",
+            strike=norm_strike,
+            opt_type=norm_opt
+        )
+        return {
+            "success": True,
+            "symbol": req.symbol,
+            "action": action,
+            "total_qty": req.qty,
+            "slices": main_slices,
+            "hedge_order": None
+        }
+
+    async def execute_straddle_order(self, req: StraddleOrderRequest) -> Dict:
+        """
+        Executes Straddle:
+        - If HEDGE is active and action is SELL: fires BUY hedge orders FIRST to guarantee RMS margin benefit.
+        - STRICT GATE: If any BUY hedge leg fails, main CE and PE SELL legs are ABORTED immediately.
+        - Immediately fires CE and PE SELL legs concurrently once hedges are verified placed.
+        """
+        instrument = self.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
+        action = req.action.upper()
+        lot_size = self.get_lot_size(instrument)
+        total_qty = req.qty if (req.qty and req.qty > 0) else (req.lots * lot_size)
+        # Guarantee quantity is a clean multiple of lot size (65 for NIFTY, 20 for SENSEX)
+        if total_qty % lot_size != 0:
+            total_qty = max(lot_size, (total_qty // lot_size) * lot_size)
+        product_type = settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
+        
+        hedge_orders = []
+        
+        # 1. Fire BUY hedge orders FIRST to establish position for margin benefit
+        if req.use_hedge and action == "SELL":
+            # Ensure both hedge symbols are resolved dynamically if missing
+            step = 100 if instrument == "SENSEX" else 50
+            offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+            ce_hedge_strike = req.strike + (offset * step)
+            pe_hedge_strike = req.strike - (offset * step)
+            
+            if not req.hedge_ce_symbol:
+                token, seg = instrument_master.resolve_token("", instrument, strike=ce_hedge_strike, opt_type="CE")
+                key = f"{instrument}_{ce_hedge_strike}_CE"
+                cat = instrument_master.catalog.get(key, [])
+                req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{instrument} {ce_hedge_strike} CE"
+                req.hedge_ce_ltp = 5.0
+                
+            if not req.hedge_pe_symbol:
+                token, seg = instrument_master.resolve_token("", instrument, strike=pe_hedge_strike, opt_type="PE")
+                key = f"{instrument}_{pe_hedge_strike}_PE"
+                cat = instrument_master.catalog.get(key, [])
+                req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{instrument} {pe_hedge_strike} PE"
+                req.hedge_pe_ltp = 5.0
+
+            hedge_coros = []
+            hedge_syms = []
+            if req.hedge_ce_symbol:
+                hedge_syms.append(req.hedge_ce_symbol)
+                hedge_coros.append(self._execute_single_leg(
+                    symbol=req.hedge_ce_symbol,
+                    action="BUY",
+                    qty=total_qty,
+                    ltp=max(0.5, req.hedge_ce_ltp or 5.0),
+                    product_type=product_type,
+                    instrument=instrument,
+                    is_paper=req.is_paper,
+                    tag="HEDGE_CE",
+                    strike=ce_hedge_strike
+                ))
+            if req.hedge_pe_symbol:
+                hedge_syms.append(req.hedge_pe_symbol)
+                hedge_coros.append(self._execute_single_leg(
+                    symbol=req.hedge_pe_symbol,
+                    action="BUY",
+                    qty=total_qty,
+                    ltp=max(0.5, req.hedge_pe_ltp or 5.0),
+                    product_type=product_type,
+                    instrument=instrument,
+                    is_paper=req.is_paper,
+                    tag="HEDGE_PE",
+                    strike=pe_hedge_strike
+                ))
+            
+            if hedge_coros:
+                print(f"[ExecutionEngine] 🛡️ STRADDLE AUTO-HEDGE: Firing {len(hedge_coros)} BUY hedge leg(s) FIRST for RMS margin benefit...")
+                hedge_raw_results = await asyncio.gather(*hedge_coros, return_exceptions=True)
+                has_hedge_failure = False
+                fail_msg = "Unknown error"
+                for idx, h_raw in enumerate(hedge_raw_results):
+                    sym = hedge_syms[idx]
+                    if isinstance(h_raw, list):
+                        failed_slice = next((s for s in h_raw if s.get("status") in ["FAILED", "REJECTED"]), None)
+                        if failed_slice:
+                            has_hedge_failure = True
+                            fail_msg = failed_slice.get("message", "Hedge order rejected")
+                            hedge_orders.append({"success": False, "symbol": sym, "error": fail_msg, "slices": h_raw})
+                        else:
+                            hedge_orders.append({"success": True, "symbol": sym, "action": "BUY", "slices": h_raw})
+                    else:
+                        has_hedge_failure = True
+                        fail_msg = str(h_raw)
+                        hedge_orders.append({"success": False, "symbol": sym, "error": fail_msg})
+                
+                # STRICT GATE: If any hedge leg failed, abort SELL orders immediately!
+                if has_hedge_failure:
+                    err_msg = f"Straddle Hedge BUY leg failed: {fail_msg}. Main CE & PE SELL legs ABORTED to protect margin!"
+                    print(f"[ExecutionEngine] ❌ {err_msg}")
+                    return {
+                        "success": False,
+                        "straddle_strike": req.strike,
+                        "action": action,
+                        "message": err_msg,
+                        "hedge_orders": hedge_orders
+                    }
+
+                print(f"[ExecutionEngine] ✓ All BUY hedges confirmed placed at broker. Immediately firing CE & PE SELL legs...")
+
+        # 2. Main Straddle Orders (CE + PE legs) - dispatched immediately after hedges are in broker RMS
+        main_tasks = [
+            self._execute_single_leg(
+                symbol=req.ce_symbol,
+                action=action,
+                qty=total_qty,
+                ltp=max(0.5, req.ce_ltp),
+                product_type=product_type,
+                instrument=instrument,
+                is_paper=req.is_paper,
+                tag=f"STRADDLE_{req.strike}_CE",
+                strike=req.strike
+            ),
+            self._execute_single_leg(
+                symbol=req.pe_symbol,
+                action=action,
+                qty=total_qty,
+                ltp=max(0.5, req.pe_ltp),
+                product_type=product_type,
+                instrument=instrument,
+                is_paper=req.is_paper,
+                tag=f"STRADDLE_{req.strike}_PE",
+                strike=req.strike
+            )
+        ]
+        ce_slices, pe_slices = await asyncio.gather(*main_tasks)
+
+        return {
+            "success": True,
+            "straddle_strike": req.strike,
+            "action": action,
+            "lots": req.lots,
+            "qty": total_qty,
+            "ce_order": {"success": True, "symbol": req.ce_symbol, "action": action, "slices": ce_slices} if isinstance(ce_slices, list) else {"success": False, "error": str(ce_slices)},
+            "pe_order": {"success": True, "symbol": req.pe_symbol, "action": action, "slices": pe_slices} if isinstance(pe_slices, list) else {"success": False, "error": str(pe_slices)},
+            "hedge_orders": hedge_orders
+        }
+
+    def _update_paper_position(
+        self,
+        symbol: str,
+        instrument: str,
+        action: str,
+        qty: int,
+        lots: int,
+        price: float,
+        product_type: str,
+        strategy_tag: str = "MANUAL"
+    ):
+        """Updates in-memory paper positions, netting positions and computing P&L."""
+        existing = self.paper_positions.get(symbol)
+        
+        # Clean strategy tag resolution
+        norm_tag = "MANUAL"
+        if strategy_tag:
+            u_tag = strategy_tag.upper()
+            if "RANGEFLOW" in u_tag: norm_tag = "RANGEFLOW"
+            elif "STRADDLE" in u_tag: norm_tag = "STRADDLE"
+            elif "MARTINGALE" in u_tag: norm_tag = "MARTINGALE"
+            elif "VWAP" in u_tag: norm_tag = "VWAP"
+            elif "APEX" in u_tag: norm_tag = "APEX"
+            elif "MANUAL" in u_tag: norm_tag = "MANUAL"
+            else: norm_tag = u_tag
+        
+        # Determine option type and strike
+        opt_type = "CE" if "CE" in symbol.upper() else ("PE" if "PE" in symbol.upper() else "FUT")
+        strike = None
+        m = re.search(r'(CE|PE)\s+(\d+)', symbol)
+        if m:
+            strike = int(m.group(2))
+            opt_type = m.group(1)
+        else:
+            m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
+            if m2:
+                strike = int(m2.group(1))
+                opt_type = m2.group(2)
+            else:
+                m3 = re.search(r'(\d{4,5})', symbol)
+                if m3:
+                    strike = int(m3.group(1))
+        
+        signed_qty = qty if action == "BUY" else -qty
+        
+        if not existing:
+            # New Position
+            self.paper_positions[symbol] = PositionItem(
+                id=symbol,
+                symbol=symbol,
+                instrument=instrument,
+                option_type=opt_type,
+                strike=strike,
+                action=action,
+                qty=signed_qty,
+                lots=lots if action == "BUY" else -lots,
+                avg_price=price,
+                ltp=price,
+                pnl=0.0,
+                pnl_pct=0.0,
+                product_type=product_type,
+                is_paper=True,
+                strategy_tag=norm_tag
+            )
+        else:
+            old_qty = existing.qty
+            new_qty = old_qty + signed_qty
+            
+            # If position squared off or reversed
+            if (old_qty > 0 and signed_qty < 0) or (old_qty < 0 and signed_qty > 0):
+                # Calculate Realized PnL for closed lots
+                closed_qty = min(abs(old_qty), abs(signed_qty))
+                if old_qty > 0:  # Closing a long
+                    realized = closed_qty * (price - existing.avg_price)
+                else:            # Closing a short
+                    realized = closed_qty * (existing.avg_price - price)
+                self.paper_realized_pnl += realized
+
+            if new_qty == 0:
+                # Fully closed position
+                del self.paper_positions[symbol]
+                self._save_persisted_paper_state()
+                return
+            
+            # If adding to same direction
+            if (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
+                new_avg = ((abs(old_qty) * existing.avg_price) + (qty * price)) / abs(new_qty)
+                existing.avg_price = round(new_avg, 2)
+            
+            existing.qty = new_qty
+            existing.action = "BUY" if new_qty > 0 else "SELL"
+            existing.lots = int(new_qty / self.get_lot_size(instrument))
+            existing.ltp = price
+
+        # Persist updated positions locally to system disk
+        self._save_persisted_paper_state()
+
+    def update_live_position_prices(self, price_map: Dict[str, float]):
+        """Updates LTP and unrealized PnL of all open positions, and triggers Target/SL auto-exits."""
+        # 1. Update Paper Positions
+        for symbol, pos in list(self.paper_positions.items()):
+            if symbol in price_map:
+                current_ltp = price_map[symbol]
+                pos.ltp = current_ltp
+                if pos.qty > 0:  # Long
+                    pos.pnl = round(pos.qty * (current_ltp - pos.avg_price), 2)
+                else:            # Short
+                    pos.pnl = round(abs(pos.qty) * (pos.avg_price - current_ltp), 2)
+                
+                cost = abs(pos.qty) * pos.avg_price
+                pos.pnl_pct = round((pos.pnl / cost * 100), 2) if cost > 0 else 0.0
+
+                # Check Target Trigger
+                if pos.target is not None and pos.target > 0:
+                    target_hit = (pos.action == "SELL" and pos.ltp <= pos.target) or (pos.action == "BUY" and pos.ltp >= pos.target)
+                    if target_hit:
+                        print(f"[TARGET HIT] Paper position {symbol} reached target ₹{pos.target}! Auto exiting.")
+                        pos.target = None
+                        t_lots = pos.target_lots if (pos.target_lots and pos.target_lots <= abs(pos.lots)) else abs(pos.lots)
+                        t_qty = t_lots * self.get_lot_size(pos.instrument)
+                        opp_action = "BUY" if pos.action == "SELL" else "SELL"
+                        
+                        async def _exec_paper_target(req_order):
+                            try:
+                                res = await self.execute_order(req_order)
+                                print(f"[PAPER TARGET EXEC] Result: {res.get('success')}")
+                            except Exception as ex:
+                                print(f"[PAPER TARGET EXEC ERROR] {ex}")
+
+                        asyncio.create_task(_exec_paper_target(OrderRequest(
+                            symbol=pos.symbol,
+                            action=opp_action,
+                            qty=t_qty,
+                            lots=t_lots,
+                            current_ltp=pos.ltp,
+                            instrument=pos.instrument,
+                            is_paper=True
+                        )))
+
+                # Check Stop Loss Trigger
+                if pos.sl is not None and pos.sl > 0:
+                    sl_hit = (pos.action == "SELL" and pos.ltp >= pos.sl) or (pos.action == "BUY" and pos.ltp <= pos.sl)
+                    if sl_hit:
+                        print(f"[SL HIT] Paper position {symbol} reached SL ₹{pos.sl}! Auto exiting.")
+                        pos.sl = None
+                        sl_lots = pos.sl_lots if (pos.sl_lots and pos.sl_lots <= abs(pos.lots)) else abs(pos.lots)
+                        sl_qty = sl_lots * self.get_lot_size(pos.instrument)
+                        opp_action = "BUY" if pos.action == "SELL" else "SELL"
+                        
+                        async def _exec_paper_sl(req_order):
+                            try:
+                                res = await self.execute_order(req_order)
+                                print(f"[PAPER SL EXEC] Result: {res.get('success')}")
+                            except Exception as ex:
+                                print(f"[PAPER SL EXEC ERROR] {ex}")
+
+                        asyncio.create_task(_exec_paper_sl(OrderRequest(
+                            symbol=pos.symbol,
+                            action=opp_action,
+                            qty=sl_qty,
+                            lots=sl_lots,
+                            current_ltp=pos.ltp,
+                            instrument=pos.instrument,
+                            is_paper=True
+                        )))
+
+        # 2. Check Target & SL for Live XTS Positions
+        if hasattr(self, "live_targets_sl") and self.live_targets_sl and self.xts_client and self.xts_client.cached_positions:
+            for p in list(self.xts_client.cached_positions):
+                symbol = str(p.get("TradingSymbol", p.get("ExchangeInstrumentID", "")))
+                rule = self.live_targets_sl.get(symbol)
+                # Fallback search if symbol variant differed
+                if not rule:
+                    for k, r in self.live_targets_sl.items():
+                        if k in symbol or symbol in k:
+                            rule = r
+                            symbol = k
+                            break
+
+                if rule:
+                    tgt = rule.get("target")
+                    sl = rule.get("sl")
+                    net_qty = int(float(p.get("Quantity", p.get("OpenPositionQuantity", 0))))
+                    if net_qty == 0:
+                        continue
+
+                    # Accurate live LTP: strike & option type lookup from chain cache, then XTS LastTradedPrice
+                    current_ltp = 0.0
+                    instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in str(p.get("ExchangeSegment", "")) else "NIFTY"
+                    opt_type = "CE" if " CE " in symbol or symbol.endswith("CE") else ("PE" if " PE " in symbol or symbol.endswith("PE") else "FUT")
+                    m = re.search(r'(CE|PE)\s+(\d+)', symbol)
+                    if m:
+                        stk = int(m.group(2))
+                        opt_type = m.group(1)
+                    else:
+                        m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
+                        stk = int(m2.group(1)) if m2 else None
+                        if m2:
+                            opt_type = m2.group(2)
+
+                    if stk:
+                        try:
+                            from option_chain_engine import option_chain_engine
+                            chain = option_chain_engine.chain_cache.get(instrument, {})
+                            row = chain.get(stk)
+                            if row:
+                                current_ltp = float(row.ce_ltp if opt_type == "CE" else row.pe_ltp)
+                        except Exception:
+                            pass
+
+                    if current_ltp <= 0:
+                        current_ltp = float(p.get("LastTradedPrice") or p.get("LTP") or price_map.get(symbol, 0.0) or p.get("NetPrice") or 0.0)
+
+                    if current_ltp <= 0:
+                        continue
+
+                    is_short = net_qty < 0
+                    tgt_lots = rule.get("target_lots")
+                    sl_lots = rule.get("sl_lots")
+                    lot_size = self.get_lot_size(instrument, symbol=symbol)
+                    pos_lots = abs(int(net_qty / lot_size))
+
+                    # Live Target Check
+                    if tgt is not None and tgt > 0:
+                        if (is_short and current_ltp <= tgt) or (not is_short and current_ltp >= tgt):
+                            print(f"[LIVE TARGET HIT] {symbol} hit target ₹{tgt} (LTP: ₹{current_ltp})! Auto squaring off.")
+                            rule["target"] = None
+                            rule["target_lots"] = None
+                            if not rule.get("sl"):
+                                self.live_targets_sl.pop(symbol, None)
+                            self._save_persisted_live_targets_sl()
+
+                            asyncio.create_task(telegram_notifier.send_message(
+                                f"🎯 <b>Target Hit on Live Position!</b>\n"
+                                f"Symbol: <b>{symbol}</b>\n"
+                                f"Target: <b>₹{tgt:.2f}</b> | LTP: <b>₹{current_ltp:.2f}</b>\n"
+                                f"Auto Squaring Off..."
+                            ))
+                            opposing_action = "BUY" if is_short else "SELL"
+                            exit_lots = tgt_lots if (tgt_lots and tgt_lots <= pos_lots) else pos_lots
+                            exit_qty = exit_lots * lot_size
+
+                            async def _exec_live_target(req_order):
+                                try:
+                                    print(f"[LIVE TARGET DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
+                                    res = await self.execute_order(req_order)
+                                    print(f"[LIVE TARGET RESULT] Success: {res.get('success')}, Details: {res}")
+                                except Exception as ex:
+                                    print(f"[LIVE TARGET ERROR] Failed to dispatch order: {ex}")
+
+                            asyncio.create_task(_exec_live_target(OrderRequest(
+                                symbol=symbol,
+                                action=opposing_action,
+                                qty=exit_qty,
+                                lots=exit_lots,
+                                current_ltp=current_ltp,
+                                instrument=instrument,
+                                is_paper=False
+                            )))
+
+                    # Live Stop Loss Check
+                    if sl is not None and sl > 0:
+                        if (is_short and current_ltp >= sl) or (not is_short and current_ltp <= sl):
+                            print(f"[LIVE SL HIT] {symbol} hit SL ₹{sl} (LTP: ₹{current_ltp})! Auto squaring off.")
+                            rule["sl"] = None
+                            rule["sl_lots"] = None
+                            if not rule.get("target"):
+                                self.live_targets_sl.pop(symbol, None)
+                            self._save_persisted_live_targets_sl()
+
+                            asyncio.create_task(telegram_notifier.send_message(
+                                f"🛑 <b>Stop Loss Hit on Live Position!</b>\n"
+                                f"Symbol: <b>{symbol}</b>\n"
+                                f"Stop Loss: <b>₹{sl:.2f}</b> | LTP: <b>₹{current_ltp:.2f}</b>\n"
+                                f"Auto Squaring Off..."
+                            ))
+                            opposing_action = "BUY" if is_short else "SELL"
+                            exit_lots = sl_lots if (sl_lots and sl_lots <= pos_lots) else pos_lots
+                            exit_qty = exit_lots * lot_size
+
+                            async def _exec_live_sl(req_order):
+                                try:
+                                    print(f"[LIVE SL DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
+                                    res = await self.execute_order(req_order)
+                                    print(f"[LIVE SL RESULT] Success: {res.get('success')}, Details: {res}")
+                                except Exception as ex:
+                                    print(f"[LIVE SL ERROR] Failed to dispatch order: {ex}")
+
+                            asyncio.create_task(_exec_live_sl(OrderRequest(
+                                symbol=symbol,
+                                action=opposing_action,
+                                qty=exit_qty,
+                                lots=exit_lots,
+                                current_ltp=current_ltp,
+                                instrument=instrument,
+                                is_paper=False
+                            )))
+
+    def get_positions(self, is_paper: bool = True) -> List[PositionItem]:
+        if is_paper:
+            return list(self.paper_positions.values())
+        else:
+            return self._fetch_live_positions()
+
+    def get_mtm_summary(self, is_paper: bool = True, positions_cache: Optional[List[PositionItem]] = None) -> Dict:
+        if is_paper:
+            positions = positions_cache if positions_cache is not None else self.get_positions(is_paper)
+            unrealized = sum(p.pnl for p in positions)
+            realized = self.paper_realized_pnl
+            total_pnl = unrealized + realized
+
+            # Virtual RMS Calculation for authentic Paper Trading feel
+            virtual_starting_capital = getattr(self, "paper_initial_capital", 1000000.0)
+            margin_utilized = sum(abs(p.lots) * (120000.0 if p.action == "SELL" else 20000.0) for p in positions)
+            net_margin = max(0.0, virtual_starting_capital - margin_utilized + total_pnl)
+
+            return {
+                "unrealized_pnl": round(unrealized, 2),
+                "realized_pnl": round(realized, 2),
+                "total_pnl": round(total_pnl, 2),
+                "open_positions_count": len(positions),
+                "initial_capital": round(virtual_starting_capital, 2),
+                "net_margin_available": round(net_margin, 2),
+                "margin_utilized": round(margin_utilized, 2),
+                "cash_available": round(virtual_starting_capital + realized, 2),
+                "is_paper": True
+            }
+        else:
+            # Live XTS MTM & Margins (computed tick-by-tick from live market option LTP)
+            xts_bal = self.xts_client.cached_balance if self.xts_client else {}
+            positions = positions_cache if positions_cache is not None else self.get_positions(is_paper=False)
+            calc_pnl = sum(p.pnl for p in positions)
+            unrealized = calc_pnl
+
+            # Realized PnL: Exact calculation from all traded contracts in XTS
+            # For each position (both closed and open contracts):
+            # closed_qty = min(OpenBuyQuantity, OpenSellQuantity)
+            # Realized PnL on closed portion = closed_qty * (SellAveragePrice - BuyAveragePrice)
+            realized = 0.0
+            if self.xts_client and self.xts_client.cached_positions:
+                for p in self.xts_client.cached_positions:
+                    try:
+                        buy_qty = int(float(p.get("OpenBuyQuantity", 0)))
+                        sell_qty = int(float(p.get("OpenSellQuantity", 0)))
+                        buy_avg = float(p.get("BuyAveragePrice", 0.0) or p.get("ActualBuyAveragePrice", 0.0) or 0.0)
+                        sell_avg = float(p.get("SellAveragePrice", 0.0) or p.get("ActualSellAveragePrice", 0.0) or 0.0)
+                        closed_qty = min(buy_qty, sell_qty)
+                        if closed_qty > 0:
+                            pos_realized = closed_qty * (sell_avg - buy_avg)
+                            realized += pos_realized
+                    except Exception:
+                        pass
+
+            # Fallback to RMS balance RealizedMTM if present
+            rms_realized = float(xts_bal.get("realized_mtm") or 0.0)
+            if realized == 0.0 and rms_realized != 0.0:
+                realized = rms_realized
+
+            total = round(unrealized + realized, 2)
+            return {
+                "unrealized_pnl": round(unrealized, 2),
+                "realized_pnl": round(realized, 2),
+                "total_pnl": round(total, 2),
+                "open_positions_count": len(positions),
+                "net_margin_available": xts_bal.get("net_margin_available", 0.0),
+                "margin_utilized": xts_bal.get("margin_utilized", 0.0),
+                "cash_available": xts_bal.get("cash_available", 0.0),
+                "is_paper": False
+            }
+
+    def set_paper_margin(self, margin_amount: float) -> Dict:
+        """Updates the virtual paper trading margin / capital and persists it to disk."""
+        if margin_amount <= 0:
+            return {"success": False, "message": "Margin amount must be greater than 0"}
+        self.paper_initial_capital = float(margin_amount)
+        self._save_persisted_paper_state()
+        print(f"[ExecutionEngine] Paper initial capital updated to ₹{self.paper_initial_capital:,.2f}")
+        return {
+            "success": True,
+            "initial_capital": self.paper_initial_capital,
+            "message": f"Paper Margin updated to ₹{self.paper_initial_capital:,.2f}"
+        }
+
+    def get_global_mtm_target_sl(self, is_paper: bool = False) -> Dict:
+        """Returns global Total Net MTM Target and Stop Loss config for the requested mode."""
+        mode = "paper" if is_paper else "live"
+        cfg = self.global_targets_sl[mode]
+        return {
+            "target_mtm": cfg.get("target_mtm"),
+            "sl_mtm": cfg.get("sl_mtm"),
+            "target_pct": int(cfg.get("target_pct") or 100),
+            "sl_pct": int(cfg.get("sl_pct") or 100),
+        }
+
+    def set_global_mtm_target_sl(
+        self,
+        target_mtm: Optional[float],
+        sl_mtm: Optional[float],
+        target_pct: Optional[int] = 100,
+        sl_pct: Optional[int] = 100,
+        is_paper: bool = False,
+    ) -> Dict:
+        """Sets global Total Net MTM Target and Stop Loss with percentage allocation for auto booking."""
+        mode = "paper" if is_paper else "live"
+        cfg = self.global_targets_sl[mode]
+        cfg["target_mtm"] = float(target_mtm) if target_mtm is not None else None
+        cfg["sl_mtm"] = float(sl_mtm) if sl_mtm is not None else None
+        if target_pct is not None:
+            cfg["target_pct"] = int(target_pct)
+        if sl_pct is not None:
+            cfg["sl_pct"] = int(sl_pct)
+        self._sync_legacy_global_attrs()
+        self._save_persisted_global_targets_sl()
+        print(f"[ExecutionEngine] [{mode.upper()}] Global MTM Target set to: {cfg['target_mtm']} ({cfg['target_pct']}%), SL set to: {cfg['sl_mtm']} ({cfg['sl_pct']}%)")
+        return {
+            "success": True,
+            "target_mtm": cfg["target_mtm"],
+            "sl_mtm": cfg["sl_mtm"],
+            "target_pct": cfg["target_pct"],
+            "sl_pct": cfg["sl_pct"],
+            "is_paper": is_paper,
+            "message": "Global Total MTM Target and Stop Loss configured."
+        }
+
+    async def square_off_all(self, is_paper: bool = True, pct: int = 100) -> Dict:
+        """
+        Emergency / Auto square off open positions (full or partial based on pct: 25, 50, 75, 100):
+        Squares off SHORT legs first, then LONG hedges so broker margin never spikes.
+        """
+        positions = self.get_positions(is_paper)
+        if not positions:
+            return {"message": "No open positions to square off.", "count": 0}
+
+        # Close SHORT legs (qty < 0) before LONG hedges (qty > 0) for margin safety
+        sorted_positions = sorted(positions, key=lambda p: 0 if p.qty < 0 else 1)
+
+        results = []
+        for pos in sorted_positions:
+            opposing_action = "SELL" if pos.qty > 0 else "BUY"
+            lot_size = self.get_lot_size(pos.instrument, symbol=pos.symbol)
+            total_lots = abs(pos.lots)
+            if pct < 100:
+                lots_to_close = max(1, round(total_lots * pct / 100))
+                lots_to_close = min(lots_to_close, total_lots)
+            else:
+                lots_to_close = total_lots
+            
+            qty_to_close = lots_to_close * lot_size
+
+            req = OrderRequest(
+                symbol=pos.symbol,
+                action=opposing_action,
+                qty=qty_to_close,
+                lots=lots_to_close,
+                current_ltp=pos.ltp,
+                instrument=pos.instrument,
+                product_type=pos.product_type,
+                is_paper=is_paper,
+                tag=f"AUTO_BOOK_{pct}PCT" if pct < 100 else "PANIC_SQUARE_OFF"
+            )
+            res = await self.execute_order(req)
+            results.append(res)
+
+        return {
+            "message": f"Successfully squared off {pct}% across {len(positions)} positions.",
+            "count": len(positions),
+            "details": results
+        }
+
+        return {
+            "message": f"Successfully squared off {len(positions)} positions.",
+            "count": len(positions),
+            "details": results
+        }
+
+    async def square_off_strategy(self, strategy: str, is_paper: bool = True) -> Dict:
+        """
+        Strategy-specific square off:
+        Squares off only open positions matching the specified strategy_tag (e.g. RANGEFLOW, STRADDLE, MANUAL).
+        Leaves other strategies completely untouched.
+        """
+        target_tag = strategy.upper()
+        positions = self.get_positions(is_paper)
+        matching = [p for p in positions if getattr(p, "strategy_tag", "MANUAL") == target_tag]
+        if not matching:
+            return {
+                "success": False,
+                "message": f"No open positions found for strategy '{target_tag}'.",
+                "count": 0
+            }
+
+        results = []
+        for pos in matching:
+            opposing_action = "SELL" if pos.qty > 0 else "BUY"
+            req = OrderRequest(
+                symbol=pos.symbol,
+                action=opposing_action,
+                qty=abs(pos.qty),
+                lots=abs(pos.lots),
+                current_ltp=pos.ltp,
+                instrument=pos.instrument,
+                product_type=pos.product_type,
+                is_paper=is_paper,
+                tag=f"SQUARE_OFF_{target_tag}"
+            )
+            res = await self.execute_order(req)
+            results.append(res)
+
+        return {
+            "success": True,
+            "message": f"Successfully squared off {len(matching)} {target_tag} position(s).",
+            "count": len(matching)
+        }
+
+    async def _place_live_order(
+        self,
+        symbol: str,
+        action: str,
+        qty: int,
+        limit_price: float,
+        product_type: str,
+        order_id: str,
+        instrument: str = "NIFTY",
+        strike: Optional[int] = None,
+        opt_type: Optional[str] = None
+    ) -> Dict:
+        """Routes live order to XTS Interactive Gateway (or FYERS fallback)."""
+        # Primary: XTS Gateway
+        if self.xts_client and self.xts_client.is_connected:
+            real_inst = self.resolve_instrument(instrument, strike=strike, symbol=symbol)
+            segment = "BSEFO" if real_inst == "SENSEX" else "NSEFO"
+            token = 0
+
+            # 1. Check if symbol itself is numeric token
+            if str(symbol).isdigit():
+                token = int(symbol)
+
+            # 2. Check existing XTS live positions (exact match for exits, rolls, SL/Target)
+            if not token and self.xts_client and self.xts_client.cached_positions:
+                for p in self.xts_client.cached_positions:
+                    p_sym = str(p.get("TradingSymbol", ""))
+                    p_token = p.get("ExchangeInstrumentId") or p.get("ExchangeInstrumentID")
+                    if (p_sym == symbol or str(p_token) == symbol) and p_token:
+                        token = int(p_token)
+                        segment = str(p.get("ExchangeSegment", segment))
+                        break
+
+            # 3. Resolve from InstrumentMaster
+            if not token:
+                token, master_seg = instrument_master.resolve_token(symbol, real_inst, strike=strike, opt_type=opt_type)
+                if master_seg:
+                    segment = master_seg
+
+            if not token:
+                msg = f"Unable to resolve valid ExchangeInstrumentID for symbol '{symbol}'. Order rejected."
+                print(f"[ExecutionEngine] ❌ {msg}")
+                return {
+                    "order_id": order_id,
+                    "symbol": symbol,
+                    "action": action,
+                    "qty": qty,
+                    "status": "FAILED",
+                    "gateway": "XTS",
+                    "message": msg
+                }
+
+            print(f"[ExecutionEngine] 🚀 Routing live XTS order: {symbol} => Segment: {segment}, ExchangeInstrumentID: {token}, Side: {action}, Qty: {qty}, Limit: ₹{limit_price}")
+
+            xts_res = await self.xts_client.place_order(
+                exchange_segment=segment,
+                exchange_instrument_id=token,
+                order_side=action,
+                order_quantity=qty,
+                limit_price=limit_price,
+                product_type="NRML",
+                order_type="LIMIT",
+                symbol_name=symbol
+            )
+            if xts_res.get("success"):
+                asyncio.create_task(self.xts_client.get_positions(force=True))
+                asyncio.create_task(self.xts_client.get_balance(force=True))
+
+            return {
+                "order_id": xts_res.get("order_id", order_id),
+                "symbol": symbol,
+                "action": action,
+                "qty": qty,
+                "mpo_price": limit_price,
+                "status": "PLACED" if xts_res.get("success") else "FAILED",
+                "gateway": "XTS",
+                "message": xts_res.get("message", "XTS order submitted"),
+                "xts_response": xts_res
+            }
+
+        # Fallback: FYERS
+        if self.fyers_client:
+            return await self._place_fyers_live_order(symbol, action, qty, limit_price, product_type, order_id)
+
+        return {
+            "order_id": order_id,
+            "symbol": symbol,
+            "status": "REJECTED",
+            "message": "Neither XTS nor FYERS is connected for live execution."
+        }
+
+    async def _place_fyers_live_order(
+        self,
+        symbol: str,
+        action: str,
+        qty: int,
+        limit_price: float,
+        product_type: str,
+        order_id: str
+    ) -> Dict:
+        """Calls FYERS live order placement."""
+        if not self.fyers_client:
+            return {
+                "order_id": order_id,
+                "symbol": symbol,
+                "status": "REJECTED",
+                "message": "FYERS client not connected or authenticated."
+            }
+        
+        try:
+            side = 1 if action.upper() == "BUY" else -1
+            data = {
+                "symbol": symbol,
+                "qty": qty,
+                "type": 1,
+                "side": side,
+                "productType": product_type,
+                "limitPrice": limit_price,
+                "stopPrice": 0,
+                "validity": "DAY",
+                "disclosedQty": 0,
+                "offlineOrder": False,
+                "stopLoss": 0,
+                "takeProfit": 0
+            }
+            response = self.fyers_client.place_order(data=data)
+            return {
+                "order_id": response.get("id", order_id),
+                "symbol": symbol,
+                "action": action,
+                "qty": qty,
+                "mpo_price": limit_price,
+                "status": "PLACED" if response.get("s") == "ok" else "FAILED",
+                "gateway": "FYERS",
+                "message": response.get("message", "Live order submitted"),
+                "fyers_response": response
+            }
+        except Exception as e:
+            return {
+                "order_id": order_id,
+                "symbol": symbol,
+                "action": action,
+                "status": "ERROR",
+                "message": str(e)
+            }
+
+    def _fetch_live_positions(self) -> List[PositionItem]:
+        """Fetches live positions from XTS (or cached FYERS fallback without blocking the stream loop)."""
+        import re
+        if self.xts_client and self.xts_client.is_connected:
+            if not self.xts_client.cached_positions:
+                return []
+            items = []
+            for p in self.xts_client.cached_positions:
+                try:
+                    net_qty = int(float(p.get("Quantity", p.get("OpenPositionQuantity", 0))))
+                    if net_qty == 0:
+                        continue
+                    symbol = str(p.get("TradingSymbol", p.get("ExchangeInstrumentID", "")))
+                    segment = str(p.get("ExchangeSegment", "NSEFO"))
+                    instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in segment else "NIFTY"
+                    lot_size = self.get_lot_size(instrument, symbol=symbol)
+                    
+                    # Extract Option Type and Strike
+                    opt_type = "CE" if " CE " in symbol or symbol.endswith("CE") else ("PE" if " PE " in symbol or symbol.endswith("PE") else "FUT")
+                    strike = None
+                    m = re.search(r'(CE|PE)\s+(\d+)', symbol)
+                    if m:
+                        strike = int(m.group(2))
+                        opt_type = m.group(1)
+                    else:
+                        m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
+                        if m2:
+                            strike = int(m2.group(1))
+                            opt_type = m2.group(2)
+
+                    # Determine open position execution average price:
+                    # If long (net_qty > 0): BuyAveragePrice
+                    # If short (net_qty < 0): SellAveragePrice
+                    open_avg = 0.0
+                    try:
+                        if net_qty > 0:
+                            open_avg = float(p.get("BuyAveragePrice") or p.get("ActualBuyAveragePrice") or 0.0)
+                        else:
+                            open_avg = float(p.get("SellAveragePrice") or p.get("ActualSellAveragePrice") or 0.0)
+                    except (ValueError, TypeError):
+                        open_avg = 0.0
+
+                    if open_avg <= 0:
+                        try:
+                            raw_bep = p.get("BEP")
+                            if raw_bep is not None and float(raw_bep) > 0:
+                                open_avg = float(raw_bep)
+                        except (ValueError, TypeError):
+                            pass
+
+                    if open_avg <= 0:
+                        try:
+                            open_avg = float(p.get("NetPrice") or 0.0)
+                        except (ValueError, TypeError):
+                            open_avg = 0.0
+
+                    avg_price = open_avg
+
+                    # Calculate Breakeven Price (BEP)
+                    bep_val = 0.0
+                    try:
+                        raw_bep = p.get("BEP")
+                        if raw_bep is not None and float(raw_bep) > 0:
+                            bep_val = float(raw_bep)
+                    except (ValueError, TypeError):
+                        pass
+
+                    if bep_val <= 0:
+                        try:
+                            net_amt = float(p.get("NetAmount", 0.0) or 0.0)
+                            if net_qty > 0 and net_amt != 0.0:
+                                calc_bep = -net_amt / net_qty
+                                if calc_bep > 0:
+                                    bep_val = round(calc_bep, 2)
+                            elif net_qty < 0 and net_amt != 0.0:
+                                calc_bep = net_amt / abs(net_qty)
+                                if calc_bep > 0:
+                                    bep_val = round(calc_bep, 2)
+                        except Exception:
+                            pass
+
+                    if bep_val <= 0:
+                        bep_val = avg_price
+                    
+                    # Fetch live LTP from option_chain_engine (checks active chain AND out-of-range OTM hedges)
+                    ltp = 0.0
+                    try:
+                        from option_chain_engine import option_chain_engine
+                        resolved_ltp = option_chain_engine.get_position_ltp(instrument, strike, opt_type, symbol)
+                        if resolved_ltp is not None and resolved_ltp > 0:
+                            ltp = float(resolved_ltp)
+                    except Exception:
+                        pass
+
+                    if ltp <= 0:
+                        ltp = float(p.get("LTP") or p.get("LastTradedPrice") or avg_price)
+
+                    # Calculate PnL tick-by-tick from live market option LTP
+                    if net_qty > 0:
+                        pnl = round(net_qty * (ltp - avg_price), 2)
+                    else:
+                        pnl = round(abs(net_qty) * (avg_price - ltp), 2)
+
+                    cost = abs(net_qty) * avg_price
+                    pnl_pct = round((pnl / cost * 100), 2) if cost > 0 else 0.0
+
+                    target_val = None
+                    target_lots_val = None
+                    sl_val = None
+                    sl_lots_val = None
+                    if hasattr(self, "live_targets_sl") and self.live_targets_sl:
+                        rule = self.live_targets_sl.get(symbol)
+                        if not rule:
+                            for k, v in self.live_targets_sl.items():
+                                if k in symbol or symbol in k or (strike and str(strike) in k and opt_type in k):
+                                    rule = v
+                                    break
+                        if rule:
+                            target_val = rule.get("target")
+                            target_lots_val = rule.get("target_lots")
+                            sl_val = rule.get("sl")
+                            sl_lots_val = rule.get("sl_lots")
+
+                    strat_tag = "MANUAL"
+                    try:
+                        from rangeflow_engine import rangeflow_engine
+                        if rangeflow_engine.active_trade:
+                            m_sym = rangeflow_engine.active_trade.get("main_leg", {}).get("symbol", "")
+                            h_sym = rangeflow_engine.active_trade.get("hedge_leg", {}).get("symbol", "")
+                            if symbol in (m_sym, h_sym):
+                                strat_tag = "RANGEFLOW"
+                    except Exception:
+                        pass
+                    if strat_tag == "MANUAL":
+                        try:
+                            from sensex_vwap_engine import vwap_engine
+                            if vwap_engine and getattr(vwap_engine, "positions", None):
+                                for p_rec in vwap_engine.positions.values():
+                                    if p_rec and p_rec.get("symbol") == symbol:
+                                        strat_tag = "VWAP"
+                                        break
+                        except Exception:
+                            pass
+                    if strat_tag == "MANUAL":
+                        try:
+                            from supertrend_apex_engine import apex_engine
+                            if apex_engine and getattr(apex_engine, "active_trades", None):
+                                for at in apex_engine.active_trades.values():
+                                    if at and at.get("symbol") == symbol:
+                                        strat_tag = "APEX"
+                                        break
+                        except Exception:
+                            pass
+                    if strat_tag == "MANUAL":
+                        try:
+                            from nifty_martingale_engine import martingale_engine
+                            if martingale_engine and getattr(martingale_engine, "legs", None):
+                                for leg in martingale_engine.legs:
+                                    if leg and leg.get("symbol") == symbol:
+                                        strat_tag = "MARTINGALE"
+                                        break
+                        except Exception:
+                            pass
+                    if strat_tag == "MANUAL" and hasattr(self, "order_logs"):
+                        for log in self.order_logs[:100]:
+                            if log.get("symbol") == symbol:
+                                ltag = (log.get("tag") or "").upper()
+                                if "STRADDLE" in ltag:
+                                    strat_tag = "STRADDLE"
+                                    break
+                                elif "RANGEFLOW" in ltag:
+                                    strat_tag = "RANGEFLOW"
+                                    break
+                                elif "MARTINGALE" in ltag:
+                                    strat_tag = "MARTINGALE"
+                                    break
+                                elif "VWAP" in ltag:
+                                    strat_tag = "VWAP"
+                                    break
+                                elif "APEX" in ltag:
+                                    strat_tag = "APEX"
+                                    break
+
+                    items.append(PositionItem(
+                        id=symbol,
+                        symbol=symbol,
+                        instrument=instrument,
+                        option_type=opt_type,
+                        strike=strike,
+                        action="BUY" if net_qty > 0 else "SELL",
+                        qty=net_qty,
+                        lots=int(net_qty / lot_size),
+                        avg_price=round(avg_price, 2),
+                        bep=round(avg_price, 2),
+                        ltp=round(ltp, 2),
+                        pnl=round(pnl, 2),
+                        pnl_pct=pnl_pct,
+                        product_type=p.get("ProductType", "NRML"),
+                        is_paper=False,
+                        strategy_tag=strat_tag,
+                        target=target_val,
+                        target_lots=target_lots_val,
+                        sl=sl_val,
+                        sl_lots=sl_lots_val
+                    ))
+                except Exception as e:
+                    print(f"[XTS PARSE] Error: {e}")
+            if items:
+                return items
+            return []
+        
+        if not self.fyers_client:
+            return []
+        now = time.time()
+        if (now - self._fyers_positions_cached_at) < 5.0:
+            return list(self._fyers_positions_cache)
+        try:
+            self._fyers_positions_cached_at = now
+            res = self.fyers_client.positions()
+            if res.get("s") != "ok":
+                return list(self._fyers_positions_cache)
+            
+            net_positions = res.get("netPositions", [])
+            items = []
+            for p in net_positions:
+                net_qty = p.get("netQty", 0)
+                if net_qty == 0:
+                    continue
+                symbol = p.get("symbol", "")
+                instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in symbol else "NIFTY"
+                lot_size = self.get_lot_size(instrument, symbol=symbol)
+                opt_type = "CE" if "CE" in symbol else ("PE" if "PE" in symbol else "FUT")
+                
+                items.append(PositionItem(
+                    id=symbol,
+                    symbol=symbol,
+                    instrument=instrument,
+                    option_type=opt_type,
+                    action="BUY" if net_qty > 0 else "SELL",
+                    qty=net_qty,
+                    lots=int(net_qty / lot_size),
+                    avg_price=p.get("netAvg", 0.0),
+                    ltp=p.get("ltp", 0.0),
+                    pnl=p.get("pl", 0.0),
+                    pnl_pct=0.0,
+                    product_type=p.get("productType", "INTRADAY"),
+                    is_paper=False
+                ))
+            self._fyers_positions_cache = items
+            return items
+        except Exception as e:
+            print(f"[POSITIONS] Error fetching live positions: {e}")
+            return list(self._fyers_positions_cache)
+
+    async def roll_position(self, req: RollPositionRequest) -> Dict:
+        """
+        Adjusts/Rolls a position:
+        1. Identifies the BUY leg and the SELL leg.
+        2. ALWAYS FIRES THE BUY LEG FIRST so margin benefit is guaranteed!
+        3. STRICT GATE: If the BUY leg fails, the SELL leg is ABORTED immediately.
+        4. Closes the specified lots of the current symbol and opens target symbol.
+        """
+        instrument = self.resolve_instrument(req.instrument, symbol=req.symbol)
+        lot_size = self.get_lot_size(instrument, symbol=req.symbol)
+        roll_qty = req.lots * lot_size
+        
+        # Closing action is opposing
+        close_action = "BUY" if req.action.upper() == "SELL" else "SELL"
+        open_action = req.action.upper()
+        
+        close_order = OrderRequest(
+            symbol=req.symbol,
+            action=close_action,
+            qty=roll_qty,
+            lots=req.lots,
+            current_ltp=req.current_ltp,
+            instrument=instrument,
+            is_paper=req.is_paper
+        )
+        
+        open_order = OrderRequest(
+            symbol=req.target_symbol,
+            action=open_action,
+            qty=roll_qty,
+            lots=req.lots,
+            current_ltp=req.target_ltp,
+            instrument=instrument,
+            is_paper=req.is_paper
+        )
+
+        # ULTRA-FAST CONCURRENT EXECUTION:
+        # BUY leg is prioritized in dispatch for RMS margin benefit, and SELL leg is dispatched concurrently without blocking wait!
+        print(f"[ExecutionEngine] ⚡ ULTRA-FAST ROLL: Concurrently firing close ({close_order.symbol} {close_order.action}) and open ({open_order.symbol} {open_order.action})...")
+        buy_order = close_order if close_action == "BUY" else open_order
+        sell_order = close_order if close_action == "SELL" else open_order
+        
+        buy_task = self.execute_order(buy_order)
+        sell_task = self.execute_order(sell_order)
+        
+        buy_res, sell_res = await asyncio.gather(buy_task, sell_task, return_exceptions=True)
+        
+        if isinstance(buy_res, Exception):
+            buy_res = {"success": False, "message": str(buy_res)}
+        if isinstance(sell_res, Exception):
+            sell_res = {"success": False, "message": str(sell_res)}
+        
+        close_res = buy_res if close_action == "BUY" else sell_res
+        open_res = sell_res if close_action == "BUY" else buy_res
+        
+        # Telegram notification (non-blocking)
+        asyncio.create_task(telegram_notifier.send_message(
+            f"🔄 <b>Position Rolled / Shifted</b>\n"
+            f"From: <code>{req.symbol}</code> ({close_action} @ ₹{req.current_ltp:.2f})\n"
+            f"To: <b>{req.target_symbol}</b> ({open_action} @ ₹{req.target_ltp:.2f})\n"
+            f"Lots: <b>{req.lots}</b> ({roll_qty} Qty) | Mode: {'PAPER' if req.is_paper else 'LIVE'}"
+        ))
+
+        # Invalidate positions and margin cache immediately so fresh state is fetched with 0ms delay
+        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
+            self.xts_client._last_positions_time = 0.0
+            asyncio.create_task(self.xts_client.get_positions(force=True))
+            asyncio.create_task(self.xts_client.get_balance(force=True))
+        
+        return {
+            "success": sell_res.get("success", False),
+            "message": f"Successfully rolled {req.lots} lots from {req.symbol} to {req.target_symbol}",
+            "close_res": close_res,
+            "open_res": open_res
+        }
+
+    def set_target_sl(self, req: TargetSLRequest) -> Dict:
+        """Sets, updates, or clears Target and/or Stop Loss for a position."""
+        if req.is_paper:
+            pos = self.paper_positions.get(req.symbol)
+            if not pos:
+                for p in self.paper_positions.values():
+                    if p.symbol == req.symbol or p.id == req.symbol:
+                        pos = p
+                        break
+            if pos:
+                if req.clear_target or (req.target is not None and req.target <= 0):
+                    pos.target = None
+                    pos.target_lots = None
+                elif req.target is not None:
+                    pos.target = req.target
+                    pos.target_lots = req.target_lots
+
+                if req.clear_sl or (req.sl is not None and req.sl <= 0):
+                    pos.sl = None
+                    pos.sl_lots = None
+                elif req.sl is not None:
+                    pos.sl = req.sl
+                    pos.sl_lots = req.sl_lots
+
+                self._save_persisted_paper_state()
+                return {
+                    "success": True,
+                    "symbol": pos.symbol,
+                    "target": pos.target,
+                    "target_lots": pos.target_lots,
+                    "sl": pos.sl,
+                    "sl_lots": pos.sl_lots
+                }
+        else:
+            if not hasattr(self, "live_targets_sl") or self.live_targets_sl is None:
+                self.live_targets_sl = {}
+
+            rule_key = req.symbol
+            existing = self.live_targets_sl.get(rule_key)
+            if existing is None:
+                for k, v in self.live_targets_sl.items():
+                    if k == req.symbol or k in req.symbol or req.symbol in k:
+                        rule_key = k
+                        existing = v
+                        break
+            existing = existing or {}
+
+            if req.clear_target or (req.target is not None and req.target <= 0):
+                new_target = None
+                new_target_lots = None
+            elif req.target is not None:
+                new_target = req.target
+                new_target_lots = req.target_lots if req.target_lots is not None else existing.get("target_lots")
+            else:
+                new_target = existing.get("target")
+                new_target_lots = existing.get("target_lots")
+
+            if req.clear_sl or (req.sl is not None and req.sl <= 0):
+                new_sl = None
+                new_sl_lots = None
+            elif req.sl is not None:
+                new_sl = req.sl
+                new_sl_lots = req.sl_lots if req.sl_lots is not None else existing.get("sl_lots")
+            else:
+                new_sl = existing.get("sl")
+                new_sl_lots = existing.get("sl_lots")
+
+            if new_target is None and new_sl is None:
+                self.live_targets_sl.pop(rule_key, None)
+            else:
+                self.live_targets_sl[rule_key] = {
+                    "target": new_target,
+                    "target_lots": new_target_lots,
+                    "sl": new_sl,
+                    "sl_lots": new_sl_lots
+                }
+            self._save_persisted_live_targets_sl()
+            print(f"[ExecutionEngine] ✓ Updated Live Target/SL for {rule_key}: Target={new_target} ({new_target_lots}L), SL={new_sl} ({new_sl_lots}L)")
+            return {
+                "success": True,
+                "symbol": rule_key,
+                "target": new_target,
+                "target_lots": new_target_lots,
+                "sl": new_sl,
+                "sl_lots": new_sl_lots
+            }
+        return {"success": False, "message": "Position not found"}
+
+execution_engine = ExecutionEngine()

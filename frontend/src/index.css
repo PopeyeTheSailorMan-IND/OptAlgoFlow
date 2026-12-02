@@ -1,0 +1,170 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-inter: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  font-family: var(--font-inter) !important;
+}
+
+html {
+  font-size: 19px; /* Global bump +1pt for enhanced clarity and readability */
+}
+
+html, body, #root, button, input, select, textarea, table, td, th, span, div, p {
+  font-family: var(--font-inter) !important;
+}
+
+body {
+  background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 50%, #edf2f7 100%);
+  color: #1e293b;
+  min-height: 100vh;
+  overflow-x: hidden;
+  font-size: 16px; /* Increased from 15px to 16px (+1pt) */
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Native OpenType Tabular Figures in Inter Font */
+.tabular-nums {
+  font-family: var(--font-inter) !important;
+  font-feature-settings: 'tnum' 1, 'cv05' 1 !important;
+  font-variant-numeric: tabular-nums !important;
+  letter-spacing: -0.01em;
+}
+
+/* Glassmorphism Styles */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.82) !important;
+  backdrop-filter: blur(16px) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  border: 1px solid rgba(226, 232, 240, 0.9) !important;
+  box-shadow: 0 10px 30px -5px rgba(0, 0, 0, 0.05), 0 2px 8px -1px rgba(0, 0, 0, 0.02) !important;
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.75) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border: 1px solid rgba(226, 232, 240, 0.85) !important;
+  box-shadow: 0 4px 15px -2px rgba(0, 0, 0, 0.03) !important;
+}
+
+.glass-dropdown {
+  background: rgba(255, 255, 255, 0.96) !important;
+  backdrop-filter: blur(20px) !important;
+  -webkit-backdrop-filter: blur(20px) !important;
+  border: 1px solid rgba(203, 213, 225, 0.9) !important;
+  box-shadow: 0 15px 35px -5px rgba(0, 0, 0, 0.1) !important;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(241, 245, 249, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(203, 213, 225, 0.9);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.9);
+}
+
+/* Button styles */
+.btn-buy {
+  background: #0284c7;
+  color: #ffffff;
+  transition: all 0.15s ease;
+}
+.btn-buy:hover {
+  background: #0369a1;
+  transform: translateY(-1px);
+}
+
+.btn-sell {
+  background: #e11d48;
+  color: #ffffff;
+  transition: all 0.15s ease;
+}
+.btn-sell:hover {
+  background: #be123c;
+  transform: translateY(-1px);
+}
+
+.btn-straddle-sell {
+  background: linear-gradient(135deg, #e11d48 0%, #b91c1c 100%);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(225, 29, 72, 0.25);
+  transition: all 0.15s ease;
+}
+.btn-straddle-sell:hover {
+  opacity: 0.95;
+  transform: translateY(-1px);
+}
+
+/* Zero-Latency 1-Second Bottom-Center HUD Notification */
+@keyframes hudSlideUpFade {
+  0% { opacity: 0; transform: translate(-50%, 20px) scale(0.95); }
+  12% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  85% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, 15px) scale(0.96); }
+}
+
+.hud-capsule-animate {
+  animation: hudSlideUpFade 1.0s cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+}
+
+/* Live Terminal Tick Flash Animations (UP = light green, DOWN = light red) */
+@keyframes tickFlashUp {
+  0% {
+    background-color: rgba(16, 185, 129, 0.42);
+    box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
+  }
+  45% {
+    background-color: rgba(16, 185, 129, 0.22);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 0 0 0 1px transparent;
+  }
+}
+
+@keyframes tickFlashDown {
+  0% {
+    background-color: rgba(244, 63, 94, 0.42);
+    box-shadow: inset 0 0 0 1px rgba(244, 63, 94, 0.45);
+  }
+  45% {
+    background-color: rgba(244, 63, 94, 0.22);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 0 0 0 1px transparent;
+  }
+}
+
+.tick-blink-layer {
+  position: absolute;
+  inset: 1px;
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.tick-blink-up {
+  animation: tickFlashUp 0.6s ease-out forwards;
+}
+
+.tick-blink-down {
+  animation: tickFlashDown 0.6s ease-out forwards;
+}

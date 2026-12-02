@@ -1,0 +1,103 @@
+import React from 'react';
+import { TrendingUp, TrendingDown, Clock, Activity } from 'lucide-react';
+
+export default function TickerBar({
+  niftyData,
+  sensexData,
+  activeInstrument,
+  selectedExpiry,
+  setSelectedExpiry,
+  onOpenMtmChart
+}) {
+  const current = activeInstrument === 'NIFTY' ? niftyData : sensexData;
+  const isPositive = (current?.spot_change || 0) >= 0;
+
+  return (
+    <div className="glass-card mx-4 mt-2 mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-4 text-xs">
+      
+      {/* Left: Active Spot Overview */}
+      <div className="flex items-center gap-4">
+        <div className="flex items-center gap-2">
+          <span className="font-bold text-slate-800 text-sm tracking-tight">
+            {activeInstrument} SPOT
+          </span>
+          <span className="tabular-nums text-sm font-bold text-slate-900 bg-white px-2 py-0.5 rounded border border-slate-200 shadow-xs">
+            ₹{current?.spot_ltp ? current.spot_ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '---'}
+          </span>
+          <span
+            className={`tabular-nums font-semibold flex items-center gap-0.5 px-1.5 py-0.5 rounded ${
+              isPositive
+                ? 'text-emerald-700 bg-emerald-50 border border-emerald-200'
+                : 'text-rose-700 bg-rose-50 border border-rose-200'
+            }`}
+          >
+            {isPositive ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+            {isPositive ? '+' : ''}{current?.spot_change ? current.spot_change.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '0.00'} ({isPositive ? '+' : ''}{current?.spot_change_pct?.toFixed(2)}%)
+          </span>
+        </div>
+
+        <div className="h-4 w-px bg-slate-200" />
+
+        {/* High / Low / ATM */}
+        <div className="flex items-center gap-3 text-slate-500 font-medium">
+          <div>
+            <span>H: </span>
+            <span className="tabular-nums font-semibold text-slate-700">₹{current?.spot_high ? current.spot_high.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '---'}</span>
+          </div>
+          <div>
+            <span>L: </span>
+            <span className="tabular-nums font-semibold text-slate-700">₹{current?.spot_low ? current.spot_low.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '---'}</span>
+          </div>
+          <div>
+            <span>ATM: </span>
+            <span className="tabular-nums font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
+              {current?.atm_strike ? current.atm_strike.toLocaleString('en-IN') : '---'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Right: Expiry & Engine Indicators */}
+      <div className="flex items-center gap-3">
+        {/* Expiry Dropdown */}
+        <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-xs">
+          <Clock className="w-3 h-3 text-slate-400" />
+          <span className="text-[11px] font-medium text-slate-500">Expiry:</span>
+          <select
+            value={selectedExpiry}
+            onChange={(e) => setSelectedExpiry(e.target.value)}
+            className="text-xs font-semibold text-slate-800 bg-transparent focus:outline-none cursor-pointer"
+          >
+            <option value="Current Weekly">Current Weekly</option>
+            <option value="Next Weekly">Next Weekly</option>
+            <option value="Monthly">Monthly</option>
+          </select>
+        </div>
+
+        {/* Market Status Badge */}
+        {current?.is_market_closed ? (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 text-[10px] font-bold">
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+            Market Closed (Last Saved LTP)
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            Market Live
+          </span>
+        )}
+
+        {/* MTM Line Chart Button */}
+        <button
+          onClick={onOpenMtmChart}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold transition-all shadow-xs cursor-pointer active:scale-95"
+          title="Open Real-Time Intraday MTM Line Chart"
+        >
+          <Activity className="w-3.5 h-3.5 text-indigo-600" />
+          <span>📈 MTM Chart</span>
+        </button>
+      </div>
+
+    </div>
+  );
+}

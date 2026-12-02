@@ -1,0 +1,1961 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import Header from './components/Header';
+import TickerBar from './components/TickerBar';
+import StraddleTable from './components/StraddleTable';
+import PositionDrawer from './components/PositionDrawer';
+import SettingsModal from './components/SettingsModal';
+import RangeFlowView from './components/RangeFlowView';
+import VwapBreakdownView from './components/VwapBreakdownView';
+import GreeksHedgeView from './components/GreeksHedgeView';
+import SupertrendApexView from './components/SupertrendApexView';
+import NiftyMartingaleView from './components/NiftyMartingaleView';
+import MtmChartModal from './components/MtmChartModal';
+import DiagnosticsModal from './components/DiagnosticsModal';
+import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight } from 'lucide-react';
+import { calculatePortfolioGreeks, playAlertChime, sendDesktopNotification } from './utils/greeksHelper';
+
+const API_BASE = typeof window !== 'undefined' && window.location.port !== '3000' ? '' : 'http://127.0.0.1:8000';
+const WS_URL = typeof window !== 'undefined' && window.location.port !== '3000'
+  ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/stream`
+  : 'ws://127.0.0.1:8000/ws/stream';
+
+// Monday, Tuesday, Friday -> OPEN NIFTY by default
+// Wednesday & Thursday -> OPEN SENSEX by default
+const getDefaultInstrument = () => {
+  try {
+    const istDay = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short'
+    }).format(new Date());
+    if (istDay === 'Wed' || istDay === 'Thu') {
+      return 'SENSEX';
+    }
+    return 'NIFTY';
+  } catch {
+    const day = new Date().getDay();
+    if (day === 3 || day === 4) return 'SENSEX';
+    return 'NIFTY';
+  }
+};
+
+export default function App() {
+  const defaultInst = useMemo(() => getDefaultInstrument(), []);
+  const [activeInstrument, setActiveInstrument] = useState(defaultInst);
+  const [isPaperMode, setIsPaperMode] = useState(false); // Default: LIVE BROKER
+  const [universalLots, setUniversalLots] = useState(1);
+  const [useHedge, setUseHedge] = useState(true);
+  const [hedgeDistance, setHedgeDistance] = useState(20);
+  const [strikeRange, setStrikeRange] = useState(5);
+  const [selectedExpiry, setSelectedExpiry] = useState('Current Weekly');
+
+  const strikeRangeRef = useRef(5);
+  const activeInstrumentRef = useRef(defaultInst);
+  const strikesCacheRef = useRef({ NIFTY: [], SENSEX: [] });
+  const isPaperModeRef = useRef(false);
+  strikeRangeRef.current = strikeRange;
+  activeInstrumentRef.current = activeInstrument;
+  isPaperModeRef.current = isPaperMode;
+
+  const [strikes, setStrikes] = useState([]);
+  const [niftyOverview, setNiftyOverview] = useState(null);
+  const [sensexOverview, setSensexOverview] = useState(null);
+  const [positions, setPositions] = useState([]);
+  const [liveMtm, setLiveMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 2740220.28 });
+  const [paperMtm, setPaperMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 1000000.0 });
+  const mtm = isPaperMode ? paperMtm : liveMtm;
+  const [fyersConnected, setFyersConnected] = useState(false);
+  const [xtsConnected, setXtsConnected] = useState(true);
+  const [marginData, setMarginData] = useState({ net_margin_available: 2740220.28, margin_utilized: 7259779.72 });
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isMtmChartOpen, setIsMtmChartOpen] = useState(false);
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [latestMtmSnapshot, setLatestMtmSnapshot] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [lastTickTime, setLastTickTime] = useState(() => new Date());
+  const [feedHealth, setFeedHealth] = useState(null);
+  const [globalTargetMtm, setGlobalTargetMtm] = useState(null);
+  const [globalSlMtm, setGlobalSlMtm] = useState(null);
+  const [globalTargetPct, setGlobalTargetPct] = useState(100);
+  const [globalSlPct, setGlobalSlPct] = useState(100);
+  const isAutoBookingRef = useRef(false);
+  const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'apex' | 'greeks'
+  const [rangeflowData, setRangeflowData] = useState(null);
+  const [vwapData, setVwapData] = useState(null);
+  const [supertrendApexData, setSupertrendApexData] = useState(null);
+  const [niftyMartingaleData, setNiftyMartingaleData] = useState(null);
+
+  const wsRef = useRef(null);
+  const lastWsMsgAtRef = useRef(Date.now());
+  const didMountPaperRef = useRef(false);
+
+  const showToast = (title, message, type = 'success') => {
+    setToast({ title, message, type, id: Date.now() });
+    setTimeout(() => {
+      setToast(null);
+    }, 4500);
+  };
+
+  // Continuous real-time Portfolio Greeks across all open positions
+  const portfolioGreeks = useMemo(() => {
+    return calculatePortfolioGreeks(
+      positions,
+      niftyOverview?.spot_ltp,
+      sensexOverview?.spot_ltp
+    );
+  }, [positions, niftyOverview?.spot_ltp, sensexOverview?.spot_ltp]);
+
+  // Delta Drift & Breach Real-Time Audio / Visual / Desktop Notification Trigger
+  const prevDeltaTierRef = useRef('BLUE');
+  useEffect(() => {
+    const currentTier = portfolioGreeks.tier;
+    const prevTier = prevDeltaTierRef.current;
+    const dVal = portfolioGreeks.unitDelta;
+    const sign = dVal >= 0 ? '+' : '';
+
+    if (currentTier !== prevTier) {
+      if (currentTier === 'ORANGE') {
+        showToast(
+          '⚠️ DELTA WATCH ALERT',
+          `Portfolio Delta crossed the ±150 threshold (${sign}${dVal.toFixed(1)} Δ)! Watch zone active.`,
+          'warning'
+        );
+        playAlertChime(660, 'sine', 0.4);
+        sendDesktopNotification(
+          '⚠️ OptAlgoFlow: Delta Alert',
+          `Portfolio Delta crossed ±150! Current: ${sign}${dVal.toFixed(1)} Δ`
+        );
+        document.title = `⚠️ [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow Alert`;
+      } else if (currentTier === 'RED') {
+        showToast(
+          '🚨 CRITICAL DELTA BREACH',
+          `Inaction range broken (${sign}${dVal.toFixed(1)} Δ)! Negative Gamma active. Immediate adjustment recommended.`,
+          'error'
+        );
+        playAlertChime(880, 'square', 0.25);
+        setTimeout(() => playAlertChime(880, 'square', 0.35), 250);
+        sendDesktopNotification(
+          '🚨 OptAlgoFlow: Critical Delta Breach',
+          `Critical Delta > ±300 (${sign}${dVal.toFixed(1)} Δ)! Immediate re-hedge recommended.`
+        );
+        document.title = `🚨 CRITICAL [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow`;
+      } else if (currentTier === 'BLUE' && prevTier !== 'BLUE') {
+        showToast(
+          '✅ DELTA RESTORED',
+          `Portfolio is back in the safe inaction zone (${sign}${dVal.toFixed(1)} Δ).`,
+          'success'
+        );
+        document.title = 'OptAlgoFlow | Institutional Option Terminal';
+      }
+      prevDeltaTierRef.current = currentTier;
+    }
+  }, [portfolioGreeks.tier, portfolioGreeks.unitDelta]);
+
+  // 1-Second Auto-Vanish Bottom-Center HUD Notification
+  const [orderHud, setOrderHud] = useState(null);
+  const orderHudTimeoutRef = useRef(null);
+
+  const triggerOrderHud = (action, symbol = '', qty = 0, price = 0, theme = 'emerald', message = '') => {
+    if (orderHudTimeoutRef.current) {
+      clearTimeout(orderHudTimeoutRef.current);
+    }
+    // Instant click audio feedback
+    const act = String(action || '').toUpperCase();
+    playAlertChime(act.includes('BUY') ? 784 : act.includes('SELL') ? 523.25 : 659.25, 'sine', 0.12);
+
+    setOrderHud({
+      id: Date.now(),
+      action: act,
+      symbol: symbol ? String(symbol).replace(/^(NSE:|BSE:)/, '') : '',
+      qty: Number(qty) || 0,
+      price: Number(price) || 0,
+      theme, // 'emerald' (BUY) | 'rose' (SELL) | 'indigo' (STRADDLE/ROLL) | 'amber' (EXIT)
+      message
+    });
+
+    orderHudTimeoutRef.current = setTimeout(() => {
+      setOrderHud(null);
+    }, 1000); // exactly 1.0 second auto-vanish
+  };
+
+  // 1. Fetch initial status and strikes
+  const fetchStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/status`);
+      const data = await res.json();
+      setFyersConnected(data.fyers_connected);
+      if (data.xts_connected !== undefined) {
+        setXtsConnected(data.xts_connected);
+      }
+    } catch (e) {
+      console.warn('Backend not yet reachable:', e);
+    }
+  };
+
+  const fetchStrikes = async (rangeOverride, instOverride) => {
+    const range = rangeOverride !== undefined ? rangeOverride : strikeRangeRef.current;
+    const inst = instOverride || activeInstrumentRef.current;
+    try {
+      const res = await fetch(`${API_BASE}/api/strikes/${inst}?range=${range}`);
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        // Cache strikes for this instrument
+        strikesCacheRef.current[inst] = data;
+        // Race condition guard: ignore stale responses from prior poll cycles
+        if (range === strikeRangeRef.current && inst === activeInstrumentRef.current) {
+          setStrikes(data);
+        }
+      }
+    } catch (e) {
+      console.error('Error fetching strikes:', e);
+    }
+  };
+
+  // Pre-fetch both NIFTY and SENSEX strikes simultaneously for instant tab switching
+  const fetchAllStrikes = async (rangeOverride) => {
+    const range = rangeOverride !== undefined ? rangeOverride : strikeRangeRef.current;
+    try {
+      const res = await fetch(`${API_BASE}/api/strikes-all?range=${range}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.NIFTY && data.SENSEX) {
+          strikesCacheRef.current = { NIFTY: data.NIFTY, SENSEX: data.SENSEX };
+          const activeList = data[activeInstrumentRef.current];
+          if (Array.isArray(activeList) && activeList.length > 0) {
+            setStrikes(activeList);
+          }
+          return;
+        }
+      }
+    } catch (e) {
+      // Fallback to individual calls
+    }
+    fetchStrikes(range, 'NIFTY');
+    fetchStrikes(range, 'SENSEX');
+  };
+
+  const handleStrikeRangeChange = (newVal) => {
+    const parsed = parseInt(newVal, 10) || 5;
+    strikeRangeRef.current = parsed;
+    setStrikeRange(parsed);
+    fetchAllStrikes(parsed);
+  };
+
+  const handleInstrumentChange = (newInst) => {
+    if (newInst === activeInstrumentRef.current) return;
+    activeInstrumentRef.current = newInst;
+    setActiveInstrument(newInst);
+
+    // 1. INSTANT ZERO-LATENCY SWITCH from in-memory cache
+    const cached = strikesCacheRef.current[newInst];
+    if (cached && cached.length > 0) {
+      setStrikes(cached);
+    }
+
+    // 2. Refresh strikes in background
+    fetchStrikes(strikeRangeRef.current, newInst);
+  };
+
+  const fetchOverview = async () => {
+    try {
+      const [nRes, sRes] = await Promise.all([
+        fetch(`${API_BASE}/api/overview/NIFTY`),
+        fetch(`${API_BASE}/api/overview/SENSEX`)
+      ]);
+      if (nRes.ok) setNiftyOverview(await nRes.json());
+      if (sRes.ok) setSensexOverview(await sRes.json());
+      return nRes.ok && sRes.ok;
+    } catch (e) {
+      console.error('Error fetching overview:', e);
+      return false;
+    }
+  };
+
+  const fetchPositions = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/positions?is_paper=${isPaperModeRef.current}`);
+      const data = await res.json();
+      setPositions(data);
+    } catch (e) {
+      console.error('Error fetching positions:', e);
+    }
+  };
+
+  const fetchMargin = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/margin`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.net_margin_available !== undefined) {
+          setMarginData({
+            net_margin_available: data.net_margin_available,
+            margin_utilized: data.margin_utilized,
+            cash_available: data.cash_available
+          });
+        }
+      }
+    } catch (e) {
+      console.warn('Error fetching margin:', e);
+    }
+  };
+
+  const fetchMtm = async () => {
+    try {
+      const [liveRes, paperRes] = await Promise.all([
+        fetch(`${API_BASE}/api/mtm?is_paper=false`),
+        fetch(`${API_BASE}/api/mtm?is_paper=true`)
+      ]);
+      if (liveRes.ok) {
+        const liveData = await liveRes.json();
+        setLiveMtm(liveData);
+        if (liveData.net_margin_available !== undefined) {
+          setMarginData({
+            net_margin_available: liveData.net_margin_available,
+            margin_utilized: liveData.margin_utilized,
+            cash_available: liveData.cash_available
+          });
+        }
+      }
+      if (paperRes.ok) setPaperMtm(await paperRes.json());
+    } catch (e) {
+      console.error('Error fetching MTM:', e);
+    }
+  };
+
+  const fetchGlobalTargetSL = async (paperOverride) => {
+    const mode = paperOverride !== undefined ? paperOverride : isPaperModeRef.current;
+    try {
+      const res = await fetch(`${API_BASE}/api/get-global-mtm-target-sl?is_paper=${mode}`);
+      if (res.ok) {
+        const data = await res.json();
+        setGlobalTargetMtm(data.target_mtm ?? null);
+        setGlobalSlMtm(data.sl_mtm ?? null);
+        if (data.target_pct !== undefined) setGlobalTargetPct(data.target_pct);
+        if (data.sl_pct !== undefined) setGlobalSlPct(data.sl_pct);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch global target/SL:', e);
+    }
+  };
+
+  const fetchRangeflowStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/rangeflow/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setRangeflowData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch rangeflow status:', e);
+    }
+  };
+
+  const fetchVwapStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setVwapData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch sensex-vwap status:', e);
+    }
+  };
+
+  const fetchSupertrendApexStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/supertrend-apex/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setSupertrendApexData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch supertrend-apex status:', e);
+    }
+  };
+
+  const fetchNiftyMartingaleStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setNiftyMartingaleData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch nifty-martingale status:', e);
+    }
+  };
+
+  // Initial mount load: keep concurrent requests <= 5 so Chrome never starves the /ws/stream handshake
+  useEffect(() => {
+    fetchStatus();
+    fetchOverview();
+    fetchAllStrikes();
+    fetchPositions();
+    fetchMtm();
+  }, []);
+
+  // Sync strategy Paper vs Live mode on mount and whenever user switches Paper vs Live mode
+  useEffect(() => {
+    handleUpdateRangeflowConfig({ is_paper: isPaperMode });
+    handleUpdateVwapConfig({ is_paper: isPaperMode });
+    handleUpdateApexConfig({ is_paper: isPaperMode });
+    handleUpdateMartingaleConfig({ is_paper: isPaperMode });
+    if (!didMountPaperRef.current) {
+      didMountPaperRef.current = true;
+      return;
+    }
+    fetchPositions();
+    fetchMtm();
+    fetchGlobalTargetSL(isPaperMode);
+  }, [isPaperMode]);
+
+  // 2. WebSocket streaming connection with stale-socket watchdog & automatic REST fallback
+  useEffect(() => {
+    let ws = null;
+    let reconnectTimer = null;
+    let disposed = false;
+    let fallbackInFlight = false;
+    let pendingTickMsg = null;
+    let rafId = null;
+
+    const applyTickUpdate = (msg) => {
+      const fh = msg.feed_health;
+      if (fh) {
+        setFeedHealth(fh);
+        if (fh.fyers_connected !== undefined) setFyersConnected(fh.fyers_connected);
+        if (fh.xts_connected !== undefined) setXtsConnected(fh.xts_connected);
+      }
+
+      const isMarketClosed = (msg.nifty?.is_market_closed && msg.sensex?.is_market_closed) || fh?.feed_mode === 'MARKET_CLOSED';
+      const updateAge = typeof fh?.seconds_since_last_update === 'number'
+        ? fh.seconds_since_last_update
+        : fh?.seconds_since_last_tick;
+      if (!isMarketClosed && fh && typeof updateAge === 'number') {
+        setLastTickTime(new Date(Date.now() - Math.max(0, updateAge) * 1000));
+      } else if (!isMarketClosed && fh && fh.fyers_connected && !fh.is_connected && typeof fh.last_rest_sync_seconds_ago !== 'number') {
+        // FYERS WS is still connecting/reconnecting during market hours: keep elapsed timer honest
+      } else {
+        setLastTickTime(new Date());
+      }
+
+      if (msg.nifty) setNiftyOverview(msg.nifty);
+      if (msg.sensex) setSensexOverview(msg.sensex);
+      if (msg.margin) setMarginData(msg.margin);
+      if (msg.mtm_live) setLiveMtm(msg.mtm_live);
+      if (msg.mtm_paper) setPaperMtm(msg.mtm_paper);
+      if (msg.mtm_snapshot) setLatestMtmSnapshot(msg.mtm_snapshot);
+      if (msg.rangeflow) setRangeflowData(msg.rangeflow);
+      if (msg.sensex_vwap) setVwapData(msg.sensex_vwap);
+      if (msg.supertrend_apex) setSupertrendApexData(msg.supertrend_apex);
+      if (msg.nifty_martingale) setNiftyMartingaleData(msg.nifty_martingale);
+
+      const globalCfg = isPaperModeRef.current ? msg.global_mtm_paper : msg.global_mtm_live;
+      if (globalCfg) {
+        setGlobalTargetMtm(globalCfg.target_mtm ?? null);
+        setGlobalSlMtm(globalCfg.sl_mtm ?? null);
+        if (globalCfg.target_pct !== undefined) setGlobalTargetPct(globalCfg.target_pct);
+        if (globalCfg.sl_pct !== undefined) setGlobalSlPct(globalCfg.sl_pct);
+      } else {
+        if (msg.global_target_mtm !== undefined) setGlobalTargetMtm(msg.global_target_mtm);
+        if (msg.global_sl_mtm !== undefined) setGlobalSlMtm(msg.global_sl_mtm);
+        if (msg.global_target_pct !== undefined) setGlobalTargetPct(msg.global_target_pct);
+        if (msg.global_sl_pct !== undefined) setGlobalSlPct(msg.global_sl_pct);
+      }
+
+      if (isPaperModeRef.current) {
+        if (msg.positions_paper) setPositions(msg.positions_paper);
+      } else {
+        if (msg.positions_live) setPositions(msg.positions_live);
+      }
+
+      if (msg.nifty_strikes && msg.sensex_strikes) {
+        const currentRange = strikeRangeRef.current;
+        const filterRange = (list, overview) => {
+          if (!overview || !overview.atm_strike) return list;
+          const atm = overview.atm_strike;
+          const step = overview.instrument === 'NIFTY' ? 50 : 100;
+          const minS = atm - (currentRange * step);
+          const maxS = atm + (currentRange * step);
+          return list.filter(r => r.strike >= minS && r.strike <= maxS);
+        };
+
+        const nList = filterRange(msg.nifty_strikes, msg.nifty);
+        const sList = filterRange(msg.sensex_strikes, msg.sensex);
+        strikesCacheRef.current = { NIFTY: nList, SENSEX: sList };
+
+        const activeList = activeInstrumentRef.current === 'NIFTY' ? nList : sList;
+        if (activeList && activeList.length > 0) {
+          setStrikes(activeList);
+        }
+      }
+    };
+
+    const runRestFallback = async () => {
+      if (fallbackInFlight || disposed) return;
+      fallbackInFlight = true;
+      try {
+        const [ovOk] = await Promise.all([
+          fetchOverview(),
+          fetchAllStrikes(),
+          fetchPositions(),
+          fetchMtm()
+        ]);
+        if (ovOk && !disposed) {
+          setLastTickTime(new Date());
+        }
+      } finally {
+        fallbackInFlight = false;
+      }
+    };
+
+    const connectWs = () => {
+      if (disposed) return;
+      const existing = wsRef.current;
+      if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      ws = new WebSocket(WS_URL);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        lastWsMsgAtRef.current = Date.now();
+      };
+
+      ws.onmessage = (event) => {
+        lastWsMsgAtRef.current = Date.now();
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'TICK_UPDATE') {
+            pendingTickMsg = msg;
+            if (rafId === null) {
+              rafId = window.requestAnimationFrame(() => {
+                rafId = null;
+                if (!disposed && pendingTickMsg) {
+                  const latest = pendingTickMsg;
+                  pendingTickMsg = null;
+                  applyTickUpdate(latest);
+                }
+              });
+            }
+          }
+        } catch (err) {
+          console.error('WS parse error:', err);
+        }
+      };
+
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        if (disposed) return;
+        reconnectTimer = setTimeout(connectWs, 500);
+      };
+    };
+
+    connectWs();
+
+    // Watchdog every 2s: detects silent/stalled WS without flooding REST during startup
+    const watchdogInterval = setInterval(() => {
+      const silenceMs = Date.now() - lastWsMsgAtRef.current;
+      const curWs = wsRef.current;
+      const isOpen = curWs && curWs.readyState === WebSocket.OPEN;
+
+      if ((!isOpen && silenceMs > 4000) || (isOpen && silenceMs > 5000)) {
+        runRestFallback();
+      }
+      if (isOpen && silenceMs > 8000) {
+        try {
+          curWs.close();
+        } catch {
+          // ignore
+        }
+      }
+    }, 2000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastWsMsgAtRef.current > 3500) {
+        runRestFallback();
+        const curWs = wsRef.current;
+        if (!curWs || curWs.readyState === WebSocket.CLOSED) {
+          connectWs();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      disposed = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      clearInterval(watchdogInterval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (ws) ws.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+    };
+  }, []);
+
+  // 3. Single Leg Order Execution
+  const handleSingleOrder = async (symbol, action, ltp, strike, optType) => {
+    try {
+      const isSensex = activeInstrument === 'SENSEX' || (strike && Number(strike) > 50000) || (symbol && symbol.toUpperCase().includes('SENSEX'));
+      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const lotSize = isSensex ? 20 : 65;
+      const totalQty = universalLots * lotSize;
+
+      // 0ms Instant Bottom-Center HUD Notification & Audio
+      triggerOrderHud(
+        action,
+        symbol || `${inst} ${strike} ${optType || ''}`,
+        totalQty,
+        ltp,
+        action.toUpperCase() === 'BUY' ? 'emerald' : 'rose'
+      );
+
+      const payload = {
+        symbol,
+        action,
+        qty: totalQty,
+        lots: universalLots,
+        current_ltp: ltp,
+        instrument: inst,
+        is_paper: isPaperMode,
+        product_type: 'INTRADAY',
+        use_hedge: useHedge,
+        hedge_distance: hedgeDistance,
+        strike: strike,
+        opt_type: optType || (symbol.toUpperCase().includes('CE') ? 'CE' : 'PE')
+      };
+
+      const res = await fetch(`${API_BASE}/api/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        const slicesCount = data.slices ? data.slices.length : 1;
+        const mpoPrice = data.slices ? data.slices[0]?.mpo_price : ltp;
+        const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+        const hedgeNotice = (data.hedge_order && data.hedge_order.success)
+          ? ` + Bought Hedge (${data.hedge_order.symbol || 'OTM'})`
+          : '';
+        showToast(
+          `${modeTag}${action} ${symbol}${hedgeNotice ? ' (Hedged)' : ''}`,
+          `Executed ${universalLots} Lot(s) (${totalQty} Qty)${hedgeNotice} ${isPaperMode ? '(System Saved)' : 'via XTS'}. MPO Limit: ₹${mpoPrice?.toFixed(2)} | Slices: ${slicesCount}`,
+          'success'
+        );
+        fetchPositions();
+      } else {
+        showToast('Order Failed', data.message || 'Broker rejected order', 'error');
+      }
+    } catch (e) {
+      showToast('Order Failed', e.message, 'error');
+    }
+  };
+
+  // 4. 1-Click Straddle Order Execution
+  const handleStraddleOrder = async (row, action) => {
+    try {
+      const isSensex = activeInstrument === 'SENSEX' || (row?.strike && Number(row.strike) > 50000) || (row?.ce_symbol && row.ce_symbol.toUpperCase().includes('SENSEX'));
+      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const lotSize = isSensex ? 20 : 65;
+      const totalQty = universalLots * lotSize;
+      const combinedLtp = (Number(row?.ce_ltp) || 0) + (Number(row?.pe_ltp) || 0);
+
+      // 0ms Instant Bottom-Center HUD Notification & Audio
+      triggerOrderHud(
+        `STRADDLE ${action}`,
+        `${inst} ${row.strike} CE+PE`,
+        totalQty,
+        combinedLtp,
+        action.toUpperCase() === 'BUY' ? 'emerald' : 'rose',
+        `${universalLots} Lot(s)`
+      );
+
+      const payload = {
+        instrument: inst,
+        strike: row.strike,
+        ce_symbol: row.ce_symbol,
+        pe_symbol: row.pe_symbol,
+        ce_ltp: row.ce_ltp,
+        pe_ltp: row.pe_ltp,
+        action,
+        lots: universalLots,
+        qty: totalQty,
+        use_hedge: useHedge,
+        hedge_distance: hedgeDistance,
+        is_paper: isPaperMode
+      };
+
+      const res = await fetch(`${API_BASE}/api/straddle-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        const hedgeMsg = data.hedge_orders?.length > 0 ? ` + ${data.hedge_orders.length} Hedge Leg(s)` : '';
+        const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+        showToast(
+          `${modeTag}1-Click Straddle ${action} @ ${row.strike}`,
+          `Simultaneously executed CE & PE legs (${universalLots} Lots / ${totalQty} Qty)${hedgeMsg} ${isPaperMode ? '(System Saved)' : 'via XTS'}.`,
+          'success'
+        );
+        fetchPositions();
+      }
+    } catch (e) {
+      showToast('Straddle Order Failed', e.message, 'error');
+    }
+  };
+
+  // 5. Exit Single Position (Supports partial lots: 25%, 50%, 100% or custom)
+  const handleExitPosition = async (pos, exitLots) => {
+    try {
+      const isSensex = (pos.strike && Number(pos.strike) > 50000) ||
+        (pos.symbol || '').toUpperCase().includes('SENSEX') ||
+        (pos.instrument || '').toUpperCase() === 'SENSEX';
+      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const lotSize = isSensex ? 20 : 65;
+      const lotsToExit = exitLots ? Math.min(Math.abs(pos.lots || 1), Math.max(1, parseInt(exitLots, 10) || 1)) : Math.abs(pos.lots || 1);
+      const qtyToExit = lotsToExit * lotSize;
+      const opposingAction = pos.action === 'BUY' ? 'SELL' : 'BUY';
+      const safeLtp = Number(pos.ltp) || 0.5;
+
+      // 0ms Instant Bottom-Center HUD Notification & Audio
+      triggerOrderHud(
+        `EXIT ${opposingAction}`,
+        pos.symbol,
+        qtyToExit,
+        safeLtp,
+        opposingAction === 'BUY' ? 'emerald' : 'rose',
+        `Exiting ${lotsToExit} Lot(s)`
+      );
+
+      const payload = {
+        symbol: pos.symbol,
+        action: opposingAction,
+        qty: qtyToExit,
+        lots: lotsToExit,
+        current_ltp: safeLtp,
+        instrument: inst,
+        is_paper: isPaperMode
+      };
+      console.log('[handleExitPosition] Dispatching exit payload:', payload);
+      const res = await fetch(`${API_BASE}/api/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (data.success) {
+        const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+        showToast('Position Squared Off', `${modeTag}Exited ${lotsToExit} Lot(s) (${qtyToExit} Qty) of ${pos.symbol} @ ₹${safeLtp.toFixed(2)} ${isPaperMode ? '(System Saved)' : 'via XTS'}`);
+        fetchPositions();
+      } else {
+        const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Error exiting position';
+        showToast('Exit Failed', errDetail, 'error');
+      }
+    } catch (e) {
+      console.error('[handleExitPosition] Error:', e);
+      showToast('Exit Failed', e.message, 'error');
+    }
+  };
+
+  // 6. Panic Square Off All (Manual with confirmation)
+  const handleSquareOffAll = async () => {
+    if (!window.confirm(`Are you sure you want to PANIC SQUARE-OFF ALL ${isPaperMode ? 'PAPER' : 'LIVE'} positions immediately?`)) {
+      return;
+    }
+    triggerOrderHud('PANIC SQUARE OFF', 'ALL POSITIONS', 0, 0, 'rose', 'Panic Exit All Orders');
+    try {
+      const res = await fetch(`${API_BASE}/api/square-off-all?is_paper=${isPaperMode}`, { method: 'POST' });
+      const data = await res.json();
+      const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      showToast(`${modeTag}PANIC SQUARE OFF EXECUTED`, data.message, 'warning');
+      fetchPositions();
+    } catch (e) {
+      showToast('Square Off Failed', e.message, 'error');
+    }
+  };
+
+  // 6a. Strategy-Specific Square Off (Closes only that strategy's open legs)
+  const handleSquareOffStrategy = async (stratName) => {
+    if (!window.confirm(`Are you sure you want to square off all ${stratName} positions in ${isPaperMode ? 'PAPER' : 'LIVE'} mode?`)) {
+      return;
+    }
+    triggerOrderHud('SQUARE OFF', `${stratName} POSITIONS`, 0, 0, 'amber', 'Strategy Exit Triggered');
+    try {
+      const res = await fetch(`${API_BASE}/api/square-off-strategy?strategy=${stratName}&is_paper=${isPaperMode}`, { method: 'POST' });
+      const data = await res.json();
+      const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      if (data.success) {
+        showToast(`${modeTag}${stratName} Squared Off`, data.message, 'success');
+        fetchPositions();
+        fetchMtm();
+      } else {
+        showToast('Square Off Failed', data.message || 'Error squaring off', 'error');
+      }
+    } catch (e) {
+      showToast('Square Off Error', e.message, 'error');
+    }
+  };
+
+  // 6b. Auto Square Off All (Zero confirmation - triggered automatically on Target / SL hit)
+  const executeAutoSquareOffAll = async (reason, pct = 100) => {
+    if (isAutoBookingRef.current) return;
+    isAutoBookingRef.current = true;
+    try {
+      setGlobalTargetMtm(null);
+      setGlobalSlMtm(null);
+      showToast('🎯 AUTO-BOOKING TRIGGERED', `${reason}. Squaring off ${pct}% of portfolio immediately!`, 'warning');
+      const res = await fetch(`${API_BASE}/api/square-off-all?is_paper=${isPaperMode}&pct=${pct}`, { method: 'POST' });
+      const data = await res.json();
+      const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      showToast(`${modeTag}PORTFOLIO BOOKED`, data.message || `Squared off ${pct}% of positions successfully`, 'success');
+      fetchPositions();
+      fetchMtm();
+    } catch (e) {
+      showToast('Auto Square-Off Error', e.message, 'error');
+    } finally {
+      setTimeout(() => {
+        isAutoBookingRef.current = false;
+      }, 5000);
+    }
+  };
+
+  // Configure Global Total MTM Target & Stop-Loss
+  const handleSetGlobalTargetSL = async (target, sl, targetPct = 100, slPct = 100) => {
+    setGlobalTargetMtm(target);
+    setGlobalSlMtm(sl);
+    setGlobalTargetPct(targetPct);
+    setGlobalSlPct(slPct);
+    try {
+      const res = await fetch(`${API_BASE}/api/set-global-mtm-target-sl`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_mtm: target,
+          sl_mtm: sl,
+          target_pct: targetPct,
+          sl_pct: slPct,
+          is_paper: isPaperMode
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        const parts = [];
+        if (target !== null && target !== undefined) parts.push(`Target: +₹${target.toLocaleString('en-IN')} (${targetPct}%)`);
+        if (sl !== null && sl !== undefined) {
+          const slSign = sl > 0 ? '+₹' : '-₹';
+          parts.push(`SL: ${slSign}${Math.abs(sl).toLocaleString('en-IN')} (${slPct}%)`);
+        }
+        showToast(
+          'Total MTM Levels Set',
+          parts.length > 0 ? parts.join(' | ') : 'Target and Stop Loss cleared',
+          'success'
+        );
+      }
+    } catch (e) {
+      showToast('Failed to Set Target/SL', e.message, 'error');
+    }
+  };
+
+  // 7. Save Credentials & Connect FYERS
+  const handleSaveCredentials = async (creds) => {
+    const res = await fetch(`${API_BASE}/api/save-credentials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(creds)
+    });
+    return await res.json();
+  };
+
+  // 8. Roll / Shift Position (Move Closer / Move Away)
+  const handleRollPosition = async (rollData) => {
+    try {
+      const inst = rollData.instrument || ((rollData.symbol || '').toUpperCase().includes('SENSEX') ? 'SENSEX' : 'NIFTY');
+      const lots = Math.max(1, parseInt(rollData.lots, 10) || 1);
+      const lotSize = inst === 'SENSEX' ? 20 : 65;
+      const qty = parseInt(rollData.qty, 10) || (lots * lotSize);
+      const safeCurrentLtp = Number(rollData.current_ltp) || 0.5;
+      const safeTargetLtp = Number(rollData.target_ltp) || 0.5;
+
+      // 0ms Instant Bottom-Center HUD Notification & Audio
+      triggerOrderHud(
+        'ROLL POSITION',
+        `${rollData.symbol} ➜ ${rollData.target_symbol}`,
+        qty,
+        safeTargetLtp,
+        'indigo',
+        `Shift ${lots} Lot(s)`
+      );
+
+      // 1. Instant 0ms Optimistic UI Transition: update positions locally with zero lag!
+      setPositions((prev) => {
+        const existing = prev.find(p => p.symbol === rollData.symbol);
+        if (!existing) return prev;
+        const currentLots = Math.abs(existing.lots);
+        const remainingLots = currentLots - lots;
+        
+        let nextPositions = [];
+        if (remainingLots > 0) {
+          nextPositions = prev.map(p => p.symbol === rollData.symbol ? {
+            ...p,
+            lots: existing.qty > 0 ? remainingLots : -remainingLots,
+            qty: existing.qty > 0 ? (remainingLots * lotSize) : -(remainingLots * lotSize)
+          } : p);
+        } else {
+          nextPositions = prev.filter(p => p.symbol !== rollData.symbol);
+        }
+
+        const targetExisting = nextPositions.find(p => p.symbol === rollData.target_symbol);
+        const isShort = (rollData.action || '').toUpperCase() === 'SELL';
+        if (targetExisting) {
+          return nextPositions.map(p => p.symbol === rollData.target_symbol ? {
+            ...p,
+            lots: targetExisting.qty > 0 ? (Math.abs(targetExisting.lots) + lots) : -(Math.abs(targetExisting.lots) + lots),
+            qty: targetExisting.qty > 0 ? (Math.abs(targetExisting.qty) + qty) : -(Math.abs(targetExisting.qty) + qty)
+          } : p);
+        } else {
+          return [
+            ...nextPositions,
+            {
+              id: rollData.target_symbol,
+              symbol: rollData.target_symbol,
+              instrument: inst,
+              action: rollData.action || (isShort ? 'SELL' : 'BUY'),
+              lots: isShort ? -lots : lots,
+              qty: isShort ? -qty : qty,
+              avg_price: safeTargetLtp,
+              ltp: safeTargetLtp,
+              pnl: 0,
+              pnl_pct: 0,
+              is_paper: isPaperMode
+            }
+          ];
+        }
+      });
+
+      const payload = {
+        symbol: rollData.symbol,
+        target_symbol: rollData.target_symbol,
+        action: rollData.action,
+        lots: lots,
+        qty: qty,
+        current_ltp: safeCurrentLtp,
+        target_ltp: safeTargetLtp,
+        instrument: inst,
+        is_paper: isPaperMode
+      };
+      console.log('[handleRollPosition] Dispatching ultra-fast roll payload:', payload);
+
+      const res = await fetch(`${API_BASE}/api/roll-position`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast(
+          'Position Rolled / Shifted',
+          `Shifted ${lots} Lots from ${rollData.symbol} to ${rollData.target_symbol}`,
+          'success'
+        );
+        fetchPositions();
+      } else {
+        const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Error rolling position';
+        showToast('Roll Failed', errDetail, 'error');
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('[handleRollPosition] Error:', e);
+      showToast('Roll Error', e.message, 'error');
+      fetchPositions();
+    }
+  };
+
+  // 9. Set Target / Stop Loss for a Position (with custom lots support)
+  const handleSetTargetSL = async (symbol, target, sl, targetLots, slLots) => {
+    const parsedTarget = target !== undefined && target !== null && target !== '' ? parseFloat(target) : null;
+    const parsedSl = sl !== undefined && sl !== null && sl !== '' ? parseFloat(sl) : null;
+    const parsedTargetLots = targetLots ? parseInt(targetLots, 10) : null;
+    const parsedSlLots = slLots ? parseInt(slLots, 10) : null;
+
+    console.log('[handleSetTargetSL]', { symbol, target: parsedTarget, targetLots: parsedTargetLots, sl: parsedSl, slLots: parsedSlLots });
+
+    // 1. Optimistic instant UI update
+    setPositions((prev) =>
+      prev.map((p) =>
+        (p.symbol === symbol || p.id === symbol || p.symbol.includes(symbol) || symbol.includes(p.symbol))
+          ? {
+              ...p,
+              target: parsedTarget,
+              target_lots: parsedTarget ? parsedTargetLots : null,
+              sl: parsedSl,
+              sl_lots: parsedSl ? parsedSlLots : null
+            }
+          : p
+      )
+    );
+
+    try {
+      const res = await fetch(`${API_BASE}/api/set-target-sl`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol,
+          target: parsedTarget,
+          target_lots: parsedTargetLots,
+          sl: parsedSl,
+          sl_lots: parsedSlLots,
+          clear_target: parsedTarget === null,
+          clear_sl: parsedSl === null,
+          is_paper: isPaperMode
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        const parts = [];
+        if (parsedTarget) parts.push(`Target: ₹${parsedTarget} (${parsedTargetLots || 'All'}L)`);
+        if (parsedSl) parts.push(`SL: ₹${parsedSl} (${parsedSlLots || 'All'}L)`);
+        showToast('Target & SL Updated', parts.length > 0 ? parts.join(' | ') : `Cleared for ${symbol}`, 'success');
+        fetchPositions();
+      } else {
+        showToast('Target/SL Error', data.message || 'Failed to update', 'error');
+      }
+    } catch (e) {
+      console.error('[handleSetTargetSL] Error:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  // 10. Update Virtual Paper Margin
+  const handleUpdatePaperMargin = async (newMargin) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/paper-margin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ margin: Number(newMargin) })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('Paper Margin Updated', `Virtual Capital set to ₹${(Number(newMargin) / 100000).toFixed(2)}L`, 'success');
+        fetchMtm();
+      } else {
+        showToast('Error', data.message || 'Failed to update margin', 'error');
+      }
+    } catch (e) {
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  // 11. RangeFlow Strategy Handlers
+  const handleUpdateRangeflowConfig = async (config) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/rangeflow/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setRangeflowData(data.data);
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error updating rangeflow config:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleSimulationAction = async (action, spot) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/rangeflow/simulation-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, spot })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setRangeflowData(data.data);
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error triggering simulation action:', e);
+      showToast('Simulation Error', e.message, 'error');
+    }
+  };
+
+  const handleExitRangeflowTrade = async () => {
+    triggerOrderHud('EXIT TRADE', 'RangeFlow Strategy', 0, 0, 'amber', 'Exiting Active Leg');
+    try {
+      const res = await fetch(`${API_BASE}/api/rangeflow/exit`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('RangeFlow Trade Exited', data.message, 'success');
+        fetchRangeflowStatus();
+        fetchPositions();
+      } else {
+        showToast('Exit Error', data.message || 'Failed to exit', 'error');
+      }
+    } catch (e) {
+      console.error('Error exiting rangeflow trade:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleStopAndSquareOffRangeflow = async () => {
+    triggerOrderHud('SQUARE OFF', 'RangeFlow Automation', 0, 0, 'rose', 'Stopped & Squared Off');
+    try {
+      const res = await fetch(`${API_BASE}/api/rangeflow/stop-and-square-off`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('Automation Stopped & Positions Exited', data.message, 'success');
+        fetchRangeflowStatus();
+        fetchPositions();
+      } else {
+        showToast('Error', data.message || 'Failed to stop', 'error');
+      }
+    } catch (e) {
+      console.error('Error stopping RangeFlow:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  // 12. SENSEX 10m VWAP Breakdown Strategy Handlers
+  const handleUpdateVwapConfig = async (config) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setVwapData(data.data);
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error updating sensex vwap config:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleVwapSimulationAction = async (action, extra = {}) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/simulation-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...extra })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        fetchVwapStatus();
+        fetchPositions();
+        showToast('Action Executed', `Simulated: ${action}`, 'info');
+      }
+    } catch (e) {
+      console.error('Error triggering vwap simulation action:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleExitVwapTrade = async (leg) => {
+    triggerOrderHud('EXIT TRADE', `SENSEX VWAP ${leg || 'All'}`, 0, 0, 'amber', 'Exiting Position');
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/exit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ leg })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('Position Exited', `SENSEX VWAP ${leg || 'all'} position exited.`, 'success');
+        fetchVwapStatus();
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error exiting vwap trade:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleStopAndSquareOffVwap = async () => {
+    triggerOrderHud('SQUARE OFF', 'SENSEX VWAP Automation', 0, 0, 'rose', 'Stopped & Squared Off');
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/stop-and-square-off`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('Automation Stopped', 'All SENSEX VWAP positions exited and automation paused.', 'success');
+        fetchVwapStatus();
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error stopping vwap:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleSyncVwap = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/sync`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setVwapData(data.data);
+        showToast('SENSEX VWAP Synced', `ATM: ${data.data.atm_strike || '--'} synced from FYERS.`, 'success');
+      } else {
+        showToast('Sync Warning', data.message || 'Could not sync from FYERS.', 'warning');
+      }
+    } catch (e) {
+      showToast('Sync Error', e.message, 'error');
+    }
+  };
+
+  const handleResetVwapDay = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/sensex-vwap/reset`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setVwapData(data.data);
+        fetchPositions();
+        showToast('Session Reset', 'SENSEX VWAP daily counters and ATM reset.', 'info');
+      }
+    } catch (e) {
+      showToast('Reset Error', e.message, 'error');
+    }
+  };
+
+  // SUPERTREND APEX SHIELD HANDLERS
+  const handleUpdateApexConfig = async (config) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/supertrend-apex/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setSupertrendApexData(data.data);
+      }
+    } catch (e) {
+      console.error('Error updating apex config:', e);
+    }
+  };
+
+  const handleApexSimulationAction = async (action, params = {}) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/supertrend-apex/simulation-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, params })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setSupertrendApexData(data.data);
+        showToast('Action Executed', `Simulated: ${action}`, 'info');
+      }
+    } catch (e) {
+      console.error('Error in apex simulation action:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleExitApexTrade = async () => {
+    triggerOrderHud('EXIT TRADE', `APEX SHIELD Position`, 0, 0, 'amber', 'Exiting Position');
+    try {
+      const res = await fetch(`${API_BASE}/api/supertrend-apex/exit`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setSupertrendApexData(data.data);
+        showToast('Trade Closed', 'Active Apex Shield trade squared off at market.', 'info');
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error exiting apex trade:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  const handleStopAndSquareOffApex = async () => {
+    triggerOrderHud('SQUARE OFF', 'APEX SHIELD Automation', 0, 0, 'rose', 'Stopped & Squared Off');
+    try {
+      const res = await fetch(`${API_BASE}/api/supertrend-apex/stop-and-square-off`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setSupertrendApexData(data.data);
+        showToast('Strategy Stopped', 'Apex Shield paused and all open positions squared off.', 'warning');
+        fetchPositions();
+      }
+    } catch (e) {
+      console.error('Error stopping apex strategy:', e);
+      showToast('Error', e.message, 'error');
+    }
+  };
+
+  // NIFTY STRANGLE MARTINGALE LADDER HANDLERS
+  const handleUpdateMartingaleConfig = async (config) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setNiftyMartingaleData(data.data);
+      }
+    } catch (err) {
+      console.error('Failed to update Martingale config:', err);
+      showToast('Config Error', 'Could not save Martingale settings.', 'error');
+    }
+  };
+
+  const handleMartingaleSimulationAction = async (action, params = {}) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/simulation-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, params })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setNiftyMartingaleData(data.data);
+        showToast('Simulation Triggered', `Executed ${action}`, 'info');
+        fetchPositions();
+      }
+    } catch (err) {
+      console.error('Failed to trigger simulation:', err);
+      showToast('Simulation Error', `Could not trigger ${action}`, 'error');
+    }
+  };
+
+  const handleExitMartingaleLeg = async (side) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/exit-leg`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ side })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setNiftyMartingaleData(data.data);
+        showToast('Leg Exited', `Squared off ${side} leg.`, 'info');
+        fetchPositions();
+      }
+    } catch (err) {
+      console.error('Failed to exit leg:', err);
+      showToast('Exit Error', `Could not exit ${side} leg`, 'error');
+    }
+  };
+
+  const handleStopAndSquareOffMartingale = async () => {
+    triggerOrderHud('SQUARE OFF', 'NIFTY Martingale Automation', 0, 0, 'rose', 'Stopped & Squared Off');
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/stop-and-square-off`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setNiftyMartingaleData(data.data);
+        showToast('Strategy Stopped', 'Martingale Ladder paused and all open legs squared off.', 'warning');
+        fetchPositions();
+      }
+    } catch (err) {
+      console.error('Failed to stop Martingale:', err);
+      showToast('Error', 'Failed to stop Martingale strategy.', 'error');
+    }
+  };
+
+  const handleConnectFyers = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/fyers/login-url`);
+      const data = await res.json();
+      if (data.url) {
+        const popup = window.open(data.url, '_blank', 'width=550,height=700');
+        if (!popup) {
+          showToast('Popup Blocked', 'Please allow popups for this site and click Connect FYERS again.', 'error');
+          return;
+        }
+        showToast('FYERS Login Opened', 'Please complete your login in the popup window.', 'info');
+
+        if (window.__fyersPollTimer) {
+          clearInterval(window.__fyersPollTimer);
+        }
+        if (window.__fyersMsgListener) {
+          window.removeEventListener('message', window.__fyersMsgListener);
+        }
+
+        let checkCount = 0;
+        const finishConnect = () => {
+          if (window.__fyersPollTimer) {
+            clearInterval(window.__fyersPollTimer);
+            window.__fyersPollTimer = null;
+          }
+          if (window.__fyersMsgListener) {
+            window.removeEventListener('message', window.__fyersMsgListener);
+            window.__fyersMsgListener = null;
+          }
+          setFyersConnected(true);
+          showToast('FYERS Connected', 'Live market data feed is active!', 'success');
+        };
+
+        const checkFyersStatus = async () => {
+          try {
+            const statusRes = await fetch(`${API_BASE}/api/status`);
+            const statusData = await statusRes.json();
+            if (statusData.fyers_connected) {
+              finishConnect();
+              return true;
+            }
+          } catch (e) { }
+          return false;
+        };
+
+        const onMessage = async (event) => {
+          if (event.data?.type === 'FYERS_CONNECTED') {
+            const connected = await checkFyersStatus();
+            if (!connected) {
+              setTimeout(checkFyersStatus, 800);
+            }
+          }
+        };
+        window.__fyersMsgListener = onMessage;
+        window.addEventListener('message', onMessage);
+
+        // Poll status every 1.5s for up to 2 minutes to detect successful login callback
+        window.__fyersPollTimer = setInterval(async () => {
+          checkCount++;
+          await checkFyersStatus();
+          if (checkCount > 80 && window.__fyersPollTimer) {
+            clearInterval(window.__fyersPollTimer);
+            window.__fyersPollTimer = null;
+          }
+        }, 1500);
+      } else {
+        showToast('Login Error', 'Could not generate FYERS login URL.', 'error');
+      }
+    } catch (e) {
+      showToast('Connection Error', e.message, 'error');
+    }
+  };
+
+  const currentOverview = activeInstrument === 'NIFTY' ? niftyOverview : sensexOverview;
+  const atmStrike = currentOverview?.atm_strike || 0;
+
+  return (
+    <div className="min-h-screen flex flex-col justify-between pb-14">
+      {/* Top Navigation & Sticky Spot Overview (Persists on Scroll) */}
+      <div>
+        <div className="sticky top-0 z-40 bg-slate-50/95 backdrop-blur-md shadow-xs pb-1">
+          <Header
+            activeInstrument={activeInstrument}
+            setActiveInstrument={handleInstrumentChange}
+            isPaperMode={isPaperMode}
+            setIsPaperMode={setIsPaperMode}
+            universalLots={universalLots}
+            setUniversalLots={setUniversalLots}
+            useHedge={useHedge}
+            setUseHedge={setUseHedge}
+            hedgeDistance={hedgeDistance}
+            setHedgeDistance={setHedgeDistance}
+            strikeRange={strikeRange}
+            setStrikeRange={handleStrikeRangeChange}
+            onSquareOffAll={handleSquareOffAll}
+            onOpenSettings={() => setIsSettingsOpen(true)}
+            onOpenMtmChart={() => setIsMtmChartOpen(true)}
+            onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
+            fyersConnected={fyersConnected}
+            xtsConnected={xtsConnected}
+            marginData={marginData}
+            onConnectFyers={handleConnectFyers}
+            lastTickTime={lastTickTime}
+            feedHealth={feedHealth}
+          />
+
+          {/* Spot Ticker & Expiry Bar - Fixed and shown when scrolling down */}
+          <TickerBar
+            niftyData={niftyOverview}
+            sensexData={sensexOverview}
+            activeInstrument={activeInstrument}
+            selectedExpiry={selectedExpiry}
+            setSelectedExpiry={setSelectedExpiry}
+            onOpenMtmChart={() => setIsMtmChartOpen(true)}
+          />
+
+          {/* Strategy Navigation Tabs */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between mx-4 my-2 gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 bg-slate-200/90 p-1 rounded-xl shadow-inner text-xs font-bold">
+              <button
+                onClick={() => setActiveTab('straddle')}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'straddle'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5 text-amber-500 fill-current" />
+                Straddle Matrix
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('rangeflow');
+                  if (activeInstrument !== 'SENSEX') {
+                    handleInstrumentChange('SENSEX');
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'rangeflow'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Target className="w-3.5 h-3.5" />
+                RangeFlow Engine (SENSEX)
+                {rangeflowData?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {rangeflowData?.active_trade && (
+                  <span className="bg-amber-400 text-slate-900 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    1 POS
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('vwap');
+                  if (activeInstrument !== 'SENSEX') {
+                    handleInstrumentChange('SENSEX');
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'vwap'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <TrendingDown className="w-3.5 h-3.5" />
+                10m VWAP Breakdown (SENSEX)
+                {vwapData?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {vwapData?.day_trades > 0 && (
+                  <span className="bg-indigo-400 text-slate-900 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    {vwapData.day_trades} TRD
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('apex');
+                  const targetInst = supertrendApexData?.instrument || (new Date().getDay() === 3 || new Date().getDay() === 4 ? 'SENSEX' : 'NIFTY');
+                  if (activeInstrument !== targetInst) {
+                    handleInstrumentChange(targetInst);
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'apex'
+                    ? 'bg-gradient-to-r from-sky-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-sky-300'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5 text-sky-300 fill-current" />
+                <span>Supertrend Apex Shield</span>
+                {supertrendApexData?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {supertrendApexData?.active_position && (
+                  <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    1 POS
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('martingale');
+                  if (activeInstrument !== 'NIFTY') {
+                    handleInstrumentChange('NIFTY');
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'martingale'
+                    ? 'bg-gradient-to-r from-amber-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-amber-300'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                <span>NIFTY Martingale</span>
+                {niftyMartingaleData?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {((niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)) > 0 && (
+                  <span className="bg-amber-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    {(niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)} LEGS
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setActiveTab('greeks')}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  portfolioGreeks.tier === 'RED'
+                    ? 'bg-rose-950 text-rose-100 border border-rose-500 shadow-[0_0_15px_rgba(244,63,94,0.5)] ring-2 ring-rose-500 animate-pulse font-black'
+                    : portfolioGreeks.tier === 'ORANGE'
+                      ? 'bg-orange-950 text-orange-200 border border-orange-500 shadow-[0_0_15px_rgba(249,115,22,0.4)] animate-pulse font-black'
+                      : activeTab === 'greeks'
+                        ? 'bg-slate-950 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Activity className={`w-3.5 h-3.5 ${
+                  portfolioGreeks.tier === 'RED'
+                    ? 'text-rose-400 animate-bounce'
+                    : portfolioGreeks.tier === 'ORANGE'
+                      ? 'text-orange-400 animate-pulse'
+                      : 'text-sky-400'
+                }`} />
+                <span>Greeks & Hedge</span>
+                {portfolioGreeks.tier === 'RED' ? (
+                  <span className="bg-rose-500 text-white text-[10px] px-1.5 py-0.2 rounded-full font-black animate-bounce shadow-md">
+                    🚨 {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
+                  </span>
+                ) : portfolioGreeks.tier === 'ORANGE' ? (
+                  <span className="bg-orange-500 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black animate-pulse shadow-sm">
+                    WATCH {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
+                  </span>
+                ) : (
+                  Array.isArray(positions) && positions.length > 0 && (
+                    <span className="bg-sky-500 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                      {positions.length}
+                    </span>
+                  )
+                )}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 text-xs">
+              {/* Additional Strategy-Specific Metrics */}
+              {activeTab === 'rangeflow' && (
+                <div className="hidden md:flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-500 font-medium">15M Channel Gap:</span>
+                  <span className={`font-mono font-bold px-2 py-0.5 rounded ${
+                    (rangeflowData?.range_gap || 0) >= 50
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                  }`}>
+                    {(rangeflowData?.range_gap || 0).toFixed(1)} pts {(rangeflowData?.range_gap || 0) >= 50 ? '✅' : '⚠️'}
+                  </span>
+                </div>
+              )}
+
+              {activeTab === 'vwap' && (
+                <div className="hidden md:flex items-center gap-1.5 text-xs">
+                  <span className="text-slate-500 font-medium">Synthetic ATM:</span>
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-300">
+                    {vwapData?.atm_strike || 84000}
+                  </span>
+                  <span className="text-slate-500 font-medium ml-1">Trades:</span>
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-300">
+                    {vwapData?.day_trades || 0} / {vwapData?.max_daily_trades || 4}
+                  </span>
+                </div>
+              )}
+
+              {activeTab === 'apex' && (
+                <div className="hidden md:flex items-center gap-2 text-xs">
+                  <span className="text-slate-500 font-medium">Supertrend:</span>
+                  <span className={`font-mono font-bold px-2 py-0.5 rounded border ${
+                    supertrendApexData?.supertrend?.trend === 1
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                      : 'bg-rose-100 text-rose-800 border-rose-300'
+                  }`}>
+                    {supertrendApexData?.supertrend?.label || 'BULLISH (GREEN)'}
+                  </span>
+                  <span className="text-slate-500 font-medium">Defense:</span>
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300">
+                    +50% SL | -₹7.5k Circuit
+                  </span>
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
+                    <Shield className="w-3 h-3 text-emerald-600" />
+                    15S ATM Hedge: BUY FIRST
+                  </span>
+                </div>
+              )}
+
+              {/* Permanent Live Portfolio Delta Monitor (ALWAYS VISIBLE across ALL TABS) */}
+              <div
+                onClick={() => setActiveTab('greeks')}
+                className="flex items-center gap-2 text-xs cursor-pointer hover:opacity-90 transition-all select-none"
+                title="Live Portfolio Delta • Click to open Greeks & Hedge terminal"
+              >
+                <span className="text-slate-500 font-medium hidden sm:inline">Monitoring:</span>
+                <span
+                  className={`font-mono font-bold px-2.5 py-0.5 rounded-lg border flex items-center gap-1.5 transition-all shadow-xs ${
+                    portfolioGreeks.tier === 'RED'
+                      ? 'bg-rose-950/95 text-rose-200 border-rose-500/90 shadow-[0_0_20px_rgba(244,63,94,0.65)] ring-2 ring-rose-500/60 font-black animate-pulse'
+                      : portfolioGreeks.tier === 'ORANGE'
+                        ? 'bg-orange-950/90 text-orange-200 border-orange-500/80 shadow-[0_0_15px_rgba(249,115,22,0.45)] ring-1 ring-orange-400/50 font-black animate-pulse'
+                        : 'bg-slate-900/95 text-sky-400 border-sky-500/40 shadow-[0_0_10px_rgba(56,189,248,0.25)]'
+                  }`}
+                >
+                  <span className="text-xs">
+                    {portfolioGreeks.tier === 'RED' ? '🚨' : portfolioGreeks.tier === 'ORANGE' ? '⚠️' : '🎯'}
+                  </span>
+                  <span>
+                    {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)} Unit Delta
+                  </span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Persistent Cross-Tab Delta Alert Banner (Shows when in Orange or Red zone on ANY other tab) */}
+        {activeTab !== 'greeks' && portfolioGreeks.tier !== 'BLUE' && (
+          <div
+            onClick={() => setActiveTab('greeks')}
+            className={`mx-4 my-2 p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all shadow-lg animate-in slide-in-from-top-2 ${
+              portfolioGreeks.tier === 'RED'
+                ? 'bg-rose-950/90 border-rose-500 text-rose-200 shadow-[0_0_20px_rgba(244,63,94,0.4)] animate-pulse ring-2 ring-rose-500/50'
+                : 'bg-orange-950/85 border-orange-500 text-orange-200 shadow-[0_0_15px_rgba(249,115,22,0.3)] ring-1 ring-orange-500/40'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 text-xs font-bold font-mono">
+              <span className="text-base">{portfolioGreeks.tier === 'RED' ? '🚨' : '⚠️'}</span>
+              <div>
+                <span className="uppercase tracking-wider">
+                  {portfolioGreeks.tier === 'RED' ? 'Critical Delta Breach' : 'Live Delta Drift Alert'}:
+                </span>{' '}
+                <strong className={portfolioGreeks.tier === 'RED' ? 'text-rose-100 text-sm' : 'text-orange-100 text-sm'}>
+                  {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)} Unit Delta
+                </strong>{' '}
+                <span className="opacity-90 font-normal">
+                  ({portfolioGreeks.tier === 'RED' ? 'Range Broken > ±300' : 'Watch Zone Breached > ±150'})
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs font-bold underline decoration-dotted bg-slate-900/70 px-3 py-1 rounded-lg border border-white/10 hover:bg-slate-900">
+              <span>View Greeks & Re-Hedge</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </div>
+          </div>
+        )}
+
+        {/* Main Option Chain & Straddle Matrix OR RangeFlow View OR VWAP Breakdown View */}
+        {activeTab === 'straddle' ? (
+          <StraddleTable
+            strikes={strikes}
+            atmStrike={atmStrike}
+            onSingleOrder={handleSingleOrder}
+            onStraddleOrder={handleStraddleOrder}
+            universalLots={universalLots}
+            activeInstrument={activeInstrument}
+            useHedge={useHedge}
+            hedgeDistance={hedgeDistance}
+            positions={positions}
+          />
+        ) : activeTab === 'rangeflow' ? (
+          <RangeFlowView
+            rangeflowData={rangeflowData}
+            isPaperMode={isPaperMode}
+            onUpdateConfig={handleUpdateRangeflowConfig}
+            onSimulationAction={handleSimulationAction}
+            onExitTrade={handleExitRangeflowTrade}
+            onStopAndSquareOff={handleStopAndSquareOffRangeflow}
+            showToast={showToast}
+          />
+        ) : activeTab === 'vwap' ? (
+          <VwapBreakdownView
+            vwapData={vwapData}
+            isPaperMode={isPaperMode}
+            apiBase={API_BASE}
+            onUpdateConfig={handleUpdateVwapConfig}
+            onSimulationAction={handleVwapSimulationAction}
+            onExitTrade={handleExitVwapTrade}
+            onStopAndSquareOff={handleStopAndSquareOffVwap}
+            onSyncVwap={handleSyncVwap}
+            onResetVwap={handleResetVwapDay}
+            showToast={showToast}
+          />
+        ) : activeTab === 'apex' ? (
+          <SupertrendApexView
+            apexData={supertrendApexData}
+            isPaperMode={isPaperMode}
+            onUpdateConfig={handleUpdateApexConfig}
+            onSimulationAction={handleApexSimulationAction}
+            onExitTrade={handleExitApexTrade}
+            onStopAndSquareOff={handleStopAndSquareOffApex}
+            showToast={showToast}
+          />
+        ) : activeTab === 'martingale' ? (
+          <NiftyMartingaleView
+            martingaleData={niftyMartingaleData}
+            isPaperMode={isPaperMode}
+            onUpdateConfig={handleUpdateMartingaleConfig}
+            onSimulationAction={handleMartingaleSimulationAction}
+            onExitLeg={handleExitMartingaleLeg}
+            onStopAndSquareOff={handleStopAndSquareOffMartingale}
+            showToast={showToast}
+          />
+        ) : (
+          <GreeksHedgeView
+            positions={positions}
+            niftyOverview={niftyOverview}
+            sensexOverview={sensexOverview}
+            strikesCache={strikesCacheRef.current}
+            isPaperMode={isPaperMode}
+            mtm={mtm}
+            onRefreshPositions={fetchPositions}
+            onExecuteHedge={(rec) => {
+              handleSingleOrder(null, rec.action, 0, rec.strike, rec.optType);
+            }}
+          />
+        )}
+      </div>
+
+      {/* Docked Collapsible Net Positions Drawer */}
+      <PositionDrawer
+        positions={positions}
+        mtm={mtm}
+        onExitPosition={handleExitPosition}
+        onSquareOffAll={handleSquareOffAll}
+        onSquareOffStrategy={handleSquareOffStrategy}
+        isPaperMode={isPaperMode}
+        strikesCache={strikesCacheRef.current}
+        niftyOverview={niftyOverview}
+        sensexOverview={sensexOverview}
+        onRollPosition={handleRollPosition}
+        onSetTargetSL={handleSetTargetSL}
+        onUpdatePaperMargin={handleUpdatePaperMargin}
+        globalTarget={globalTargetMtm}
+        globalSL={globalSlMtm}
+        globalTargetPct={globalTargetPct}
+        globalSlPct={globalSlPct}
+        onSetGlobalTargetSL={handleSetGlobalTargetSL}
+        onOpenMtmChart={() => setIsMtmChartOpen(true)}
+      />
+
+      {/* Real-Time Intraday MTM Line Chart Modal */}
+      <MtmChartModal
+        isOpen={isMtmChartOpen}
+        onClose={() => setIsMtmChartOpen(false)}
+        isPaperMode={isPaperMode}
+        liveMtm={liveMtm}
+        paperMtm={paperMtm}
+        latestSnapshot={latestMtmSnapshot}
+        apiBase={API_BASE}
+      />
+
+      {/* Settings & Credentials Modal */}
+      <SettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        onSaveCredentials={handleSaveCredentials}
+        onConnectFyers={handleConnectFyers}
+        fyersConnected={fyersConnected}
+      />
+
+      {/* Live Feed & Pre-Market Diagnostics Dashboard Modal */}
+      <DiagnosticsModal
+        isOpen={isDiagnosticsOpen}
+        onClose={() => setIsDiagnosticsOpen(false)}
+        apiBase={API_BASE}
+        onConnectFyers={handleConnectFyers}
+        showToast={showToast}
+      />
+
+      {/* Floating Notification Toast */}
+      {toast && (
+        <div className={`fixed top-16 right-5 z-50 flex items-start gap-2.5 p-3.5 rounded-xl shadow-xl border glass-panel transition-all animate-in fade-in slide-in-from-top-3 ${toast.type === 'error'
+          ? 'bg-rose-50/95 border-rose-300 text-rose-900'
+          : toast.type === 'warning'
+            ? 'bg-amber-50/95 border-amber-300 text-amber-900'
+            : 'bg-emerald-50/95 border-emerald-300 text-emerald-900'
+          }`}>
+          {toast.type === 'error' ? (
+            <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+          )}
+          <div>
+            <div className="font-bold text-xs">{toast.title}</div>
+            <div className="text-[11px] opacity-90">{toast.message}</div>
+          </div>
+        </div>
+      )}
+
+      {/* Zero-Latency Bottom-Center HUD Notification Capsule (Auto-vanishes after 1.0s) */}
+      {orderHud && (
+        <div
+          key={orderHud.id}
+          className="fixed bottom-7 left-1/2 -translate-x-1/2 z-50 pointer-events-none hud-capsule-animate select-none"
+        >
+          <div
+            className={`flex items-center gap-2.5 px-4 py-2 rounded-full font-mono text-xs font-black shadow-2xl backdrop-blur-2xl border tracking-tight ${
+              orderHud.theme === 'emerald'
+                ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/80 shadow-[0_0_25px_rgba(16,185,129,0.5)] ring-1 ring-emerald-400/50'
+                : orderHud.theme === 'rose'
+                  ? 'bg-rose-950/95 text-rose-200 border-rose-500/80 shadow-[0_0_25px_rgba(244,63,94,0.5)] ring-1 ring-rose-400/50'
+                  : orderHud.theme === 'amber'
+                    ? 'bg-amber-950/95 text-amber-200 border-amber-500/80 shadow-[0_0_25px_rgba(245,158,11,0.5)] ring-1 ring-amber-400/50'
+                    : 'bg-indigo-950/95 text-indigo-200 border-indigo-500/80 shadow-[0_0_25px_rgba(99,102,241,0.5)] ring-1 ring-indigo-400/50'
+            }`}
+          >
+            <span className="text-sm">
+              {orderHud.theme === 'emerald' ? '🟢' : orderHud.theme === 'rose' ? '🔴' : orderHud.theme === 'amber' ? '🟠' : '🟣'}
+            </span>
+            <span className="tracking-wider uppercase font-black text-white">
+              {orderHud.action} ORDER SENT:
+            </span>
+            {orderHud.symbol && (
+              <span className="text-slate-300 font-bold truncate max-w-[200px]">
+                {orderHud.symbol}
+              </span>
+            )}
+            {orderHud.qty > 0 && (
+              <>
+                <span className="text-slate-500">|</span>
+                <span className="text-white font-extrabold">{orderHud.qty} Qty</span>
+              </>
+            )}
+            {orderHud.price > 0 && (
+              <>
+                <span className="text-slate-500">@</span>
+                <span className="text-emerald-300 font-extrabold">₹{orderHud.price.toFixed(2)}</span>
+              </>
+            )}
+            {orderHud.message && (
+              <span className="text-slate-300 font-normal">
+                ({orderHud.message})
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
