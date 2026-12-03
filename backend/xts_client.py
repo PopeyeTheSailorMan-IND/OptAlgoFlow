@@ -30,8 +30,11 @@ class XTSInteractiveClient:
         self.cached_positions: List[Dict] = []
         self._last_balance_time: float = 0.0
         self._last_positions_time: float = 0.0
+        self._last_orders_time: float = 0.0
+        self.cached_orders: List[Dict] = []
         self._balance_lock = asyncio.Lock()
         self._positions_lock = asyncio.Lock()
+        self._orders_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
         self._last_login_success_at: float = 0.0
         self._is_dealer_account: Optional[bool] = None
@@ -115,6 +118,23 @@ class XTSInteractiveClient:
             except Exception as e:
                 return {"success": False, "message": f"XTS connection error: {str(e)}"}
 
+    def _get_order_client_code(self) -> str:
+        """Resolves clientID for XTS order placement/cancellation (PRO logins use '*****')."""
+        is_pro = (
+            getattr(self, "is_pro_client", False)
+            or str(self.client_id).upper().startswith("PRO")
+            or settings.XTS_IX_PRO_PLACEHOLDER_CLIENT_ID == "*****"
+        )
+        return "*****" if is_pro else (settings.XTS_IX_PRO_PLACEHOLDER_CLIENT_ID or self.client_id)
+
+    @staticmethod
+    def _is_token_error(resp_obj, data_obj: Dict) -> bool:
+        return (
+            resp_obj.status_code == 401
+            or data_obj.get("code") in ("e-token-0002", "e-session-0001", "e-token-0001", "e-token-0003")
+            or "token" in str(data_obj.get("description", "")).lower()
+        )
+
     async def place_order(
         self,
         exchange_segment: str,        # "NSEFO" or "BSEFO"
@@ -133,16 +153,7 @@ class XTSInteractiveClient:
                 return {"success": False, "message": "XTS is not authenticated."}
 
         url = self._get_interactive_url("orders")
-        
-        # PRO order resolution:
-        # In Symphony XTS, PRO logins must use placeholder (*****) for order placement (POST/PUT/DELETE).
-        # Passing real ID (e.g. PRO61) causes exchange gateway to treat it as a retail CLI order and reject it.
-        is_pro = (
-            getattr(self, "is_pro_client", False)
-            or str(self.client_id).upper().startswith("PRO")
-            or settings.XTS_IX_PRO_PLACEHOLDER_CLIENT_ID == "*****"
-        )
-        client_code = "*****" if is_pro else (settings.XTS_IX_PRO_PLACEHOLDER_CLIENT_ID or self.client_id)
+        client_code = self._get_order_client_code()
 
         # Validity: SENSEX (BSEFO) requires EOS (End of Session) per exchange rules; NIFTY (NSEFO) uses DAY
         tif = "EOS" if (exchange_segment == "BSEFO" or "SENSEX" in (symbol_name or "").upper()) else "DAY"
@@ -197,6 +208,176 @@ class XTSInteractiveClient:
             return {"success": False, "message": data.get("description", "Order placement failed")}
         except Exception as e:
             return {"success": False, "message": str(e)}
+
+    @staticmethod
+    def parse_order_record(order: Dict) -> Dict:
+        """Normalizes raw XTS orderbook record into standard status, filled qty, and avg fill price."""
+        raw_status = str(order.get("OrderStatus") or "").strip()
+        upper_status = raw_status.upper().replace(" ", "")
+        order_qty = int(float(order.get("OrderQuantity") or 0))
+        filled_qty = int(float(order.get("CumulativeQuantity") or order.get("TradedQuantity") or 0))
+        leaves_qty = int(float(order.get("LeavesQuantity") or max(0, order_qty - filled_qty)))
+        avg_price = float(
+            order.get("OrderAverageTradedPrice")
+            or order.get("AverageTradedPrice")
+            or 0.0
+        )
+        limit_price = float(order.get("OrderPrice") or 0.0)
+
+        if upper_status in ("FILLED", "COMPLETE", "TRADED"):
+            norm_status = "FILLED"
+        elif upper_status in ("PARTIALLYFILLED", "PARTIALLYTRADED"):
+            norm_status = "PARTIALLY_FILLED"
+        elif upper_status in ("CANCELLED", "CANCELED"):
+            norm_status = "CANCELLED"
+        elif upper_status in ("REJECTED", "FAILED"):
+            norm_status = "REJECTED"
+        elif upper_status in ("NEW", "OPEN", "PENDINGNEW", "REPLACED", "PENDINGREPLACE", "TRIGGERPENDING"):
+            norm_status = "OPEN"
+        else:
+            norm_status = upper_status or "UNKNOWN"
+
+        return {
+            "app_order_id": int(order.get("AppOrderID") or 0),
+            "symbol": str(order.get("TradingSymbol") or ""),
+            "side": str(order.get("OrderSide") or "").upper(),
+            "status": norm_status,
+            "raw_status": raw_status,
+            "order_qty": order_qty,
+            "filled_qty": filled_qty,
+            "leaves_qty": leaves_qty,
+            "avg_price": round(avg_price, 4),
+            "limit_price": round(limit_price, 4),
+            "reject_reason": str(order.get("CancelRejectReason") or ""),
+            "raw": order,
+        }
+
+    async def get_orders(self, force: bool = False) -> List[Dict]:
+        """Fetches live order book from XTS Interactive API (supports dealer & client accounts)."""
+        now = time.time()
+        if not force and self.cached_orders and (now - self._last_orders_time < 0.35):
+            return self.cached_orders
+
+        if not self.is_connected or not self.token:
+            await self.login()
+            if not self.is_connected:
+                return self.cached_orders
+
+        async with self._orders_lock:
+            if not force and self.cached_orders and (time.time() - self._last_orders_time < 0.35):
+                return self.cached_orders
+
+            client = self._get_client()
+            dealer_failed = False
+
+            if self._is_dealer_account is not False:
+                dealer_url = self._get_interactive_url("orders/dealerorderbook")
+                try:
+                    res = await client.get(dealer_url, headers=self._get_headers())
+                    data = res.json()
+                    if self._is_token_error(res, data):
+                        login_res = await self.login()
+                        if login_res.get("success"):
+                            res = await client.get(dealer_url, headers=self._get_headers())
+                            data = res.json()
+                    if data.get("type") == "success":
+                        self._is_dealer_account = True
+                        orders = data.get("result", []) or []
+                        if self.client_id:
+                            target_cid = str(self.client_id).strip().upper()
+                            orders = [
+                                o for o in orders
+                                if not o.get("ClientID") or str(o.get("ClientID")).strip().upper() in (target_cid, "*****")
+                            ]
+                        self.cached_orders = orders
+                        self._last_orders_time = time.time()
+                        return orders
+                    if data.get("code") in ("e-orders-0001", "e-portfolio-0005") or "no data" in str(data.get("description", "")).lower():
+                        self._is_dealer_account = True
+                        self.cached_orders = []
+                        self._last_orders_time = time.time()
+                        return []
+                    dealer_failed = True
+                except Exception as e:
+                    dealer_failed = True
+                    print(f"[XTS] Dealer orderbook error: {e}")
+
+            if self._is_dealer_account and dealer_failed:
+                return self.cached_orders
+
+            url = self._get_interactive_url(f"orders?clientID={self._get_order_client_code()}")
+            try:
+                res = await client.get(url, headers=self._get_headers())
+                data = res.json()
+                if self._is_token_error(res, data):
+                    login_res = await self.login()
+                    if login_res.get("success"):
+                        res = await client.get(url, headers=self._get_headers())
+                        data = res.json()
+                if data.get("type") == "success":
+                    orders = data.get("result", []) or []
+                    if isinstance(orders, dict):
+                        orders = [orders]
+                    self.cached_orders = orders
+                    self._last_orders_time = time.time()
+                    return orders
+            except Exception as e:
+                print(f"[XTS] Orderbook error: {e}")
+
+            return self.cached_orders
+
+    async def get_order_details(self, app_order_id: int, force: bool = True) -> Optional[Dict]:
+        """Fetches normalized status and fill details for a single AppOrderID."""
+        orders = await self.get_orders(force=force)
+        target_id = int(app_order_id)
+        for o in orders:
+            try:
+                if int(o.get("AppOrderID") or 0) == target_id:
+                    return self.parse_order_record(o)
+            except Exception:
+                continue
+        return None
+
+    async def cancel_order(self, app_order_id: int) -> Dict:
+        """Cancels an open order on XTS Interactive Gateway by AppOrderID."""
+        if not self.is_connected or not self.token:
+            await self.login()
+            if not self.is_connected:
+                return {"success": False, "message": "XTS is not authenticated."}
+
+        client_code = self._get_order_client_code()
+        url = self._get_interactive_url(f"orders?appOrderID={int(app_order_id)}&clientID={client_code}")
+
+        try:
+            client = self._get_client()
+            async with self._order_lock:
+                now = time.time()
+                elapsed = now - self._last_order_time
+                if elapsed < self._min_order_interval:
+                    await asyncio.sleep(self._min_order_interval - elapsed)
+                res = await client.delete(url, headers=self._get_headers())
+                self._last_order_time = time.time()
+
+            data = res.json()
+            if self._is_token_error(res, data):
+                login_res = await self.login()
+                if login_res.get("success"):
+                    async with self._order_lock:
+                        res = await client.delete(url, headers=self._get_headers())
+                        self._last_order_time = time.time()
+                    data = res.json()
+
+            if data.get("type") == "success":
+                self._last_orders_time = 0.0
+                return {"success": True, "order_id": int(app_order_id), "data": data}
+            return {
+                "success": False,
+                "order_id": int(app_order_id),
+                "message": data.get("description", "Cancel order failed"),
+                "data": data,
+            }
+        except Exception as e:
+            return {"success": False, "order_id": int(app_order_id), "message": str(e)}
 
     async def get_positions(self, force: bool = False) -> List[Dict]:
         """

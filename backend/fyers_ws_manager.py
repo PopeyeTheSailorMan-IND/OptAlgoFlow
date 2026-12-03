@@ -150,6 +150,12 @@ class FyersWebSocketManager:
                     pos_symbols.add(fyers_sym)
         except Exception:
             pass
+        try:
+            from nifty_martingale_engine import nifty_martingale_engine
+            for fs in nifty_martingale_engine.get_locked_fyers_symbols():
+                pos_symbols.add(fs)
+        except Exception:
+            pass
         return list(pos_symbols)
 
     def _collect_desired_symbols(self) -> List[str]:

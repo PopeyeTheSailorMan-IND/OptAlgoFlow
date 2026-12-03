@@ -520,8 +520,8 @@ async def background_tick_stream():
                 mart_active = bool(
                     nifty_martingale_engine.is_active
                     or nifty_martingale_engine.is_simulation
-                    or nifty_martingale_engine.ce_leg.get("state") == "IN_TRADE"
-                    or nifty_martingale_engine.pe_leg.get("state") == "IN_TRADE"
+                    or nifty_martingale_engine.ce_leg.get("state") in ("IN_TRADE", "WAITING_REENTRY")
+                    or nifty_martingale_engine.pe_leg.get("state") in ("IN_TRADE", "WAITING_REENTRY")
                 )
 
                 payload_dict = {
@@ -1124,23 +1124,30 @@ async def reset_supertrend_apex():
     return {"success": True, "data": result}
 
 # =============================================================
-# NIFTY OPTIONS STRANGLE MARTINGALE LADDER REST ENDPOINTS
+# NIFTY MARTINGALE BUY REST ENDPOINTS
 # =============================================================
 
 @app.get("/api/nifty-martingale/status")
 async def get_nifty_martingale_status():
-    """Returns current NIFTY Martingale Ladder status, telemetry and leg metrics."""
+    """Returns current NIFTY MARTINGALE BUY status, telemetry and leg metrics."""
     return nifty_martingale_engine.get_status()
 
 @app.post("/api/nifty-martingale/config")
 async def update_nifty_martingale_config(payload: Dict[str, Any]):
-    """Updates NIFTY Martingale Ladder configuration (tranches, hedge, thursday filter, active state)."""
+    """Updates NIFTY MARTINGALE BUY configuration (is_paper, active/side flags)."""
     updated = nifty_martingale_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/nifty-martingale/mode")
+async def set_nifty_martingale_mode(payload: Dict[str, Any]):
+    """Switches active side trading mode (CE_ONLY, PE_ONLY, BOTH, START_CE, PAUSE_CE, START_PE, PAUSE_PE)."""
+    mode = str(payload.get("mode", "BOTH"))
+    updated = await nifty_martingale_engine.set_trade_mode(mode)
     return {"success": True, "data": updated}
 
 @app.post("/api/nifty-martingale/simulation-action")
 async def trigger_nifty_martingale_simulation_action(payload: Dict[str, Any]):
-    """Triggers interactive simulation actions for NIFTY Martingale Ladder."""
+    """Triggers interactive simulation actions for NIFTY MARTINGALE BUY."""
     action = payload.get("action", "")
     params = payload.get("params", {})
     result = await nifty_martingale_engine.trigger_simulation_action(action, **params)
@@ -1148,30 +1155,16 @@ async def trigger_nifty_martingale_simulation_action(payload: Dict[str, Any]):
 
 @app.post("/api/nifty-martingale/exit-leg")
 async def exit_nifty_martingale_leg(payload: Dict[str, Any]):
-    """Manually exits a specific leg (CE or PE or BOTH)."""
-    side = payload.get("side", "BOTH").upper()
-    if side in ["CE", "BOTH"] and nifty_martingale_engine.ce_leg["state"] == "IN_TRADE":
-        await nifty_martingale_engine._close_leg("CE", "MANUAL_EXIT", nifty_martingale_engine.ce_leg["current_ltp"], nifty_martingale_engine.ce_leg["hedge_ltp"])
-    if side in ["PE", "BOTH"] and nifty_martingale_engine.pe_leg["state"] == "IN_TRADE":
-        await nifty_martingale_engine._close_leg("PE", "MANUAL_EXIT", nifty_martingale_engine.pe_leg["current_ltp"], nifty_martingale_engine.pe_leg["hedge_ltp"])
-    return {"success": True, "data": nifty_martingale_engine.get_status()}
+    """Manually exits a specific leg (CE or PE or BOTH) and cancels its pending limits."""
+    side = str(payload.get("side", "BOTH")).upper()
+    result = await nifty_martingale_engine.exit_leg(side, reason="MANUAL_EXIT")
+    return {"success": True, "data": result}
 
 @app.post("/api/nifty-martingale/stop-and-square-off")
 async def stop_and_square_off_nifty_martingale():
-    """Stops automation and squares off any open CE or PE positions."""
-    nifty_martingale_engine.is_active = False
-    if nifty_martingale_engine.ce_leg["state"] == "IN_TRADE":
-        await nifty_martingale_engine._close_leg("CE", "STOP_AND_SQUARE_OFF", nifty_martingale_engine.ce_leg["current_ltp"], nifty_martingale_engine.ce_leg["hedge_ltp"])
-    if nifty_martingale_engine.pe_leg["state"] == "IN_TRADE":
-        await nifty_martingale_engine._close_leg("PE", "STOP_AND_SQUARE_OFF", nifty_martingale_engine.pe_leg["current_ltp"], nifty_martingale_engine.pe_leg["hedge_ltp"])
-    if nifty_martingale_engine.ce_hedge.get("is_open"):
-        await nifty_martingale_engine._close_peak_hedge("CE", nifty_martingale_engine.ce_hedge.get("current_ltp", 0.5), "STOP_AND_SQUARE_OFF")
-    if nifty_martingale_engine.pe_hedge.get("is_open"):
-        await nifty_martingale_engine._close_peak_hedge("PE", nifty_martingale_engine.pe_hedge.get("current_ltp", 0.5), "STOP_AND_SQUARE_OFF")
-    nifty_martingale_engine.state = "IDLE"
-    nifty_martingale_engine.last_status_message = "Strategy stopped and all open Martingale legs squared off."
-    nifty_martingale_engine._save_persisted_state()
-    return {"success": True, "data": nifty_martingale_engine.get_status()}
+    """Stops automation, cancels pending BUY LIMIT orders, and squares off any open CE/PE positions."""
+    result = await nifty_martingale_engine.stop_and_square_off()
+    return {"success": True, "data": result}
 
 @app.post("/api/nifty-martingale/reset")
 async def reset_nifty_martingale():

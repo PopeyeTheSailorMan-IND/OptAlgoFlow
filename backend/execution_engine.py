@@ -282,12 +282,16 @@ class ExecutionEngine:
         is_paper: bool,
         tag: str = "",
         strike: Optional[int] = None,
-        opt_type: Optional[str] = None
+        opt_type: Optional[str] = None,
+        limit_price: Optional[float] = None
     ) -> List[Dict]:
-        """Executes a single leg with MPO and Auto-Slicing in exact lot-size multiples."""
+        """Executes a single leg with MPO (or explicit limit_price) and Auto-Slicing in exact lot-size multiples."""
         real_inst = self.resolve_instrument(instrument, strike, symbol)
         lot_size = self.get_lot_size(real_inst)
-        mpo_limit = self.calculate_mpo_price(ltp, action)
+        if limit_price is not None and limit_price > 0:
+            order_limit = max(0.05, round_to_tick(float(limit_price), 0.05))
+        else:
+            order_limit = self.calculate_mpo_price(ltp, action)
         slices = self.slice_order_qty(real_inst, qty, strike, symbol)
         slice_count = len(slices)
         execution_results = []
@@ -295,13 +299,14 @@ class ExecutionEngine:
             order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
             timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
             if is_paper:
+                fill_px = order_limit if (limit_price is not None and limit_price > 0) else ltp
                 self._update_paper_position(
                     symbol=symbol,
                     instrument=real_inst,
                     action=action,
                     qty=slice_qty,
                     lots=int(slice_qty / lot_size),
-                    price=ltp,
+                    price=fill_px,
                     product_type=product_type,
                     strategy_tag=tag or "MANUAL"
                 )
@@ -311,12 +316,13 @@ class ExecutionEngine:
                     "action": action,
                     "slice": f"{slice_idx + 1}/{slice_count}",
                     "qty": slice_qty,
-                    "mpo_price": mpo_limit,
-                    "filled_price": ltp,
+                    "mpo_price": order_limit,
+                    "filled_price": fill_px,
                     "status": "FILLED",
                     "mode": "PAPER",
+                    "tag": tag,
                     "timestamp": timestamp,
-                    "message": f"Simulated MPO {action} filled @ ₹{ltp:.2f} (Limit: ₹{mpo_limit:.2f})"
+                    "message": f"Simulated {action} filled @ ₹{fill_px:.2f} (Limit: ₹{order_limit:.2f})"
                 }
                 self._log_paper_trade(result)
             else:
@@ -324,13 +330,14 @@ class ExecutionEngine:
                     symbol=symbol,
                     action=action,
                     qty=slice_qty,
-                    limit_price=mpo_limit,
+                    limit_price=order_limit,
                     product_type=product_type,
                     order_id=order_id,
                     instrument=real_inst,
                     strike=strike,
                     opt_type=opt_type
                 )
+                result["tag"] = tag
             execution_results.append(result)
             self.order_logs.insert(0, result)
         return execution_results
@@ -496,7 +503,8 @@ class ExecutionEngine:
             is_paper=req.is_paper,
             tag=req.tag or "OptAlgoFlow",
             strike=norm_strike,
-            opt_type=norm_opt
+            opt_type=norm_opt,
+            limit_price=req.limit_price
         )
         return {
             "success": True,
@@ -505,6 +513,91 @@ class ExecutionEngine:
             "total_qty": req.qty,
             "slices": main_slices,
             "hedge_order": None
+        }
+
+    async def resolve_order_fills(
+        self,
+        slices: List[Dict],
+        fallback_ltp: float,
+        is_paper: bool,
+        wait_seconds: float = 2.5
+    ) -> Dict:
+        """
+        Resolves actual broker fill quantity & volume-weighted average fill price for executed slices.
+        In Paper mode, returns exact simulated fill price immediately.
+        In Live XTS mode, briefly polls order book for actual OrderAverageTradedPrice.
+        """
+        if not slices:
+            return {"filled_qty": 0, "avg_fill_price": round(fallback_ltp, 2), "all_filled": False, "open_order_ids": []}
+
+        if is_paper:
+            tot_qty = sum(int(s.get("qty", 0)) for s in slices if s.get("status") == "FILLED")
+            tot_val = sum(int(s.get("qty", 0)) * float(s.get("filled_price", fallback_ltp)) for s in slices if s.get("status") == "FILLED")
+            avg_px = round(tot_val / tot_qty, 2) if tot_qty > 0 else round(fallback_ltp, 2)
+            return {
+                "filled_qty": tot_qty,
+                "avg_fill_price": avg_px,
+                "all_filled": tot_qty > 0,
+                "open_order_ids": [],
+            }
+
+        xts_ids: List[int] = []
+        for s in slices:
+            oid = s.get("order_id")
+            if oid is not None and str(oid).isdigit() and s.get("status") == "PLACED":
+                xts_ids.append(int(oid))
+
+        if not xts_ids or not self.xts_client or not self.xts_client.is_connected:
+            tot_qty = sum(int(s.get("qty", 0)) for s in slices if s.get("status") in ("FILLED", "PLACED"))
+            return {
+                "filled_qty": tot_qty,
+                "avg_fill_price": round(fallback_ltp, 2),
+                "all_filled": tot_qty > 0,
+                "open_order_ids": [],
+            }
+
+        deadline = asyncio.get_event_loop().time() + max(0.2, wait_seconds)
+        parsed_by_id: Dict[int, Dict] = {}
+
+        while True:
+            orders = await self.xts_client.get_orders(force=True)
+            parsed_by_id = {}
+            for o in orders:
+                try:
+                    oid = int(o.get("AppOrderID") or 0)
+                    if oid in xts_ids:
+                        parsed_by_id[oid] = self.xts_client.parse_order_record(o)
+                except Exception:
+                    continue
+
+            all_terminal = len(parsed_by_id) == len(xts_ids) and all(
+                p["status"] in ("FILLED", "CANCELLED", "REJECTED") for p in parsed_by_id.values()
+            )
+            if all_terminal or asyncio.get_event_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.15)
+
+        tot_filled = 0
+        tot_val = 0.0
+        open_ids: List[int] = []
+        for oid in xts_ids:
+            p = parsed_by_id.get(oid)
+            if not p:
+                continue
+            f_qty = int(p.get("filled_qty") or 0)
+            f_px = float(p.get("avg_price") or 0.0)
+            if f_qty > 0:
+                tot_filled += f_qty
+                tot_val += f_qty * (f_px if f_px > 0 else fallback_ltp)
+            if p["status"] in ("OPEN", "PARTIALLY_FILLED"):
+                open_ids.append(oid)
+
+        avg_px = round(tot_val / tot_filled, 2) if tot_filled > 0 else round(fallback_ltp, 2)
+        return {
+            "filled_qty": tot_filled,
+            "avg_fill_price": avg_px,
+            "all_filled": (len(open_ids) == 0 and tot_filled > 0),
+            "open_order_ids": open_ids,
         }
 
     async def execute_straddle_order(self, req: StraddleOrderRequest) -> Dict:
@@ -1434,7 +1527,7 @@ class ExecutionEngine:
                         try:
                             from nifty_martingale_engine import nifty_martingale_engine
                             for leg in (getattr(nifty_martingale_engine, "ce_leg", None), getattr(nifty_martingale_engine, "pe_leg", None)):
-                                if leg and leg.get("state") == "IN_TRADE" and symbol in (leg.get("symbol"), leg.get("hedge_symbol")):
+                                if leg and leg.get("state") == "IN_TRADE" and symbol == leg.get("symbol"):
                                     strat_tag = "MARTINGALE"
                                     break
                         except Exception:

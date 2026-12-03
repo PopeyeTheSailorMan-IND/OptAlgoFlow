@@ -1,81 +1,84 @@
 import asyncio
 import json
-import math
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any, Tuple
-from pathlib import Path
 
-from config import settings, BASE_DIR
+from config import BASE_DIR
 from models import OrderRequest
 from instrument_master import instrument_master
-from execution_engine import execution_engine
+from execution_engine import execution_engine, round_to_tick
 from option_chain_engine import option_chain_engine
-from telegram_notifier import telegram_notifier
+from xts_client import xts_client
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-class NiftyMartingaleLadderEngine:
+
+class NiftyMartingaleBuyEngine:
     """
-    NIFTY OPTIONS STRANGLE MARTINGALE LADDER (STEP 15 · DEPTH 4)
-    Intraday Option Selling Strategy Engine
-    Prop Firm Audited Edition
-    
-    Key Pillars:
-    1. Dual Independence: CE and PE legs operate as 100% decoupled state machines.
-    2. Bounded Martingale: Sizing schedule [1, 1, 2, 4] lots per tranche capped rigidly at Depth 4 (8 lots max).
-    3. Strict Stop Loss: If a leg reaches Level 4 and moves another 15 pts against the position (P_0 + 60),
-       a HARD STOP-LOSS triggers immediately (-Rs. 14,625 per tranche @ 65 qty). Leg stays halted for the day.
-    4. Continuous Re-Entry: When a leg exits in PROFIT, it resets to Level 1 and immediately sells 1 lot
-       on the SAME strike at current market price if time < 15:10 IST.
-    5. No-Trade Thursday Rule: Strictly skips Thursdays to avoid 5-DTE slow-decay trend drag.
-    6. Timing: 09:20:00 Entry | 15:10:00 Re-entry cutoff | 15:15:00 EOD Mandatory Square-Off.
-    7. Auto-Hedge: +/- 15 strikes from ATM for RMS margin relief.
+    NIFTY MARTINGALE BUY (Option Buying Only · L1–L6 · Auto-Sliced > 1000 Qty)
+
+    Core Rules:
+    1. Buying Only: BUY entries, SELL exits. Zero option selling, zero hedges.
+    2. 09:20 ATM Lock: At 09:20:00 IST, lock ATM strike for CE & PE for the entire day.
+    3. Independent Sides: CE & PE run independently; user can enable CE only, PE only, or both.
+    4. Ladder Schedule (Lot size = 65):
+       - L1: 1 lot  (65)   -> Target = L1_Fill + 2.0
+       - L2: 1 lot  (65)   @ L1_Fill - 5.0 -> Total 2 lots  (130),  Target = L2_Fill + 6.0
+       - L3: 2 lots (130)  @ L2_Fill - 5.0 -> Total 4 lots  (260),  Target = L3_Fill + 6.0
+       - L4: 4 lots (260)  @ L3_Fill - 5.0 -> Total 8 lots  (520),  Target = L4_Fill + 6.0
+       - L5: 8 lots (520)  @ L4_Fill - 5.0 -> Total 16 lots (1040), Target = L5_Fill + 6.0
+       - L6: 16 lots (1040) @ L5_Fill - 5.0 -> Total 32 lots (2080), Target = L6_Fill + 6.0
+    5. Pre-Placed BUY LIMIT Orders: Always keeps 2 upcoming levels armed on XTS (up to L6),
+       auto-sliced whenever qty > 1000 (max 975 qty per slice).
+    6. Hard SL: L6_Fill - 5.0 (active once L6 fills). Cancels pending orders, exits all qty,
+       and halts that leg until manually restarted by the user.
+    7. Re-Entry Rule: After any target exit at Actual Exit Price T, stay flat until
+       LTP >= T + 4.0 OR LTP <= T - 6.0, then start fresh L1.
+    8. Timing: 09:20:00 Lock & Start | 15:00:00 No new L1 entries (open trades keep averaging)
+       | 15:15:00 Cancel all pending orders & mandatory market square-off.
     """
+
     def __init__(self):
+        self.strategy_name: str = "NIFTY MARTINGALE BUY"
         self.instrument: str = "NIFTY"
-        self.tranches: int = 1
         self.lot_size: int = 65
         self.is_active: bool = False
-        self.is_simulation: bool = False
         self.is_paper: bool = False
-        
-        # Strategy Parameters
-        self.step_pts: float = 15.0
-        self.depth_cap: int = 4
-        self.sl_pts: float = 60.0
-        self.target_reversion_pts: float = 15.0
-        self.use_hedge: bool = True
-        self.hedge_distance: int = 15  # +/- 15 strikes (750 pts)
-        self.skip_thursday: bool = True
-        
-        # Schedule Base [1, 1, 2, 4] lots
-        self.base_schedule = [1, 1, 2, 4]
-        
-        # Timing Milestones
-        self.entry_time = "09:20:00"
-        self.reentry_cutoff_time = "15:10:00"
-        self.eod_exit_time = "15:15:00"
-        
-        # Operational State
-        # States: IDLE, WAITING_FOR_0920, ACTIVE, THURSDAY_SKIPPED, EOD_SQUARED_OFF
+        self.is_simulation: bool = False
+
+        # Fixed Strategy Parameters
+        self.base_schedule: List[int] = [1, 1, 2, 4, 8, 16]
+        self.depth_cap: int = 6
+        self.step_pts: float = 5.0
+        self.l1_target_pts: float = 2.0
+        self.avg_target_pts: float = 6.0
+        self.hard_sl_offset: float = 5.0
+        self.reentry_upper_pts: float = 4.0
+        self.reentry_lower_pts: float = 6.0
+        self.preplace_levels_ahead: int = 2
+        self.auto_slice_threshold: int = 1000
+
+        # Timing Milestones (IST)
+        self.entry_time: str = "09:20:00"
+        self.no_new_entry_time: str = "15:00:00"
+        self.eod_exit_time: str = "15:15:00"
+
+        # Operational State: IDLE, WAITING_FOR_0920, ACTIVE, EOD_SQUARED_OFF
         self.state: str = "IDLE"
-        self.last_status_message: str = "NIFTY Martingale Ladder initialized in Standby mode."
-        
-        # Day Setup & Strike Locking
+        self.last_status_message: str = "NIFTY MARTINGALE BUY ready in Standby."
+
+        # Day Setup & Strike Lock
         self.locked_atm_strike: Optional[int] = None
         self.entry_spot: Optional[float] = None
-        self.current_spot: float = 24000.0
-        
-        # CE & PE Leg States (Independent State Machines)
+        self.locked_at_time: Optional[str] = None
+        self.current_spot: float = 0.0
+
+        # Independent CE & PE State Machines
         self.ce_leg: Dict[str, Any] = self._create_empty_leg("CE")
         self.pe_leg: Dict[str, Any] = self._create_empty_leg("PE")
-        
-        # Dedicated Pre-Funded Peak Hedges (1-time single buy of 8 lots * tranches = 520 qty/tranche)
-        self.ce_hedge: Dict[str, Any] = self._create_empty_hedge("CE")
-        self.pe_hedge: Dict[str, Any] = self._create_empty_hedge("PE")
-        
-        # Audit & Trade Ledger
+
+        # Telemetry & Audit Ledger
         self.trade_history: List[Dict[str, Any]] = []
         self.completed_cycles: int = 0
         self.stop_losses_hit: int = 0
@@ -84,113 +87,106 @@ class NiftyMartingaleLadderEngine:
         self.total_pnl: float = 0.0
         self.day_peak_pnl: float = 0.0
         self.day_max_drawdown: float = 0.0
-        
+
+        # Concurrency & Order Polling Guards
+        self._leg_locks: Dict[str, asyncio.Lock] = {
+            "CE": asyncio.Lock(),
+            "PE": asyncio.Lock(),
+        }
+        self._global_lock = asyncio.Lock()
+        self._last_order_poll_at: float = 0.0
+        self._order_poll_interval: float = 0.40
+
         # Persistence
         self.state_file = BASE_DIR / "data" / "nifty_martingale_state.json"
         self.config_updated_at: str = datetime.now(IST).isoformat()
-        
         self._load_persisted_state()
 
     def _create_empty_leg(self, side: str) -> Dict[str, Any]:
-        """Creates an initialized empty leg tracker."""
         return {
             "side": side,
-            "state": "IDLE",            # IDLE, IN_TRADE, STOPPED_OUT, COMPLETED_PROFIT
+            "enabled": False,
+            "state": "IDLE",  # IDLE, IN_TRADE, WAITING_REENTRY, STOPPED_OUT
             "strike": None,
             "symbol": "",
+            "fyers_symbol": "",
             "token": 0,
-            "hedge_strike": None,
-            "hedge_symbol": "",
-            "hedge_token": 0,
-            "current_level": 0,         # 1, 2, 3, 4
+            "current_level": 0,
             "current_ltp": 0.0,
-            "hedge_ltp": 0.0,
-            "p0": 0.0,                  # Level 1 entry price for this cycle
+            "p0": 0.0,
+            "last_fill_price": 0.0,
             "weighted_avg_price": 0.0,
+            "exact_avg_price": 0.0,
             "total_lots": 0,
             "total_qty": 0,
             "dynamic_target_price": 0.0,
             "sl_price": 0.0,
             "next_trigger_price": 0.0,
-            "accumulated_levels": [],    # List of filled levels
+            "accumulated_levels": [],
+            "pending_orders": [],
+            "reentry_ref_price": 0.0,
+            "reentry_upper_price": 0.0,
+            "reentry_lower_price": 0.0,
             "pnl": 0.0,
-            "hedge_pnl": 0.0,
-            "total_leg_pnl": 0.0,
             "cycle_count": 0,
             "last_exit_reason": None,
-            "last_exit_time": None
+            "last_exit_time": None,
+            "last_error": None,
         }
 
-    def _create_empty_hedge(self, side: str) -> Dict[str, Any]:
-        """Creates an initialized empty peak hedge tracker."""
-        return {
-            "side": side,
-            "symbol": "",
-            "strike": None,
-            "token": 0,
-            "lots": 0,
-            "qty": 0,
-            "entry_price": 0.0,
-            "current_ltp": 0.0,
-            "is_open": False,
-            "pnl": 0.0,
-            "realized_pnl": 0.0
-        }
+    def _get_leg(self, side: str) -> Dict[str, Any]:
+        return self.ce_leg if side == "CE" else self.pe_leg
 
-    def _get_lot_schedule(self) -> List[int]:
-        """Multiplies base lot schedule [1, 1, 2, 4] by tranche multiplier."""
-        return [lot * self.tranches for lot in self.base_schedule]
+    def _set_leg(self, side: str, leg: Dict[str, Any]) -> None:
+        if side == "CE":
+            self.ce_leg = leg
+        else:
+            self.pe_leg = leg
 
     def _load_persisted_state(self):
-        """Restores state from disk to survive server restarts."""
         try:
             if self.state_file.exists():
                 with open(self.state_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-                    saved_date = data.get("date")
-                    if saved_date == today_str:
-                        self.is_active = data.get("is_active", False)
-                        self.is_paper = data.get("is_paper", False)
-                        self.tranches = data.get("tranches", 1)
-                        self.use_hedge = data.get("use_hedge", True)
-                        self.skip_thursday = data.get("skip_thursday", True)
-                        self.state = data.get("state", "IDLE")
-                        self.locked_atm_strike = data.get("locked_atm_strike")
-                        self.entry_spot = data.get("entry_spot")
-                        self.ce_leg = data.get("ce_leg", self._create_empty_leg("CE"))
-                        self.pe_leg = data.get("pe_leg", self._create_empty_leg("PE"))
-                        self.ce_hedge = data.get("ce_hedge", self._create_empty_hedge("CE"))
-                        self.pe_hedge = data.get("pe_hedge", self._create_empty_hedge("PE"))
-                        self.trade_history = data.get("trade_history", [])
-                        self.completed_cycles = data.get("completed_cycles", 0)
-                        self.stop_losses_hit = data.get("stop_losses_hit", 0)
-                        self.realized_pnl = data.get("realized_pnl", 0.0)
-                        self.day_peak_pnl = data.get("day_peak_pnl", 0.0)
-                        self.day_max_drawdown = data.get("day_max_drawdown", 0.0)
-                        self.last_status_message = data.get("last_status_message", "State restored from disk.")
-                        print(f"[NiftyMartingale] Loaded active state for {today_str} (CE: {self.ce_leg['state']}, PE: {self.pe_leg['state']}, PnL: ₹{self.realized_pnl:.2f})")
+                today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                if data.get("date") == today_str and data.get("strategy_version") == "BUY_V2":
+                    self.is_active = bool(data.get("is_active", False))
+                    self.is_paper = bool(data.get("is_paper", False))
+                    self.state = data.get("state", "IDLE")
+                    self.locked_atm_strike = data.get("locked_atm_strike")
+                    self.entry_spot = data.get("entry_spot")
+                    self.locked_at_time = data.get("locked_at_time")
+                    self.ce_leg = {**self._create_empty_leg("CE"), **data.get("ce_leg", {})}
+                    self.pe_leg = {**self._create_empty_leg("PE"), **data.get("pe_leg", {})}
+                    self.trade_history = data.get("trade_history", [])
+                    self.completed_cycles = int(data.get("completed_cycles", 0))
+                    self.stop_losses_hit = int(data.get("stop_losses_hit", 0))
+                    self.realized_pnl = float(data.get("realized_pnl", 0.0))
+                    self.day_peak_pnl = float(data.get("day_peak_pnl", 0.0))
+                    self.day_max_drawdown = float(data.get("day_max_drawdown", 0.0))
+                    self.last_status_message = data.get("last_status_message", "State restored from disk.")
+                    print(
+                        f"[NiftyMartingaleBuy] Restored state for {today_str} "
+                        f"(CE={self.ce_leg['state']}, PE={self.pe_leg['state']}, PnL=₹{self.realized_pnl:.2f})"
+                    )
         except Exception as e:
-            print(f"[NiftyMartingale] State loading error: {e}")
+            print(f"[NiftyMartingaleBuy] State loading error: {e}")
 
     def _save_persisted_state(self):
-        """Persists strategy state to disk."""
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
+                "strategy_version": "BUY_V2",
+                "strategy_name": self.strategy_name,
                 "date": datetime.now(IST).strftime("%Y-%m-%d"),
                 "is_active": self.is_active,
                 "is_paper": self.is_paper,
-                "tranches": self.tranches,
-                "use_hedge": self.use_hedge,
-                "skip_thursday": self.skip_thursday,
                 "state": self.state,
                 "locked_atm_strike": self.locked_atm_strike,
                 "entry_spot": self.entry_spot,
+                "locked_at_time": self.locked_at_time,
                 "ce_leg": self.ce_leg,
                 "pe_leg": self.pe_leg,
-                "ce_hedge": self.ce_hedge,
-                "pe_hedge": self.pe_hedge,
                 "trade_history": self.trade_history,
                 "completed_cycles": self.completed_cycles,
                 "stop_losses_hit": self.stop_losses_hit,
@@ -198,625 +194,1031 @@ class NiftyMartingaleLadderEngine:
                 "day_peak_pnl": self.day_peak_pnl,
                 "day_max_drawdown": self.day_max_drawdown,
                 "last_status_message": self.last_status_message,
-                "updated_at": datetime.now(IST).isoformat()
+                "updated_at": datetime.now(IST).isoformat(),
             }
             with open(self.state_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
         except Exception as e:
-            print(f"[NiftyMartingale] State saving error: {e}")
+            print(f"[NiftyMartingaleBuy] State saving error: {e}")
 
     def sync_with_fyers(self, fyers_client_wrapper):
-        """Syncs option symbols & tokens via instrument_master."""
         try:
             if not instrument_master.catalog:
                 instrument_master.fetch_instruments()
         except Exception as e:
-            print(f"[NiftyMartingale] Instrument sync warning: {e}")
-
-    def is_thursday_today(self) -> bool:
-        """Returns True if today is Thursday."""
-        return datetime.now(IST).strftime("%a") == "Thu"
+            print(f"[NiftyMartingaleBuy] Instrument sync warning: {e}")
 
     def select_atm_strike(self, spot: float) -> int:
-        """Section 3: Strike = round(NIFTY_Spot / 50.0) * 50"""
         return int(round(spot / 50.0) * 50)
 
+    def get_locked_fyers_symbols(self) -> List[str]:
+        """Returns FYERS symbols for locked CE & PE strikes so WS keeps them subscribed all day."""
+        syms: List[str] = []
+        for leg in (self.ce_leg, self.pe_leg):
+            fs = leg.get("fyers_symbol")
+            if fs and (fs.startswith("NSE:") or fs.startswith("BSE:")):
+                syms.append(fs)
+            elif leg.get("strike"):
+                resolved = option_chain_engine.resolve_fyers_symbol_for_position(
+                    instrument="NIFTY",
+                    strike=leg.get("strike"),
+                    opt_type=leg.get("side"),
+                    raw_symbol=leg.get("symbol", ""),
+                )
+                if resolved:
+                    leg["fyers_symbol"] = resolved
+                    syms.append(resolved)
+        return syms
+
     def get_option_quote(self, strike: int, opt_type: str, chain: Optional[Dict] = None) -> Tuple[str, float]:
-        """
-        Robustly extracts live trading symbol and real-time LTP quote from option chain.
-        Supports:
-        - StrikeRow model instances
-        - Dictionaries
-        - Integer and string strike keys
-        - Direct fallback to option_chain_engine.chain_cache
-        """
+        """Extracts symbol and real-time LTP for a NIFTY option strike."""
         source_chain = chain if chain is not None else option_chain_engine.chain_cache.get("NIFTY", {})
         row = source_chain.get(strike) or source_chain.get(int(strike)) or source_chain.get(str(strike))
-        
-        # Fallback to option_chain_engine if not found in passed chain
+
         if not row and source_chain is not option_chain_engine.chain_cache.get("NIFTY", {}):
             live_cache = option_chain_engine.chain_cache.get("NIFTY", {})
             row = live_cache.get(strike) or live_cache.get(int(strike))
-            
+
         sym = ""
         ltp = 0.0
         if row:
-            if hasattr(row, "ce_ltp"):  # StrikeRow object
+            if hasattr(row, "ce_ltp"):
                 sym = getattr(row, "ce_symbol" if opt_type == "CE" else "pe_symbol", "")
                 ltp = float(getattr(row, "ce_ltp" if opt_type == "CE" else "pe_ltp", 0.0) or 0.0)
-            elif isinstance(row, dict):  # Dictionary
+            elif isinstance(row, dict):
                 if opt_type in row and isinstance(row[opt_type], dict):
                     sym = row[opt_type].get("symbol", "")
                     ltp = float(row[opt_type].get("ltp", 0.0) or 0.0)
                 else:
                     sym = row.get("ce_symbol" if opt_type == "CE" else "pe_symbol", "")
                     ltp = float(row.get("ce_ltp" if opt_type == "CE" else "pe_ltp", 0.0) or 0.0)
-                    
+
+        # Fallback to extra_symbol_ltps if locked strike moved far from active ATM chain window
+        if ltp <= 0:
+            leg = self._get_leg(opt_type)
+            fs = leg.get("fyers_symbol") or sym
+            if fs and fs in option_chain_engine.extra_symbol_ltps:
+                ltp = float(option_chain_engine.extra_symbol_ltps.get(fs) or 0.0)
+            elif sym and sym in option_chain_engine.extra_symbol_ltps:
+                ltp = float(option_chain_engine.extra_symbol_ltps.get(sym) or 0.0)
+
         return sym, ltp
 
-    def resolve_contract_symbols(self, strike: int, opt_type: str) -> Tuple[str, int, str, int]:
-        """Resolves main contract and OTM hedge symbols/tokens for NIFTY."""
+    def resolve_contract_symbol(self, strike: int, opt_type: str) -> Tuple[str, int, str]:
+        """Resolves trading symbol, XTS token, and FYERS symbol for NIFTY CE/PE strike."""
         live_sym, _ = self.get_option_quote(strike, opt_type)
         token, _ = instrument_master.resolve_token(live_sym, "NIFTY", strike=strike, opt_type=opt_type)
-        
         cat_key = f"NIFTY_{strike}_{opt_type}"
         cat_items = instrument_master.catalog.get(cat_key, [])
         symbol = live_sym or (cat_items[0]["tsym"] if cat_items else f"NIFTY {strike} {opt_type}")
-        
-        # Hedge Strike (+15 strikes for CE, -15 strikes for PE)
-        step = 50
-        hedge_strike = strike + (self.hedge_distance * step) if opt_type == "CE" else strike - (self.hedge_distance * step)
-        live_h_sym, _ = self.get_option_quote(hedge_strike, opt_type)
-        hedge_token, _ = instrument_master.resolve_token(live_h_sym, "NIFTY", strike=hedge_strike, opt_type=opt_type)
-        
-        h_key = f"NIFTY_{hedge_strike}_{opt_type}"
-        h_items = instrument_master.catalog.get(h_key, [])
-        hedge_sym = live_h_sym or (h_items[0]["tsym"] if h_items else f"NIFTY {hedge_strike} {opt_type}")
-        
-        return symbol, token or 0, hedge_sym, hedge_token or 0
+        fyers_sym = option_chain_engine.resolve_fyers_symbol_for_position(
+            instrument="NIFTY", strike=strike, opt_type=opt_type, raw_symbol=symbol
+        ) or (live_sym if str(live_sym).startswith("NSE:") else "")
+        return symbol, token or 0, fyers_sym
 
-    async def _ensure_peak_hedge_deployed(self, side: str, hedge_price: float):
-        """
-        Deploys maximum peak hedge quantity (8 Lots * tranches = 520 Qty/tranche) in ONE SINGLE ORDER.
-        Once bought, the hedge is NEVER touched during intraday cycles, eliminating slippage and churn.
-        """
-        if not self.use_hedge:
-            return
-            
-        hedge = self.ce_hedge if side == "CE" else self.pe_hedge
-        if hedge.get("is_open"):
-            return
-            
-        leg = self.ce_leg if side == "CE" else self.pe_leg
-        h_sym = leg.get("hedge_symbol")
-        if not h_sym:
-            return
-            
-        peak_lots = 8 * self.tranches
-        peak_qty = peak_lots * self.lot_size
-        
-        print(f"[NiftyMartingale] 🛡️ AUTO-HEDGE: Buying Peak {side} Hedge in ONE GO: {peak_lots} lots ({peak_qty} qty) of {h_sym} @ ₹{hedge_price:.2f}...")
-        h_req = OrderRequest(
-            symbol=h_sym,
-            action="BUY",
-            qty=peak_qty,
-            lots=peak_lots,
-            current_ltp=max(0.5, hedge_price),
-            product_type="INTRADAY",
-            instrument="NIFTY",
-            strike=leg["hedge_strike"],
-            opt_type=side,
-            is_paper=self.is_paper,
-            tag=f"MARTINGALE_HEDGE_{side}_PEAK_BUY"
-        )
-        await execution_engine.execute_order(h_req)
-        
-        hedge["symbol"] = h_sym
-        hedge["strike"] = leg["hedge_strike"]
-        hedge["token"] = leg["hedge_token"]
-        hedge["lots"] = peak_lots
-        hedge["qty"] = peak_qty
-        hedge["entry_price"] = hedge_price
-        hedge["current_ltp"] = hedge_price
-        hedge["is_open"] = True
-        hedge["pnl"] = 0.0
+    def ensure_0920_strikes_locked(self, spot: float, force_lock: bool = False) -> bool:
+        """Locks ATM strike once at/after 09:20 for both CE & PE and keeps them for the day."""
+        if self.locked_atm_strike is not None and not force_lock:
+            return True
+        if not spot or spot < 10000:
+            return False
+
+        atm = self.select_atm_strike(spot)
+        self.locked_atm_strike = atm
+        self.entry_spot = spot
+        self.locked_at_time = datetime.now(IST).strftime("%H:%M:%S")
+
+        for side in ("CE", "PE"):
+            leg = self._get_leg(side)
+            sym, tok, fs = self.resolve_contract_symbol(atm, side)
+            leg["strike"] = atm
+            leg["symbol"] = sym
+            leg["token"] = tok
+            leg["fyers_symbol"] = fs
+
+        self.last_status_message = f"🔒 09:20 ATM Strike Locked at {atm} (CE & PE) | Spot: {spot:,.2f}"
+        print(f"[NiftyMartingaleBuy] {self.last_status_message}")
         self._save_persisted_state()
+        return True
 
-    async def _close_peak_hedge(self, side: str, hedge_price: float, reason: str):
-        """
-        Squares off peak hedge ONLY when the whole position is stopped out (Hard SL) or at EOD / Manual Stop.
-        Never called on normal continuous profit cycles!
-        """
-        hedge = self.ce_hedge if side == "CE" else self.pe_hedge
-        if not hedge.get("is_open") or hedge.get("qty", 0) <= 0:
+    def _recompute_leg_metrics(self, leg: Dict[str, Any]) -> None:
+        """Recomputes total lots, qty, weighted average price, target, SL, and next trigger from actual fills."""
+        levels = leg.get("accumulated_levels", [])
+        if not levels:
+            leg["current_level"] = 0
+            leg["total_lots"] = 0
+            leg["total_qty"] = 0
+            leg["weighted_avg_price"] = 0.0
+            leg["exact_avg_price"] = 0.0
+            leg["last_fill_price"] = 0.0
+            leg["dynamic_target_price"] = 0.0
+            leg["sl_price"] = 0.0
+            leg["next_trigger_price"] = 0.0
+            leg["pnl"] = 0.0
             return
-            
-        tot_qty = hedge["qty"]
-        tot_lots = hedge["lots"]
-        h_sym = hedge["symbol"]
-        
-        print(f"[NiftyMartingale] 🛡️ AUTO-HEDGE: Closing Peak {side} Hedge ({reason}): SELL {tot_lots} lots ({tot_qty} qty) of {h_sym} @ ₹{hedge_price:.2f}...")
-        h_exit_req = OrderRequest(
-            symbol=h_sym,
-            action="SELL",
-            qty=tot_qty,
-            lots=tot_lots,
-            current_ltp=max(0.05, hedge_price),
-            product_type="INTRADAY",
-            instrument="NIFTY",
-            strike=hedge["strike"],
-            opt_type=side,
-            is_paper=self.is_paper,
-            tag=f"MARTINGALE_HEDGE_{side}_PEAK_EXIT_{reason}"
-        )
-        await execution_engine.execute_order(h_exit_req)
-        
-        h_pnl = round((hedge_price - hedge["entry_price"]) * tot_qty, 2)
-        hedge["realized_pnl"] = round(hedge.get("realized_pnl", 0.0) + h_pnl, 2)
-        self.realized_pnl = round(self.realized_pnl + h_pnl, 2)
-        
-        hedge["is_open"] = False
-        hedge["lots"] = 0
-        hedge["qty"] = 0
-        hedge["pnl"] = 0.0
-        self._save_persisted_state()
 
-    async def _execute_short_level(self, side: str, level: int, fill_price: float, hedge_price: float):
-        """
-        Executes a specific level on a leg with the bounded lot schedule [1, 1, 2, 4] * tranches.
-        Hedge is already pre-funded in one go; zero hedge order is needed during scaling!
-        """
-        leg = self.ce_leg if side == "CE" else self.pe_leg
-        
-        # Ensure peak hedge is deployed if this is initial entry
-        if level == 1 and self.use_hedge:
-            await self._ensure_peak_hedge_deployed(side, hedge_price)
-            
-        sched = self._get_lot_schedule()
-        lots_to_add = sched[level - 1]
-        qty_to_add = lots_to_add * self.lot_size
-        strike = leg["strike"]
+        tot_qty = sum(int(item["qty"]) for item in levels)
+        tot_lots = sum(int(item["lots"]) for item in levels)
+        tot_val = sum(int(item["qty"]) * float(item["fill_price"]) for item in levels)
+        last_item = levels[-1]
+        last_fill = float(last_item["fill_price"])
+        curr_lvl = int(last_item["level"])
+
+        leg["current_level"] = curr_lvl
+        leg["total_qty"] = tot_qty
+        leg["total_lots"] = tot_lots
+        leg["last_fill_price"] = round(last_fill, 2)
+        exact_avg = (tot_val / tot_qty) if tot_qty > 0 else 0.0
+        leg["exact_avg_price"] = exact_avg
+        leg["weighted_avg_price"] = round(exact_avg, 2)
+        leg["p0"] = float(levels[0]["fill_price"])
+
+        target_offset = self.l1_target_pts if curr_lvl == 1 else self.avg_target_pts
+        leg["dynamic_target_price"] = round_to_tick(last_fill + target_offset, 0.05)
+
+        if curr_lvl >= self.depth_cap:
+            leg["sl_price"] = max(0.05, round_to_tick(last_fill - self.hard_sl_offset, 0.05))
+            leg["next_trigger_price"] = leg["sl_price"]
+        else:
+            leg["sl_price"] = 0.0
+            leg["next_trigger_price"] = max(0.05, round_to_tick(last_fill - self.step_pts, 0.05))
+
+    def _apply_level_fill(self, side: str, level: int, lots: int, qty: int, fill_price: float) -> None:
+        """Applies an actual fill for a level (initial L1 or averaging L2..L6)."""
+        leg = self._get_leg(side)
+        fill_px = round(float(fill_price), 2)
+        existing_lvl = next((item for item in leg["accumulated_levels"] if item["level"] == level), None)
+
+        if existing_lvl is None:
+            leg["accumulated_levels"].append({
+                "level": level,
+                "lots": lots,
+                "qty": qty,
+                "fill_price": fill_px,
+                "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
+            })
+        else:
+            # Partial L6 slice completed -> merge actual weighted fill into that level
+            prev_qty = int(existing_lvl["qty"])
+            new_tot = prev_qty + qty
+            if new_tot > 0:
+                merged_px = ((prev_qty * float(existing_lvl["fill_price"])) + (qty * fill_px)) / new_tot
+                existing_lvl["fill_price"] = round(merged_px, 2)
+                existing_lvl["qty"] = new_tot
+                existing_lvl["lots"] = new_tot // self.lot_size
+
+        leg["state"] = "IN_TRADE"
+        leg["current_ltp"] = fill_px
+        leg["last_error"] = None
+        self._recompute_leg_metrics(leg)
+
+        msg = (
+            f"{side} L{leg['current_level']} BUY Filled ({qty} qty @ ₹{fill_px:.2f}) | "
+            f"Total: {leg['total_lots']} lots ({leg['total_qty']} qty) | "
+            f"Avg: ₹{leg['weighted_avg_price']:.2f} | Target: ₹{leg['dynamic_target_price']:.2f}"
+        )
+        if leg["sl_price"] > 0:
+            msg += f" | Hard SL: ₹{leg['sl_price']:.2f}"
+        self.last_status_message = msg
+        print(f"[NiftyMartingaleBuy] 📈 {msg}")
+
+    async def _place_resting_limit_order(self, side: str, level: int, limit_price: float) -> Optional[Dict[str, Any]]:
+        """Places a single resting BUY LIMIT order (auto-sliced if qty > 1000) for level 2..6."""
+        leg = self._get_leg(side)
+        lots = self.base_schedule[level - 1]
+        qty = lots * self.lot_size
+        clean_limit = max(0.05, round_to_tick(limit_price, 0.05))
         sym = leg["symbol"]
-        
-        # Execute Main Short Option Leg (Zero hedge churn)
-        m_req = OrderRequest(
+        strike = leg["strike"]
+
+        if self.is_paper:
+            slices = execution_engine.slice_order_qty("NIFTY", qty, strike, sym)
+            pending_rec = {
+                "level": level,
+                "lots": lots,
+                "qty": qty,
+                "limit_price": clean_limit,
+                "status": "OPEN",
+                "filled_qty": 0,
+                "avg_fill_price": 0.0,
+                "slices": [
+                    {
+                        "order_id": f"PAPER-L{level}-{i+1}-{int(time.time()*1000)%100000}",
+                        "qty": sq,
+                        "filled_qty": 0,
+                        "avg_price": 0.0,
+                        "status": "OPEN",
+                    }
+                    for i, sq in enumerate(slices)
+                ],
+                "placed_at": datetime.now(IST).strftime("%H:%M:%S"),
+            }
+            print(
+                f"[NiftyMartingaleBuy] 📝 PAPER BUY LIMIT Armed: {side} L{level} "
+                f"{qty} qty ({len(slices)} slice(s): {slices}) @ ₹{clean_limit:.2f}"
+            )
+            return pending_rec
+
+        # Live XTS resting BUY LIMIT order (auto-sliced by execution_engine if > 1000 qty)
+        req = OrderRequest(
             symbol=sym,
-            action="SELL",
-            qty=qty_to_add,
-            lots=lots_to_add,
-            current_ltp=fill_price,
+            action="BUY",
+            qty=qty,
+            lots=lots,
+            order_type="LIMIT",
+            limit_price=clean_limit,
+            current_ltp=clean_limit,
             product_type="INTRADAY",
             instrument="NIFTY",
             strike=strike,
             opt_type=side,
-            is_paper=self.is_paper,
+            is_paper=False,
             use_hedge=False,
-            tag=f"MARTINGALE_{side}_L{level}_SELL"
+            tag=f"MARTINGALE_{side}_L{level}_BUY_LIMIT",
         )
-        await execution_engine.execute_order(m_req)
-        
-        # Record level details
-        new_level_entry = {
-            "level": level,
-            "lots": lots_to_add,
-            "qty": qty_to_add,
-            "fill_price": fill_price,
-            "timestamp": datetime.now(IST).strftime("%H:%M:%S")
-        }
-        leg["accumulated_levels"].append(new_level_entry)
-        
-        # Update aggregates
-        leg["current_level"] = level
-        leg["total_lots"] += lots_to_add
-        leg["total_qty"] += qty_to_add
-        leg["current_ltp"] = fill_price
-        leg["hedge_ltp"] = hedge_price
-        
-        if level == 1:
-            leg["p0"] = fill_price
-            leg["state"] = "IN_TRADE"
-            leg["weighted_avg_price"] = fill_price
-            leg["dynamic_target_price"] = round(fill_price - self.target_reversion_pts, 2)
-            leg["sl_price"] = round(fill_price + self.sl_pts, 2)
-            leg["next_trigger_price"] = round(fill_price + self.step_pts, 2)
-        else:
-            # Recalculate Weighted Average Price: SUM(Lots_k * Price_k) / Total_Lots
-            total_weighted_sum = sum(item["lots"] * item["fill_price"] for item in leg["accumulated_levels"])
-            leg["weighted_avg_price"] = round(total_weighted_sum / leg["total_lots"], 2)
-            # Section 4 Critical Formula: Target_Price = Avg_Price - 15.0 pts
-            leg["dynamic_target_price"] = round(leg["weighted_avg_price"] - self.target_reversion_pts, 2)
-            
-            # Next trigger price
-            if level < 4:
-                leg["next_trigger_price"] = round(leg["p0"] + (level * self.step_pts), 2)
+        res = await execution_engine.execute_order(req)
+        raw_slices = res.get("slices", []) if isinstance(res, dict) else []
+        if not res.get("success") or not raw_slices:
+            err = res.get("message", "Limit order placement failed") if isinstance(res, dict) else "Order error"
+            leg["last_error"] = err
+            print(f"[NiftyMartingaleBuy] ❌ Failed to arm {side} L{level} BUY LIMIT @ ₹{clean_limit:.2f}: {err}")
+            return None
+
+        slice_records = []
+        any_placed = False
+        for s in raw_slices:
+            st = "OPEN" if s.get("status") == "PLACED" else "REJECTED"
+            if st == "OPEN":
+                any_placed = True
             else:
-                leg["next_trigger_price"] = leg["sl_price"]
+                leg["last_error"] = s.get("message", "Slice rejected")
+            slice_records.append({
+                "order_id": str(s.get("order_id", "")),
+                "qty": int(s.get("qty", 0)),
+                "filled_qty": 0,
+                "avg_price": 0.0,
+                "status": st,
+            })
 
-        msg = f"Ladder {side} Level {level} executed: +{lots_to_add} lot(s) @ ₹{fill_price:.2f}. Total: {leg['total_lots']} lots. New Avg: ₹{leg['weighted_avg_price']:.2f}, Target: ₹{leg['dynamic_target_price']:.2f}, SL: ₹{leg['sl_price']:.2f}"
-        self.last_status_message = msg
-        print(f"[NiftyMartingale] 🪜 {msg}")
-        self._save_persisted_state()
+        if not any_placed:
+            return None
 
-    async def _close_leg(self, side: str, reason: str, exit_price: float, hedge_exit_price: float):
-        """
-        Squares off open short lots for a given leg.
-        If TARGET_PROFIT: Hedge is NOT touched (kept open for next continuous wave).
-        If SL_HIT / EOD / MANUAL: Entire position is closing, so peak hedge is squared off too.
-        """
-        leg = self.ce_leg if side == "CE" else self.pe_leg
-        if leg["state"] != "IN_TRADE" or leg["total_qty"] <= 0:
+        pending_rec = {
+            "level": level,
+            "lots": lots,
+            "qty": qty,
+            "limit_price": clean_limit,
+            "status": "OPEN",
+            "filled_qty": 0,
+            "avg_fill_price": 0.0,
+            "slices": slice_records,
+            "placed_at": datetime.now(IST).strftime("%H:%M:%S"),
+        }
+        print(
+            f"[NiftyMartingaleBuy] 📌 LIVE XTS BUY LIMIT Armed: {side} L{level} "
+            f"{qty} qty ({len(slice_records)} slice(s)) @ ₹{clean_limit:.2f}"
+        )
+        return pending_rec
+
+    async def _arm_upcoming_limit_orders(self, side: str) -> None:
+        """Ensures up to `preplace_levels_ahead` (2) next levels are armed as resting BUY LIMIT orders."""
+        leg = self._get_leg(side)
+        if leg["state"] != "IN_TRADE":
             return
-        
-        tot_qty = leg["total_qty"]
-        tot_lots = leg["total_lots"]
-        sym = leg["symbol"]
-        
-        # 1. Send Market BUY order for all open short lots
-        b_req = OrderRequest(
-            symbol=sym,
+
+        curr_lvl = int(leg.get("current_level", 0))
+        if curr_lvl <= 0 or curr_lvl >= self.depth_cap:
+            return
+
+        pending_by_lvl = {int(p["level"]): p for p in leg.get("pending_orders", []) if p.get("status") in ("OPEN", "PARTIAL")}
+
+        # Anchor price chain from the latest filled level (or already-armed previous level)
+        prev_price = float(leg.get("last_fill_price") or leg.get("p0") or 0.0)
+        if prev_price <= 0:
+            return
+
+        max_target_lvl = min(self.depth_cap, curr_lvl + self.preplace_levels_ahead)
+        changed = False
+        for target_lvl in range(curr_lvl + 1, max_target_lvl + 1):
+            if target_lvl in pending_by_lvl:
+                prev_price = float(pending_by_lvl[target_lvl]["limit_price"])
+                continue
+
+            next_limit = max(0.05, round_to_tick(prev_price - self.step_pts, 0.05))
+            prev_price = next_limit
+            rec = await self._place_resting_limit_order(side, target_lvl, next_limit)
+            if rec:
+                leg["pending_orders"].append(rec)
+                pending_by_lvl[target_lvl] = rec
+                changed = True
+
+        if changed:
+            self._save_persisted_state()
+
+    async def _execute_l1_entry(self, side: str, trigger_ltp: float) -> bool:
+        """Executes fresh L1 BUY (1 lot = 65 qty) with MPO and records actual broker fill price."""
+        leg = self._get_leg(side)
+        if not leg.get("symbol"):
+            if self.locked_atm_strike is None:
+                return False
+            sym, tok, fs = self.resolve_contract_symbol(self.locked_atm_strike, side)
+            leg["strike"] = self.locked_atm_strike
+            leg["symbol"] = sym
+            leg["token"] = tok
+            leg["fyers_symbol"] = fs
+
+        if trigger_ltp <= 0:
+            return False
+
+        qty = self.base_schedule[0] * self.lot_size
+        req = OrderRequest(
+            symbol=leg["symbol"],
             action="BUY",
-            qty=tot_qty,
-            lots=tot_lots,
-            current_ltp=exit_price,
+            qty=qty,
+            lots=self.base_schedule[0],
+            order_type="LIMIT",
+            limit_price=None,  # MPO immediate execution
+            current_ltp=trigger_ltp,
             product_type="INTRADAY",
             instrument="NIFTY",
             strike=leg["strike"],
             opt_type=side,
             is_paper=self.is_paper,
-            tag=f"MARTINGALE_{side}_EXIT_{reason}"
+            use_hedge=False,
+            tag=f"MARTINGALE_{side}_L1_BUY",
         )
-        await execution_engine.execute_order(b_req)
-        
-        # 2. Peak Hedge Management:
-        # If profit exit -> KEEP HEDGE OPEN (No churn!).
-        # If stopped out or EOD or manual -> CLOSE HEDGE!
-        if reason != "TARGET_PROFIT":
-            await self._close_peak_hedge(side, hedge_exit_price, reason)
-        
-        # Calculate Realized PnL on short leg
-        main_pnl = round((leg["weighted_avg_price"] - exit_price) * tot_qty, 2)
-        net_leg_pnl = main_pnl
+        res = await execution_engine.execute_order(req)
+        slices = res.get("slices", []) if isinstance(res, dict) else []
+        if not res.get("success") or not slices:
+            leg["last_error"] = res.get("message", "L1 order failed") if isinstance(res, dict) else "L1 order failed"
+            return False
+
+        fill_info = await execution_engine.resolve_order_fills(
+            slices=slices,
+            fallback_ltp=trigger_ltp,
+            is_paper=self.is_paper,
+            wait_seconds=2.5,
+        )
+        filled_qty = int(fill_info.get("filled_qty", 0))
+        if filled_qty <= 0:
+            # Cancel unfilled L1 MPO if rejected or timed out without fill
+            for oid in fill_info.get("open_order_ids", []):
+                await xts_client.cancel_order(oid)
+            leg["last_error"] = "L1 order did not fill at broker."
+            self._save_persisted_state()
+            return False
+
+        actual_fill = float(fill_info.get("avg_fill_price") or trigger_ltp)
+        leg["accumulated_levels"] = []
+        leg["pending_orders"] = []
+        leg["reentry_ref_price"] = 0.0
+        leg["reentry_upper_price"] = 0.0
+        leg["reentry_lower_price"] = 0.0
+
+        self._apply_level_fill(side, 1, filled_qty // self.lot_size, filled_qty, actual_fill)
+        await self._arm_upcoming_limit_orders(side)
+        self._save_persisted_state()
+        return True
+
+    async def _sync_pending_orders_for_leg(self, side: str, current_ltp: float) -> None:
+        """
+        Syncs pending BUY LIMIT orders:
+        - In Paper mode: fills OPEN pending orders whenever 0 < current_ltp <= limit_price.
+        - In Live XTS mode: reads actual order status & OrderAverageTradedPrice from XTS.
+        """
+        leg = self._get_leg(side)
+        open_pendings = [p for p in leg.get("pending_orders", []) if p.get("status") in ("OPEN", "PARTIAL")]
+        if not open_pendings:
+            return
+
+        open_pendings.sort(key=lambda x: int(x["level"]))
+        any_filled = False
+
+        if self.is_paper:
+            if current_ltp <= 0:
+                return
+            for p in open_pendings:
+                if current_ltp <= float(p["limit_price"]):
+                    fill_px = float(p["limit_price"])
+                    req = OrderRequest(
+                        symbol=leg["symbol"],
+                        action="BUY",
+                        qty=int(p["qty"]),
+                        lots=int(p["lots"]),
+                        order_type="LIMIT",
+                        limit_price=fill_px,
+                        current_ltp=fill_px,
+                        product_type="INTRADAY",
+                        instrument="NIFTY",
+                        strike=leg["strike"],
+                        opt_type=side,
+                        is_paper=True,
+                        use_hedge=False,
+                        tag=f"MARTINGALE_{side}_L{p['level']}_BUY_LIMIT",
+                    )
+                    await execution_engine.execute_order(req)
+                    p["status"] = "FILLED"
+                    p["filled_qty"] = int(p["qty"])
+                    p["avg_fill_price"] = fill_px
+                    for sl in p.get("slices", []):
+                        sl["status"] = "FILLED"
+                        sl["filled_qty"] = int(sl["qty"])
+                        sl["avg_price"] = fill_px
+                    self._apply_level_fill(side, int(p["level"]), int(p["lots"]), int(p["qty"]), fill_px)
+                    any_filled = True
+        else:
+            orders = await xts_client.get_orders(force=True)
+            by_id: Dict[int, Dict] = {}
+            for o in orders:
+                try:
+                    oid = int(o.get("AppOrderID") or 0)
+                    if oid:
+                        by_id[oid] = xts_client.parse_order_record(o)
+                except Exception:
+                    continue
+
+            for p in open_pendings:
+                newly_filled_qty = 0
+                newly_filled_val = 0.0
+                all_terminal = True
+                tot_filled_so_far = 0
+                tot_val_so_far = 0.0
+
+                for sl in p.get("slices", []):
+                    oid_str = str(sl.get("order_id", ""))
+                    if not oid_str.isdigit():
+                        continue
+                    rec = by_id.get(int(oid_str))
+                    if not rec:
+                        all_terminal = False
+                        continue
+
+                    prev_sl_filled = int(sl.get("filled_qty", 0))
+                    curr_sl_filled = int(rec.get("filled_qty", 0))
+                    sl_avg = float(rec.get("avg_price") or p["limit_price"])
+                    sl["status"] = rec["status"]
+                    if curr_sl_filled > prev_sl_filled:
+                        delta = curr_sl_filled - prev_sl_filled
+                        newly_filled_qty += delta
+                        newly_filled_val += delta * sl_avg
+                        sl["filled_qty"] = curr_sl_filled
+                        sl["avg_price"] = sl_avg
+
+                    tot_filled_so_far += int(sl.get("filled_qty", 0))
+                    tot_val_so_far += int(sl.get("filled_qty", 0)) * float(sl.get("avg_price") or p["limit_price"])
+                    if rec["status"] in ("OPEN", "PARTIALLY_FILLED"):
+                        all_terminal = False
+
+                p["filled_qty"] = tot_filled_so_far
+                if tot_filled_so_far > 0:
+                    p["avg_fill_price"] = round(tot_val_so_far / tot_filled_so_far, 2)
+
+                if newly_filled_qty > 0:
+                    delta_avg = round(newly_filled_val / newly_filled_qty, 2)
+                    self._apply_level_fill(
+                        side,
+                        int(p["level"]),
+                        max(1, newly_filled_qty // self.lot_size),
+                        newly_filled_qty,
+                        delta_avg,
+                    )
+                    any_filled = True
+
+                if tot_filled_so_far >= int(p["qty"]):
+                    p["status"] = "FILLED"
+                elif all_terminal and tot_filled_so_far == 0:
+                    p["status"] = "CANCELLED"
+                elif tot_filled_so_far > 0:
+                    p["status"] = "PARTIAL"
+
+        # Prune closed pending orders from active list
+        leg["pending_orders"] = [p for p in leg.get("pending_orders", []) if p.get("status") in ("OPEN", "PARTIAL")]
+
+        if any_filled:
+            await self._arm_upcoming_limit_orders(side)
+            self._save_persisted_state()
+
+    async def _cancel_pending_orders_safely(self, side: str) -> None:
+        """
+        Cancels ALL open/partial resting BUY LIMIT orders on XTS for this leg.
+        Re-checks XTS order book after cancellation so any simultaneous flash fill is reconciled
+        into leg['total_qty'] before the SELL square-off fires.
+        """
+        leg = self._get_leg(side)
+        open_pendings = [p for p in leg.get("pending_orders", []) if p.get("status") in ("OPEN", "PARTIAL")]
+        if not open_pendings:
+            leg["pending_orders"] = []
+            return
+
+        if self.is_paper:
+            for p in open_pendings:
+                p["status"] = "CANCELLED"
+            leg["pending_orders"] = []
+            print(f"[NiftyMartingaleBuy] 🧹 PAPER: Cancelled {len(open_pendings)} pending BUY LIMIT order(s) on {side}.")
+            return
+
+        cancel_tasks = []
+        for p in open_pendings:
+            for sl in p.get("slices", []):
+                oid_str = str(sl.get("order_id", ""))
+                if oid_str.isdigit() and sl.get("status") in ("OPEN", "PARTIALLY_FILLED"):
+                    cancel_tasks.append(xts_client.cancel_order(int(oid_str)))
+
+        if cancel_tasks:
+            await asyncio.gather(*cancel_tasks, return_exceptions=True)
+            await asyncio.sleep(0.18)
+
+        # Verify order book after cancellation to catch any split-second race fills
+        orders = await xts_client.get_orders(force=True)
+        by_id: Dict[int, Dict] = {}
+        for o in orders:
+            try:
+                oid = int(o.get("AppOrderID") or 0)
+                if oid:
+                    by_id[oid] = xts_client.parse_order_record(o)
+            except Exception:
+                continue
+
+        open_pendings.sort(key=lambda x: int(x["level"]))
+        for p in open_pendings:
+            newly_filled_qty = 0
+            newly_filled_val = 0.0
+            for sl in p.get("slices", []):
+                oid_str = str(sl.get("order_id", ""))
+                if not oid_str.isdigit():
+                    continue
+                rec = by_id.get(int(oid_str))
+                if not rec:
+                    continue
+                prev_f = int(sl.get("filled_qty", 0))
+                curr_f = int(rec.get("filled_qty", 0))
+                if curr_f > prev_f:
+                    delta = curr_f - prev_f
+                    sl_avg = float(rec.get("avg_price") or p["limit_price"])
+                    newly_filled_qty += delta
+                    newly_filled_val += delta * sl_avg
+                    sl["filled_qty"] = curr_f
+                    sl["avg_price"] = sl_avg
+                sl["status"] = rec["status"]
+
+            if newly_filled_qty > 0:
+                delta_avg = round(newly_filled_val / newly_filled_qty, 2)
+                print(
+                    f"[NiftyMartingaleBuy] ⚠️ Race Fill Detected on {side} L{p['level']} before cancel: "
+                    f"+{newly_filled_qty} qty @ ₹{delta_avg:.2f}. Reconciling before exit."
+                )
+                self._apply_level_fill(
+                    side,
+                    int(p["level"]),
+                    max(1, newly_filled_qty // self.lot_size),
+                    newly_filled_qty,
+                    delta_avg,
+                )
+            p["status"] = "CANCELLED"
+
+        leg["pending_orders"] = []
+
+    async def _close_leg_unlocked(self, side: str, reason: str, exit_ltp: float) -> None:
+        """Cancels pending limits, sells all open qty (auto-sliced > 1000), and updates state."""
+        leg = self._get_leg(side)
+
+        # 1. Always cancel pending resting BUY LIMIT orders first (and reconcile any race fills)
+        await self._cancel_pending_orders_safely(side)
+
+        if leg["state"] != "IN_TRADE" or leg["total_qty"] <= 0:
+            if reason in ("MANUAL_EXIT", "STOP_AND_SQUARE_OFF", "EOD_SQUAREOFF"):
+                leg["enabled"] = False
+                if leg["state"] != "STOPPED_OUT":
+                    leg["state"] = "IDLE"
+            self._save_persisted_state()
+            return
+
+        tot_qty = int(leg["total_qty"])
+        tot_lots = int(leg["total_lots"])
+        sym = leg["symbol"]
+        fallback_px = exit_ltp if exit_ltp > 0 else float(leg.get("current_ltp") or leg.get("last_fill_price") or 1.0)
+
+        # 2. Fire Market/MPO SELL for entire open qty (auto-sliced by execution_engine if > 1000 qty)
+        exit_req = OrderRequest(
+            symbol=sym,
+            action="SELL",
+            qty=tot_qty,
+            lots=tot_lots,
+            order_type="LIMIT",
+            limit_price=None,
+            current_ltp=fallback_px,
+            product_type="INTRADAY",
+            instrument="NIFTY",
+            strike=leg["strike"],
+            opt_type=side,
+            is_paper=self.is_paper,
+            use_hedge=False,
+            tag=f"MARTINGALE_{side}_EXIT_{reason}",
+        )
+        res = await execution_engine.execute_order(exit_req)
+        slices = res.get("slices", []) if isinstance(res, dict) else []
+        fill_info = await execution_engine.resolve_order_fills(
+            slices=slices,
+            fallback_ltp=fallback_px,
+            is_paper=self.is_paper,
+            wait_seconds=2.5,
+        )
+        actual_exit_price = float(fill_info.get("avg_fill_price") or fallback_px)
+
+        avg_entry = float(leg.get("exact_avg_price") or leg["weighted_avg_price"])
+        net_leg_pnl = round((actual_exit_price - avg_entry) * tot_qty, 2)
         self.realized_pnl = round(self.realized_pnl + net_leg_pnl, 2)
-        
+
         trade_record = {
             "side": side,
             "strike": leg["strike"],
             "symbol": sym,
             "p0": leg["p0"],
-            "exit_price": exit_price,
-            "weighted_avg_price": leg["weighted_avg_price"],
+            "exit_price": actual_exit_price,
+            "weighted_avg_price": round(avg_entry, 2),
             "peak_level": leg["current_level"],
             "total_lots": tot_lots,
             "total_qty": tot_qty,
             "reason": reason,
-            "main_pnl": main_pnl,
-            "hedge_pnl": 0.0 if reason == "TARGET_PROFIT" else round((hedge_exit_price - (self.ce_hedge if side == 'CE' else self.pe_hedge).get("entry_price", hedge_exit_price)) * (8 * self.tranches * self.lot_size), 2),
             "net_pnl": net_leg_pnl,
-            "exit_time": datetime.now(IST).strftime("%H:%M:%S")
+            "exit_time": datetime.now(IST).strftime("%H:%M:%S"),
         }
         self.trade_history.insert(0, trade_record)
-        
+
         leg["cycle_count"] += 1
         leg["last_exit_reason"] = reason
         leg["last_exit_time"] = trade_record["exit_time"]
-        
+        leg["current_ltp"] = actual_exit_price
+
+        # Clear open position counters
+        leg["current_level"] = 0
+        leg["total_lots"] = 0
+        leg["total_qty"] = 0
+        leg["p0"] = 0.0
+        leg["last_fill_price"] = 0.0
+        leg["weighted_avg_price"] = 0.0
+        leg["exact_avg_price"] = 0.0
+        leg["dynamic_target_price"] = 0.0
+        leg["sl_price"] = 0.0
+        leg["next_trigger_price"] = 0.0
+        leg["accumulated_levels"] = []
+        leg["pnl"] = 0.0
+
         if reason == "TARGET_PROFIT":
             self.completed_cycles += 1
-            leg["state"] = "COMPLETED_PROFIT"
-            self.last_status_message = f"🎯 {side} Leg closed in PROFIT (+₹{net_leg_pnl:,.2f}) at Level {leg['current_level']}!"
-            print(f"[NiftyMartingale] {self.last_status_message}")
-            
-            # Check Continuous Re-Entry before 15:10 IST
-            now_time = datetime.now(IST).strftime("%H:%M:%S")
-            if now_time < self.reentry_cutoff_time and self.is_active:
-                print(f"[NiftyMartingale] 🔄 Continuous Re-entry: Firing fresh Level 1 on {side} (Same strike {leg['strike']})...")
-                # Reset leg to empty state but keep strike locked
-                saved_strike = leg["strike"]
-                saved_sym = leg["symbol"]
-                saved_tok = leg["token"]
-                saved_h_strike = leg["hedge_strike"]
-                saved_h_sym = leg["hedge_symbol"]
-                saved_h_tok = leg["hedge_token"]
-                saved_cycles = leg["cycle_count"]
-                
-                new_leg = self._create_empty_leg(side)
-                new_leg["strike"] = saved_strike
-                new_leg["symbol"] = saved_sym
-                new_leg["token"] = saved_tok
-                new_leg["hedge_strike"] = saved_h_strike
-                new_leg["hedge_symbol"] = saved_h_sym
-                new_leg["hedge_token"] = saved_h_tok
-                new_leg["cycle_count"] = saved_cycles
-                
-                if side == "CE":
-                    self.ce_leg = new_leg
-                else:
-                    self.pe_leg = new_leg
-                
-                # Execute Level 1 fresh entry
-                await self._execute_short_level(side, 1, exit_price, hedge_exit_price)
-            else:
-                self.last_status_message = f"🏁 {side} Leg finished cycle. Re-entry cutoff reached ({self.reentry_cutoff_time})."
-                
+            leg["state"] = "WAITING_REENTRY"
+            leg["reentry_ref_price"] = round(actual_exit_price, 2)
+            leg["reentry_upper_price"] = round_to_tick(actual_exit_price + self.reentry_upper_pts, 0.05)
+            leg["reentry_lower_price"] = max(0.05, round_to_tick(actual_exit_price - self.reentry_lower_pts, 0.05))
+            self.last_status_message = (
+                f"🎯 {side} Target Booked @ ₹{actual_exit_price:.2f} (PnL: {'+' if net_leg_pnl >= 0 else ''}₹{net_leg_pnl:,.2f}). "
+                f"Waiting Re-Entry: ≥ ₹{leg['reentry_upper_price']:.2f} or ≤ ₹{leg['reentry_lower_price']:.2f}"
+            )
+            print(f"[NiftyMartingaleBuy] {self.last_status_message}")
+
         elif reason == "SL_HIT":
             self.stop_losses_hit += 1
             leg["state"] = "STOPPED_OUT"
-            self.last_status_message = f"🛑 {side} Leg Hard SL Triggered (-₹{abs(net_leg_pnl):,.2f}). Leg HALTED for the day!"
-            print(f"[NiftyMartingale] {self.last_status_message}")
-            # Do NOT re-enter stopped out leg!
-            
-        else: # EOD or MANUAL
-            leg["state"] = "IDLE"
-            self.last_status_message = f"⏹️ {side} Leg closed ({reason}) PnL: ₹{net_leg_pnl:,.2f}"
-
-        # Clean reset if not re-entered
-        if leg["state"] in ["COMPLETED_PROFIT", "STOPPED_OUT", "IDLE"]:
-            leg["current_level"] = 0
-            leg["total_lots"] = 0
-            leg["total_qty"] = 0
-            leg["accumulated_levels"] = []
-            leg["pnl"] = 0.0
-            leg["hedge_pnl"] = 0.0
-            leg["total_leg_pnl"] = 0.0
-
-        self._save_persisted_state()
-
-    async def initialize_strangle(self, spot: float, ce_ltp: float, pe_ltp: float, ce_h_ltp: float, pe_h_ltp: float):
-        """09:20:00 AM Initial Strangle Deployment at ATM strike."""
-        self.entry_spot = spot
-        self.locked_atm_strike = self.select_atm_strike(spot)
-        atm = self.locked_atm_strike
-        
-        # Setup CE Leg
-        ce_sym, ce_tok, ce_h_sym, ce_h_tok = self.resolve_contract_symbols(atm, "CE")
-        self.ce_leg["strike"] = atm
-        self.ce_leg["symbol"] = ce_sym
-        self.ce_leg["token"] = ce_tok
-        self.ce_leg["hedge_strike"] = atm + (self.hedge_distance * 50)
-        self.ce_leg["hedge_symbol"] = ce_h_sym
-        self.ce_leg["hedge_token"] = ce_h_tok
-        
-        # Setup PE Leg
-        pe_sym, pe_tok, pe_h_sym, pe_h_tok = self.resolve_contract_symbols(atm, "PE")
-        self.pe_leg["strike"] = atm
-        self.pe_leg["symbol"] = pe_sym
-        self.pe_leg["token"] = pe_tok
-        self.pe_leg["hedge_strike"] = atm - (self.hedge_distance * 50)
-        self.pe_leg["hedge_symbol"] = pe_h_sym
-        self.pe_leg["hedge_token"] = pe_h_tok
-        
-        self.state = "ACTIVE"
-        self.last_status_message = f"🚀 Initial 09:20 Short Strangle initialized at ATM {atm} (CE & PE)."
-        print(f"[NiftyMartingale] {self.last_status_message}")
-        
-        # 1. Deploy Peak Hedges in ONE SINGLE GO (8 lots = 520 Qty per tranche)
-        if self.use_hedge:
-            await asyncio.gather(
-                self._ensure_peak_hedge_deployed("CE", ce_h_ltp),
-                self._ensure_peak_hedge_deployed("PE", pe_h_ltp)
+            leg["enabled"] = False
+            leg["reentry_ref_price"] = 0.0
+            leg["reentry_upper_price"] = 0.0
+            leg["reentry_lower_price"] = 0.0
+            self.last_status_message = (
+                f"🛑 {side} HARD SL HIT @ ₹{actual_exit_price:.2f} (PnL: -₹{abs(net_leg_pnl):,.2f}). "
+                f"{side} halted until manually restarted."
             )
-            
-        # 2. Concurrently execute Level 1 for both CE and PE
-        await asyncio.gather(
-            self._execute_short_level("CE", 1, ce_ltp, ce_h_ltp),
-            self._execute_short_level("PE", 1, pe_ltp, pe_h_ltp)
-        )
+            print(f"[NiftyMartingaleBuy] {self.last_status_message}")
+
+        else:  # MANUAL_EXIT, STOP_AND_SQUARE_OFF, EOD_SQUAREOFF
+            leg["state"] = "IDLE"
+            leg["enabled"] = False
+            leg["reentry_ref_price"] = 0.0
+            leg["reentry_upper_price"] = 0.0
+            leg["reentry_lower_price"] = 0.0
+            self.last_status_message = f"⏹️ {side} Closed ({reason}) @ ₹{actual_exit_price:.2f} | PnL: ₹{net_leg_pnl:,.2f}"
+            print(f"[NiftyMartingaleBuy] {self.last_status_message}")
+
         self._save_persisted_state()
+
+    async def exit_leg(self, side: str, reason: str = "MANUAL_EXIT") -> Dict[str, Any]:
+        """Thread-safe manual exit for CE, PE, or BOTH."""
+        sides = ["CE", "PE"] if side.upper() == "BOTH" else [side.upper()]
+        for s in sides:
+            if s not in ("CE", "PE"):
+                continue
+            async with self._leg_locks[s]:
+                leg = self._get_leg(s)
+                await self._close_leg_unlocked(s, reason, float(leg.get("current_ltp") or 0.0))
+        return self.get_status()
+
+    async def stop_and_square_off(self) -> Dict[str, Any]:
+        """One-click global Stop Automation & Square Off Open Positions."""
+        async with self._global_lock:
+            self.is_active = False
+            for s in ("CE", "PE"):
+                async with self._leg_locks[s]:
+                    leg = self._get_leg(s)
+                    leg["enabled"] = False
+                    await self._close_leg_unlocked(s, "STOP_AND_SQUARE_OFF", float(leg.get("current_ltp") or 0.0))
+            self.state = "IDLE"
+            self.last_status_message = "🛑 Automation STOPPED. Pending orders cancelled & all open positions squared off."
+            self._save_persisted_state()
+        return self.get_status()
+
+    async def set_trade_mode(self, mode: str) -> Dict[str, Any]:
+        """
+        Handles separate side trading buttons:
+        - 'CE_ONLY': Enables CE, pauses PE (without closing open PE unless exited) or enables selected side
+        - 'PE_ONLY': Enables PE, disables new entries on CE
+        - 'BOTH': Enables both CE & PE
+        - 'START_CE' / 'PAUSE_CE' / 'START_PE' / 'PAUSE_PE'
+        """
+        m = mode.upper().strip()
+        async with self._global_lock:
+            now_time = datetime.now(IST).strftime("%H:%M:%S")
+            if self.state == "EOD_SQUARED_OFF" and now_time < self.eod_exit_time:
+                self.state = "IDLE"
+
+            def _enable_leg(leg: Dict[str, Any]):
+                leg["enabled"] = True
+                if leg["state"] == "STOPPED_OUT":
+                    leg["state"] = "IDLE"  # Manual restart clears Hard SL halt
+                leg["last_error"] = None
+
+            if m == "CE_ONLY":
+                _enable_leg(self.ce_leg)
+                self.pe_leg["enabled"] = False
+                self.is_active = True
+                self.last_status_message = "🔵 CE Trading ARMED (PE new entries paused)."
+            elif m == "PE_ONLY":
+                _enable_leg(self.pe_leg)
+                self.ce_leg["enabled"] = False
+                self.is_active = True
+                self.last_status_message = "🟣 PE Trading ARMED (CE new entries paused)."
+            elif m == "BOTH":
+                _enable_leg(self.ce_leg)
+                _enable_leg(self.pe_leg)
+                self.is_active = True
+                self.last_status_message = "🚀 BOTH CE & PE Trading ARMED simultaneously."
+            elif m == "START_CE":
+                _enable_leg(self.ce_leg)
+                self.is_active = True
+                self.last_status_message = "🔵 CE Leg ARMED."
+            elif m == "PAUSE_CE":
+                self.ce_leg["enabled"] = False
+                if not self.pe_leg["enabled"] and self.ce_leg["state"] != "IN_TRADE" and self.pe_leg["state"] != "IN_TRADE":
+                    self.is_active = False
+                self.last_status_message = "⏸️ CE Leg new entries paused."
+            elif m == "START_PE":
+                _enable_leg(self.pe_leg)
+                self.is_active = True
+                self.last_status_message = "🟣 PE Leg ARMED."
+            elif m == "PAUSE_PE":
+                self.pe_leg["enabled"] = False
+                if not self.ce_leg["enabled"] and self.ce_leg["state"] != "IN_TRADE" and self.pe_leg["state"] != "IN_TRADE":
+                    self.is_active = False
+                self.last_status_message = "⏸️ PE Leg new entries paused."
+
+            if self.is_active and self.state == "IDLE":
+                self.state = "ACTIVE" if now_time >= self.entry_time else "WAITING_FOR_0920"
+
+            self._save_persisted_state()
+        return self.get_status()
 
     async def on_market_tick(self, spot: float, option_chain: Dict[str, Any]):
-        """Real-time tick evaluation loop for the NIFTY Martingale Ladder."""
+        """Real-time tick evaluation loop."""
         self.current_spot = spot
-        now_dt = datetime.now(IST)
-        now_time = now_dt.strftime("%H:%M:%S")
-        
-        # 1. Calendar Filter: No-Trade Thursday Rule
-        if self.skip_thursday and self.is_thursday_today():
-            if self.state != "THURSDAY_SKIPPED":
-                self.state = "THURSDAY_SKIPPED"
-                self.last_status_message = "📅 Thursday Filter ACTIVE: Mid-cycle 5-DTE drag avoided. System is idle (No Trades)."
-                self._save_persisted_state()
-            return
-            
-        # 2. Timing Gate: Pre-09:20
+        now_time = datetime.now(IST).strftime("%H:%M:%S")
+
+        # 1. Pre-09:20 Gate
         if now_time < self.entry_time:
             if self.state != "WAITING_FOR_0920":
                 self.state = "WAITING_FOR_0920"
-                self.last_status_message = f"⏳ Waiting for 09:20:00 AM opening trigger. Spot: {spot:,.1f}"
+                self.last_status_message = f"⏳ Waiting for 09:20:00 AM ATM strike lock. Spot: {spot:,.1f}"
             return
 
-        # 3. Timing Gate: EOD Square-Off at 15:15 IST
+        # 2. Mandatory 15:15 EOD Square-Off (Cancel all limits + Exit all open positions at once)
         if now_time >= self.eod_exit_time:
             if self.state != "EOD_SQUARED_OFF":
-                print(f"[NiftyMartingale] ⏰ 15:15 EOD reached. Executing mandatory market square-off...")
-                if self.ce_leg["state"] == "IN_TRADE":
-                    await self._close_leg("CE", "EOD_SQUAREOFF", self.ce_leg["current_ltp"], self.ce_leg["hedge_ltp"])
-                if self.pe_leg["state"] == "IN_TRADE":
-                    await self._close_leg("PE", "EOD_SQUAREOFF", self.pe_leg["current_ltp"], self.pe_leg["hedge_ltp"])
-                # Ensure all peak hedges are squared off at 15:15 EOD
-                if self.ce_hedge.get("is_open"):
-                    await self._close_peak_hedge("CE", self.ce_hedge.get("current_ltp", 0.5), "EOD_SQUAREOFF")
-                if self.pe_hedge.get("is_open"):
-                    await self._close_peak_hedge("PE", self.pe_hedge.get("current_ltp", 0.5), "EOD_SQUAREOFF")
-                self.state = "EOD_SQUARED_OFF"
+                print("[NiftyMartingaleBuy] ⏰ 15:15 IST EOD reached. Cancelling all pending orders & squaring off...")
+                for s in ("CE", "PE"):
+                    async with self._leg_locks[s]:
+                        leg = self._get_leg(s)
+                        leg["enabled"] = False
+                        await self._close_leg_unlocked(s, "EOD_SQUAREOFF", float(leg.get("current_ltp") or 0.0))
                 self.is_active = False
-                self.last_status_message = "Mandatory 15:15 IST EOD Square-Off complete. Zero overnight risk."
+                self.state = "EOD_SQUARED_OFF"
+                self.last_status_message = "⏰ 15:15 IST Mandatory Square-Off complete. All positions closed."
                 self._save_persisted_state()
             return
 
-        # 4. Initial Entry Trigger at/after 09:20:00 if both legs are idle and automation is active
-        if self.is_active and self.state in ["WAITING_FOR_0920", "IDLE"]:
-            if self.ce_leg["state"] == "IDLE" and self.pe_leg["state"] == "IDLE" and now_time < self.reentry_cutoff_time:
-                if not spot or spot < 10000:
-                    return
-                atm = self.select_atm_strike(spot)
-                
-                _, ce_ltp = self.get_option_quote(atm, "CE", option_chain)
-                _, pe_ltp = self.get_option_quote(atm, "PE", option_chain)
-                
-                ce_h_strike = atm + (self.hedge_distance * 50)
-                pe_h_strike = atm - (self.hedge_distance * 50)
-                _, ce_h_ltp = self.get_option_quote(ce_h_strike, "CE", option_chain)
-                _, pe_h_ltp = self.get_option_quote(pe_h_strike, "PE", option_chain)
-                
-                # Safeguard against zero quotes before opening ticks
-                if ce_ltp <= 0: ce_ltp = 150.0
-                if pe_ltp <= 0: pe_ltp = 150.0
-                if ce_h_ltp <= 0: ce_h_ltp = 2.0
-                if pe_h_ltp <= 0: pe_h_ltp = 2.0
-                
-                await self.initialize_strangle(spot, ce_ltp, pe_ltp, ce_h_ltp, pe_h_ltp)
+        # 3. Lock ATM Strike once at/after 09:20:00 for the entire day
+        if self.locked_atm_strike is None:
+            if not self.ensure_0920_strikes_locked(spot):
                 return
 
-        # 5. Dual Independent State Machine Tick Evaluation
-        for side in ["CE", "PE"]:
-            leg = self.ce_leg if side == "CE" else self.pe_leg
-            if leg["state"] != "IN_TRADE":
-                continue
-                
-            strike = leg["strike"]
-            h_strike = leg["hedge_strike"]
-            
-            # Fetch real-time quotes using robust accessor
-            _, current_ltp = self.get_option_quote(strike, side, option_chain)
-            _, hedge_ltp = self.get_option_quote(h_strike, side, option_chain)
-            
-            if current_ltp > 0:
-                leg["current_ltp"] = current_ltp
-            if hedge_ltp > 0:
-                leg["hedge_ltp"] = hedge_ltp
-                
-            # Compute real-time unrealized PnL
-            main_pnl = (leg["weighted_avg_price"] - leg["current_ltp"]) * leg["total_qty"]
-            hedge_pnl = 0.0
-            if self.use_hedge and leg["accumulated_levels"]:
-                tot_h_sum = sum(item["lots"] * item.get("hedge_fill_price", 0.0) for item in leg["accumulated_levels"])
-                h_avg = tot_h_sum / max(1, leg["total_lots"])
-                hedge_pnl = (leg["hedge_ltp"] - h_avg) * leg["total_qty"]
-                
-            leg["pnl"] = round(main_pnl, 2)
-            leg["hedge_pnl"] = round(hedge_pnl, 2)
-            leg["total_leg_pnl"] = round(main_pnl + hedge_pnl, 2)
-            
-            # --- Condition A: Profit Target Reversion (Price <= Target) ---
-            if leg["current_ltp"] <= leg["dynamic_target_price"]:
-                print(f"[NiftyMartingale] 🎯 TARGET HIT on {side}: LTP {leg['current_ltp']} <= Target {leg['dynamic_target_price']}")
-                await self._close_leg(side, "TARGET_PROFIT", leg["current_ltp"], leg["hedge_ltp"])
-                continue
-                
-            # --- Condition B: Hard Stop Loss (Price >= P_0 + 60.0) ---
-            if leg["current_ltp"] >= leg["sl_price"]:
-                print(f"[NiftyMartingale] 🛑 HARD SL HIT on {side}: LTP {leg['current_ltp']} >= SL {leg['sl_price']}")
-                await self._close_leg(side, "SL_HIT", leg["current_ltp"], leg["hedge_ltp"])
-                continue
-                
-            # --- Condition C: Martingale Ladder Scaling (Price >= P_0 + (current_level * 15)) ---
-            curr_lvl = leg["current_level"]
-            if curr_lvl < self.depth_cap:
-                next_lvl = curr_lvl + 1
-                trigger_price = round(leg["p0"] + (curr_lvl * self.step_pts), 2)
-                if leg["current_ltp"] >= trigger_price:
-                    print(f"[NiftyMartingale] 🪜 Scaling {side} to Level {next_lvl}: LTP {leg['current_ltp']} >= Trigger {trigger_price}")
-                    await self._execute_short_level(side, next_lvl, leg["current_ltp"], leg["hedge_ltp"])
+        if self.is_active and self.state in ("IDLE", "WAITING_FOR_0920"):
+            self.state = "ACTIVE"
 
-        # 6. Global Portfolio Metric Calculations
-        u_pnl = (self.ce_leg.get("total_leg_pnl", 0.0) if self.ce_leg["state"] == "IN_TRADE" else 0.0) + \
-                (self.pe_leg.get("total_leg_pnl", 0.0) if self.pe_leg["state"] == "IN_TRADE" else 0.0)
+        # 4. Determine if live XTS order book should be polled on this tick
+        now_epoch = time.time()
+        should_poll_xts = False
+        if not self.is_paper and (now_epoch - self._last_order_poll_at) >= self._order_poll_interval:
+            if any(
+                any(p.get("status") in ("OPEN", "PARTIAL") for p in leg.get("pending_orders", []))
+                for leg in (self.ce_leg, self.pe_leg)
+                if leg.get("state") == "IN_TRADE"
+            ):
+                should_poll_xts = True
+                self._last_order_poll_at = now_epoch
+
+        # 5. Evaluate CE & PE independently
+        for side in ("CE", "PE"):
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                strike = leg.get("strike") or self.locked_atm_strike
+                if not strike:
+                    continue
+
+                if not leg.get("token") or not leg.get("fyers_symbol"):
+                    sym, tok, fs = self.resolve_contract_symbol(strike, side)
+                    leg["strike"] = strike
+                    if sym:
+                        leg["symbol"] = sym
+                    if tok:
+                        leg["token"] = tok
+                    if fs:
+                        leg["fyers_symbol"] = fs
+
+                _, current_ltp = self.get_option_quote(strike, side, option_chain)
+                if current_ltp > 0:
+                    leg["current_ltp"] = current_ltp
+                ltp = float(leg.get("current_ltp") or 0.0)
+
+                # Case A: IDLE -> Enter L1 if active & enabled & before 15:00 cutoff
+                if leg["state"] == "IDLE":
+                    if self.is_active and leg.get("enabled") and now_time < self.no_new_entry_time and ltp > 0:
+                        await self._execute_l1_entry(side, ltp)
+                    continue
+
+                # Case B: WAITING_REENTRY -> Enter L1 if LTP >= T+4 or LTP <= T-6 (before 15:00 cutoff)
+                if leg["state"] == "WAITING_REENTRY":
+                    if self.is_active and leg.get("enabled") and now_time < self.no_new_entry_time and ltp > 0:
+                        upper = float(leg.get("reentry_upper_price") or 0.0)
+                        lower = float(leg.get("reentry_lower_price") or 0.0)
+                        if (upper > 0 and ltp >= upper) or (lower > 0 and ltp <= lower):
+                            trigger_kind = f"≥ ₹{upper:.2f} (T+4)" if ltp >= upper else f"≤ ₹{lower:.2f} (T-6)"
+                            print(f"[NiftyMartingaleBuy] 🔄 {side} Re-Entry Triggered ({trigger_kind}) @ LTP ₹{ltp:.2f}")
+                            await self._execute_l1_entry(side, ltp)
+                    continue
+
+                # Case C: IN_TRADE -> Check pending fills, Target, Hard SL, and keep averaging until 15:15
+                if leg["state"] == "IN_TRADE":
+                    # Update real-time unrealized PnL
+                    if ltp > 0 and leg["total_qty"] > 0:
+                        leg["pnl"] = round((ltp - float(leg.get("exact_avg_price") or leg["weighted_avg_price"])) * int(leg["total_qty"]), 2)
+
+                    # Sync resting BUY LIMIT orders (Paper always checks; Live polls every ~0.4s)
+                    if self.is_paper or should_poll_xts:
+                        await self._sync_pending_orders_for_leg(side, ltp)
+
+                    # Re-check state after sync
+                    if leg["state"] != "IN_TRADE" or ltp <= 0:
+                        continue
+
+                    # Target Check (LTP >= Target)
+                    target_px = float(leg.get("dynamic_target_price") or 0.0)
+                    if target_px > 0 and ltp >= target_px:
+                        print(f"[NiftyMartingaleBuy] 🎯 {side} TARGET HIT: LTP ₹{ltp:.2f} >= Target ₹{target_px:.2f}")
+                        await self._close_leg_unlocked(side, "TARGET_PROFIT", ltp)
+                        continue
+
+                    # Hard Stop Loss Check (Only active at L6: LTP <= L6_Fill - 5)
+                    sl_px = float(leg.get("sl_price") or 0.0)
+                    if int(leg.get("current_level", 0)) >= self.depth_cap and sl_px > 0 and ltp <= sl_px:
+                        print(f"[NiftyMartingaleBuy] 🛑 {side} HARD SL HIT: LTP ₹{ltp:.2f} <= SL ₹{sl_px:.2f}")
+                        await self._close_leg_unlocked(side, "SL_HIT", ltp)
+                        continue
+
+                    # Ensure 2 upcoming levels remain armed
+                    if int(leg.get("current_level", 0)) < self.depth_cap:
+                        await self._arm_upcoming_limit_orders(side)
+
+        # 6. Global PnL & Drawdown Metrics
+        u_pnl = (
+            (self.ce_leg.get("pnl", 0.0) if self.ce_leg["state"] == "IN_TRADE" else 0.0)
+            + (self.pe_leg.get("pnl", 0.0) if self.pe_leg["state"] == "IN_TRADE" else 0.0)
+        )
         self.unrealized_pnl = round(u_pnl, 2)
         self.total_pnl = round(self.realized_pnl + self.unrealized_pnl, 2)
-        
         if self.total_pnl > self.day_peak_pnl:
             self.day_peak_pnl = self.total_pnl
-        drawdown = round(self.day_peak_pnl - self.total_pnl, 2)
-        if drawdown > self.day_max_drawdown:
-            self.day_max_drawdown = drawdown
+        dd = round(self.day_peak_pnl - self.total_pnl, 2)
+        if dd > self.day_max_drawdown:
+            self.day_max_drawdown = dd
 
     def update_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Allows dynamic configuration updates via REST API or UI."""
-        if "is_active" in payload:
-            self.is_active = bool(payload["is_active"])
-            if self.is_active and self.state in ["IDLE", "EOD_SQUARED_OFF"]:
-                self.state = "ACTIVE"
+        """Updates paper mode or active/side state safely."""
         if "is_paper" in payload:
             self.is_paper = bool(payload["is_paper"])
-        if "tranches" in payload:
-            self.tranches = max(1, min(10, int(payload["tranches"])))
-        if "use_hedge" in payload:
-            self.use_hedge = bool(payload["use_hedge"])
-        if "skip_thursday" in payload:
-            self.skip_thursday = bool(payload["skip_thursday"])
-        if "step_pts" in payload:
-            self.step_pts = float(payload["step_pts"])
-        if "sl_pts" in payload:
-            self.sl_pts = float(payload["sl_pts"])
-        if "target_reversion_pts" in payload:
-            self.target_reversion_pts = float(payload["target_reversion_pts"])
-            
+        if "is_active" in payload:
+            self.is_active = bool(payload["is_active"])
+            if self.is_active and self.state == "IDLE":
+                now_time = datetime.now(IST).strftime("%H:%M:%S")
+                self.state = "ACTIVE" if now_time >= self.entry_time else "WAITING_FOR_0920"
+        if "ce_enabled" in payload:
+            self.ce_leg["enabled"] = bool(payload["ce_enabled"])
+            if self.ce_leg["enabled"] and self.ce_leg["state"] == "STOPPED_OUT":
+                self.ce_leg["state"] = "IDLE"
+        if "pe_enabled" in payload:
+            self.pe_leg["enabled"] = bool(payload["pe_enabled"])
+            if self.pe_leg["enabled"] and self.pe_leg["state"] == "STOPPED_OUT":
+                self.pe_leg["state"] = "IDLE"
+
         self.config_updated_at = datetime.now(IST).isoformat()
         self._save_persisted_state()
         return self.get_status()
 
     async def trigger_simulation_action(self, action: str, **kwargs) -> Dict[str, Any]:
-        """Interactive test triggers for validating every state and ladder event."""
-        spot = kwargs.get("spot", self.current_spot or 24000.0)
-        
-        if action == "deploy_0920_strangle":
-            ce_ltp = kwargs.get("ce_ltp", 150.0)
-            pe_ltp = kwargs.get("pe_ltp", 150.0)
-            ce_h_ltp = kwargs.get("ce_h_ltp", 2.5)
-            pe_h_ltp = kwargs.get("pe_h_ltp", 2.5)
-            await self.initialize_strangle(spot, ce_ltp, pe_ltp, ce_h_ltp, pe_h_ltp)
-            
-        elif action == "simulate_ce_level_up":
-            if self.ce_leg["state"] == "IN_TRADE" and self.ce_leg["current_level"] < 4:
-                next_lvl = self.ce_leg["current_level"] + 1
-                sim_price = round(self.ce_leg["p0"] + (self.ce_leg["current_level"] * self.step_pts), 2)
-                await self._execute_short_level("CE", next_lvl, sim_price, self.ce_leg["hedge_ltp"] + 0.5)
-                
-        elif action == "simulate_ce_profit_exit":
-            if self.ce_leg["state"] == "IN_TRADE":
-                target = self.ce_leg["dynamic_target_price"]
-                await self._close_leg("CE", "TARGET_PROFIT", target, self.ce_leg["hedge_ltp"])
-                
-        elif action == "simulate_ce_sl_hit":
-            if self.ce_leg["state"] == "IN_TRADE":
-                sl_price = self.ce_leg["sl_price"]
-                await self._close_leg("CE", "SL_HIT", sl_price, self.ce_leg["hedge_ltp"])
-                
-        elif action == "simulate_pe_level_up":
-            if self.pe_leg["state"] == "IN_TRADE" and self.pe_leg["current_level"] < 4:
-                next_lvl = self.pe_leg["current_level"] + 1
-                sim_price = round(self.pe_leg["p0"] + (self.pe_leg["current_level"] * self.step_pts), 2)
-                await self._execute_short_level("PE", next_lvl, sim_price, self.pe_leg["hedge_ltp"] + 0.5)
-                
-        elif action == "simulate_pe_profit_exit":
-            if self.pe_leg["state"] == "IN_TRADE":
-                target = self.pe_leg["dynamic_target_price"]
-                await self._close_leg("PE", "TARGET_PROFIT", target, self.pe_leg["hedge_ltp"])
-                
-        elif action == "simulate_pe_sl_hit":
-            if self.pe_leg["state"] == "IN_TRADE":
-                sl_price = self.pe_leg["sl_price"]
-                await self._close_leg("PE", "SL_HIT", sl_price, self.pe_leg["hedge_ltp"])
-                
+        """Interactive simulation triggers for testing every state transition safely."""
+        spot = float(kwargs.get("spot") or self.current_spot or 24500.0)
+
+        if action == "lock_0920_and_enter":
+            side_mode = str(kwargs.get("side", "BOTH")).upper()
+            ce_ltp = float(kwargs.get("ce_ltp", 200.0))
+            pe_ltp = float(kwargs.get("pe_ltp", 200.0))
+            self.ensure_0920_strikes_locked(spot, force_lock=True)
+            self.is_active = True
+            self.state = "ACTIVE"
+            if side_mode in ("CE", "BOTH"):
+                async with self._leg_locks["CE"]:
+                    self.ce_leg["enabled"] = True
+                    await self._execute_l1_entry("CE", ce_ltp)
+            if side_mode in ("PE", "BOTH"):
+                async with self._leg_locks["PE"]:
+                    self.pe_leg["enabled"] = True
+                    await self._execute_l1_entry("PE", pe_ltp)
+
+        elif action in ("simulate_ce_drop_level", "simulate_pe_drop_level"):
+            side = "CE" if "ce" in action else "PE"
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                if leg["state"] == "IN_TRADE" and leg["current_level"] < self.depth_cap:
+                    sim_ltp = round_to_tick(float(leg["last_fill_price"]) - self.step_pts, 0.05)
+                    leg["current_ltp"] = sim_ltp
+                    await self._sync_pending_orders_for_leg(side, sim_ltp)
+
+        elif action in ("simulate_ce_target_hit", "simulate_pe_target_hit"):
+            side = "CE" if "ce" in action else "PE"
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                if leg["state"] == "IN_TRADE":
+                    target_px = float(leg["dynamic_target_price"])
+                    await self._close_leg_unlocked(side, "TARGET_PROFIT", target_px)
+
+        elif action in ("simulate_ce_reentry_upper", "simulate_pe_reentry_upper"):
+            side = "CE" if "ce" in action else "PE"
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                if leg["state"] == "WAITING_REENTRY":
+                    upper = float(leg["reentry_upper_price"])
+                    leg["enabled"] = True
+                    await self._execute_l1_entry(side, upper)
+
+        elif action in ("simulate_ce_reentry_lower", "simulate_pe_reentry_lower"):
+            side = "CE" if "ce" in action else "PE"
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                if leg["state"] == "WAITING_REENTRY":
+                    lower = float(leg["reentry_lower_price"])
+                    leg["enabled"] = True
+                    await self._execute_l1_entry(side, lower)
+
+        elif action in ("simulate_ce_hard_sl", "simulate_pe_hard_sl"):
+            side = "CE" if "ce" in action else "PE"
+            async with self._leg_locks[side]:
+                leg = self._get_leg(side)
+                if leg["state"] == "IN_TRADE" and leg["current_level"] == self.depth_cap:
+                    sl_px = float(leg["sl_price"])
+                    await self._close_leg_unlocked(side, "SL_HIT", sl_px)
+
         elif action == "trigger_eod_squareoff":
-            if self.ce_leg["state"] == "IN_TRADE":
-                await self._close_leg("CE", "EOD_SQUAREOFF", self.ce_leg["current_ltp"], self.ce_leg["hedge_ltp"])
-            if self.pe_leg["state"] == "IN_TRADE":
-                await self._close_leg("PE", "EOD_SQUAREOFF", self.pe_leg["current_ltp"], self.pe_leg["hedge_ltp"])
-            if self.ce_hedge.get("is_open"):
-                await self._close_peak_hedge("CE", self.ce_hedge.get("current_ltp", 0.5), "EOD_SQUAREOFF")
-            if self.pe_hedge.get("is_open"):
-                await self._close_peak_hedge("PE", self.pe_hedge.get("current_ltp", 0.5), "EOD_SQUAREOFF")
+            for s in ("CE", "PE"):
+                async with self._leg_locks[s]:
+                    leg = self._get_leg(s)
+                    leg["enabled"] = False
+                    await self._close_leg_unlocked(s, "EOD_SQUAREOFF", float(leg.get("current_ltp") or 0.0))
             self.state = "EOD_SQUARED_OFF"
             self.is_active = False
-            self.last_status_message = "Simulation: 15:15 EOD Square-Off triggered."
+            self.last_status_message = "Simulation: 15:15 EOD Square-Off completed."
             self._save_persisted_state()
-            
+
         elif action == "reset_session":
+            for s in ("CE", "PE"):
+                async with self._leg_locks[s]:
+                    await self._cancel_pending_orders_safely(s)
             self.ce_leg = self._create_empty_leg("CE")
             self.pe_leg = self._create_empty_leg("PE")
-            self.ce_hedge = self._create_empty_hedge("CE")
-            self.pe_hedge = self._create_empty_hedge("PE")
             self.trade_history = []
             self.completed_cycles = 0
             self.stop_losses_hit = 0
@@ -827,50 +1229,50 @@ class NiftyMartingaleLadderEngine:
             self.day_max_drawdown = 0.0
             self.locked_atm_strike = None
             self.entry_spot = None
+            self.locked_at_time = None
+            self.is_active = False
             self.state = "IDLE"
-            self.last_status_message = "Strategy session reset."
+            self.last_status_message = "NIFTY MARTINGALE BUY session reset."
             self._save_persisted_state()
-            
+
         return self.get_status()
 
     def get_status(self) -> Dict[str, Any]:
-        """Provides full real-time telemetry snapshot for UI and WebSockets."""
-        short_u_pnl = (self.ce_leg.get("pnl", 0.0) if self.ce_leg["state"] == "IN_TRADE" else 0.0) + \
-                      (self.pe_leg.get("pnl", 0.0) if self.pe_leg["state"] == "IN_TRADE" else 0.0)
-        hedge_u_pnl = (self.ce_hedge.get("pnl", 0.0) if self.ce_hedge.get("is_open") else 0.0) + \
-                      (self.pe_hedge.get("pnl", 0.0) if self.pe_hedge.get("is_open") else 0.0)
-        u_pnl = round(short_u_pnl + hedge_u_pnl, 2)
+        u_pnl = round(
+            (self.ce_leg.get("pnl", 0.0) if self.ce_leg["state"] == "IN_TRADE" else 0.0)
+            + (self.pe_leg.get("pnl", 0.0) if self.pe_leg["state"] == "IN_TRADE" else 0.0),
+            2,
+        )
         tot_pnl = round(self.realized_pnl + u_pnl, 2)
-        
         return {
+            "strategy_name": self.strategy_name,
             "instrument": self.instrument,
             "state": self.state,
             "is_active": self.is_active,
             "is_paper": self.is_paper,
-            "tranches": self.tranches,
             "lot_size": self.lot_size,
-            "use_hedge": self.use_hedge,
-            "hedge_distance": self.hedge_distance,
-            "skip_thursday": self.skip_thursday,
-            "is_thursday": self.is_thursday_today(),
+            "lot_schedule": self.base_schedule,
+            "depth_cap": self.depth_cap,
+            "step_pts": self.step_pts,
+            "l1_target_pts": self.l1_target_pts,
+            "avg_target_pts": self.avg_target_pts,
+            "hard_sl_offset": self.hard_sl_offset,
+            "reentry_upper_pts": self.reentry_upper_pts,
+            "reentry_lower_pts": self.reentry_lower_pts,
+            "preplace_levels_ahead": self.preplace_levels_ahead,
+            "auto_slice_threshold": self.auto_slice_threshold,
             "locked_atm_strike": self.locked_atm_strike,
             "entry_spot": self.entry_spot,
+            "locked_at_time": self.locked_at_time,
             "current_spot": self.current_spot,
-            "step_pts": self.step_pts,
-            "depth_cap": self.depth_cap,
-            "sl_pts": self.sl_pts,
-            "target_reversion_pts": self.target_reversion_pts,
-            "lot_schedule": self._get_lot_schedule(),
             "ce_leg": self.ce_leg,
             "pe_leg": self.pe_leg,
-            "ce_hedge": self.ce_hedge,
-            "pe_hedge": self.pe_hedge,
             "pnl": {
                 "realized": self.realized_pnl,
-                "unrealized": round(u_pnl, 2),
+                "unrealized": u_pnl,
                 "total": tot_pnl,
                 "peak": self.day_peak_pnl,
-                "max_drawdown": self.day_max_drawdown
+                "max_drawdown": self.day_max_drawdown,
             },
             "completed_cycles": self.completed_cycles,
             "stop_losses_hit": self.stop_losses_hit,
@@ -878,11 +1280,12 @@ class NiftyMartingaleLadderEngine:
             "last_status_message": self.last_status_message,
             "milestones": {
                 "entry_time": self.entry_time,
-                "reentry_cutoff_time": self.reentry_cutoff_time,
-                "eod_exit_time": self.eod_exit_time
+                "no_new_entry_time": self.no_new_entry_time,
+                "eod_exit_time": self.eod_exit_time,
             },
-            "updated_at": datetime.now(IST).strftime("%H:%M:%S")
+            "updated_at": datetime.now(IST).strftime("%H:%M:%S"),
         }
 
+
 # Global Singleton Instance
-nifty_martingale_engine = NiftyMartingaleLadderEngine()
+nifty_martingale_engine = NiftyMartingaleBuyEngine()

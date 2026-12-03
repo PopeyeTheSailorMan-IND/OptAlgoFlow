@@ -1415,7 +1415,7 @@ export default function App() {
     }
   };
 
-  // NIFTY STRANGLE MARTINGALE LADDER HANDLERS
+  // NIFTY MARTINGALE BUY HANDLERS
   const handleUpdateMartingaleConfig = async (config) => {
     try {
       const res = await fetch(`${API_BASE}/api/nifty-martingale/config`, {
@@ -1430,6 +1430,33 @@ export default function App() {
     } catch (err) {
       console.error('Failed to update Martingale config:', err);
       showToast('Config Error', 'Could not save Martingale settings.', 'error');
+    }
+  };
+
+  const handleSetMartingaleMode = async (mode) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/nifty-martingale/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode })
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setNiftyMartingaleData(data.data);
+        const labelMap = {
+          CE_ONLY: 'CE Only Trading Armed',
+          PE_ONLY: 'PE Only Trading Armed',
+          BOTH: 'Both CE & PE Trading Armed',
+          START_CE: 'CE Leg Started / Armed',
+          PAUSE_CE: 'CE Leg Paused',
+          START_PE: 'PE Leg Started / Armed',
+          PAUSE_PE: 'PE Leg Paused'
+        };
+        showToast('NIFTY Martingale Buy', labelMap[mode] || `Mode set to ${mode}`, 'success');
+      }
+    } catch (err) {
+      console.error('Failed to switch Martingale mode:', err);
+      showToast('Mode Error', 'Could not update side trading mode.', 'error');
     }
   };
 
@@ -1462,7 +1489,7 @@ export default function App() {
       const data = await res.json();
       if (data.success && data.data) {
         setNiftyMartingaleData(data.data);
-        showToast('Leg Exited', `Squared off ${side} leg.`, 'info');
+        showToast('Leg Exited', `Cancelled pending limits and exited ${side} leg.`, 'info');
         fetchPositions();
       }
     } catch (err) {
@@ -1472,7 +1499,7 @@ export default function App() {
   };
 
   const handleStopAndSquareOffMartingale = async () => {
-    triggerOrderHud('SQUARE OFF', 'NIFTY Martingale Automation', 0, 0, 'rose', 'Stopped & Squared Off');
+    triggerOrderHud('SQUARE OFF', 'NIFTY Martingale Buy', 0, 0, 'rose', 'Stopped & Squared Off');
     try {
       const res = await fetch(`${API_BASE}/api/nifty-martingale/stop-and-square-off`, {
         method: 'POST'
@@ -1480,7 +1507,7 @@ export default function App() {
       const data = await res.json();
       if (data.success && data.data) {
         setNiftyMartingaleData(data.data);
-        showToast('Strategy Stopped', 'Martingale Ladder paused and all open legs squared off.', 'warning');
+        showToast('Strategy Stopped', 'Automation stopped, pending limits cancelled, and all open legs squared off.', 'warning');
         fetchPositions();
       }
     } catch (err) {
@@ -1708,7 +1735,7 @@ export default function App() {
                 }`}
               >
                 <Layers className="w-3.5 h-3.5 text-amber-300" />
-                <span>NIFTY Martingale</span>
+                <span>NIFTY Martingale Buy</span>
                 {niftyMartingaleData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
@@ -1915,6 +1942,7 @@ export default function App() {
             martingaleData={niftyMartingaleData}
             isPaperMode={isPaperMode}
             onUpdateConfig={handleUpdateMartingaleConfig}
+            onSetMode={handleSetMartingaleMode}
             onSimulationAction={handleMartingaleSimulationAction}
             onExitLeg={handleExitMartingaleLeg}
             onStopAndSquareOff={handleStopAndSquareOffMartingale}
