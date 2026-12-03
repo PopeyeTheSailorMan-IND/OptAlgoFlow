@@ -18,7 +18,6 @@ import {
   Layers,
   Activity
 } from 'lucide-react';
-import PayoffAnalyzer from './PayoffAnalyzer';
 
 const parsePositionStrike = (pos) => {
   if (pos?.strike && !isNaN(Number(pos.strike))) return Number(pos.strike);
@@ -51,10 +50,10 @@ export default function PositionDrawer({
   globalTargetPct = 100,
   globalSlPct = 100,
   onSetGlobalTargetSL,
-  onOpenMtmChart
+  onOpenMtmChart,
+  onOpenPayoff
 }) {
   const [isOpen, setIsOpen] = useState(false); // Default hidden on open; user clicks to open
-  const [drawerTab, setDrawerTab] = useState('positions'); // 'positions' | 'payoff'
   const [selectedStrategy, setSelectedStrategy] = useState('ALL'); // 'ALL' | 'RANGEFLOW' | 'STRADDLE' | 'MANUAL'
   const [showPaperMarginModal, setShowPaperMarginModal] = useState(false);
   const [customPaperMargin, setCustomPaperMargin] = useState('1000000');
@@ -351,15 +350,10 @@ export default function PositionDrawer({
 
           <button
             onClick={() => {
-              setIsOpen(true);
-              setDrawerTab('payoff');
+              if (onOpenPayoff) onOpenPayoff();
             }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold rounded-lg border transition-all cursor-pointer shadow-xs active:scale-95 ${
-              isOpen && drawerTab === 'payoff'
-                ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
-                : 'text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border-indigo-200'
-            }`}
-            title="View Interactive Payoff Graph, Breakevens, Matrix Table & Greeks"
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold rounded-lg border transition-all cursor-pointer shadow-xs active:scale-95 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border-indigo-200"
+            title="Open Full-Screen Payoff Graph, Breakevens, Matrix Table & Greeks"
           >
             <TrendingUp className="w-3.5 h-3.5 text-indigo-500" />
             <span>Payoff & Breakeven</span>
@@ -510,32 +504,20 @@ export default function PositionDrawer({
 
       {/* Expandable Table Drawer */}
       {isOpen && (
-        <div className={`glass-dropdown border-t border-slate-200 overflow-y-auto overflow-x-auto bg-white/98 p-3 shadow-2xl transition-all ${
-          drawerTab === 'payoff' ? 'max-h-[85vh]' : 'max-h-96'
-        }`}>
-          {/* Top Switcher Tabs between Positions and Payoff */}
+        <div className="glass-dropdown border-t border-slate-200 overflow-y-auto overflow-x-auto bg-white/98 p-3 shadow-2xl transition-all max-h-96">
+          {/* Top Switcher Tabs between Positions and Full-Screen Charts */}
           <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200/80">
             <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setDrawerTab('positions')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-xs ${
-                  drawerTab === 'positions'
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300'
-                }`}
-              >
+              <div className="px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs bg-slate-900 text-white">
                 <Layers className="w-3.5 h-3.5" />
                 <span>Net Positions ({positions.length})</span>
-              </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setDrawerTab('payoff')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-xs ${
-                  drawerTab === 'payoff'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200'
-                }`}
+                onClick={() => {
+                  if (onOpenPayoff) onOpenPayoff();
+                }}
+                className="px-3 py-1 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-xs bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200"
               >
                 <TrendingUp className="w-3.5 h-3.5" />
                 <span>📈 Payoff Graph & Breakeven Analytics</span>
@@ -578,17 +560,7 @@ export default function PositionDrawer({
             </div>
           </div>
 
-          {drawerTab === 'payoff' ? (
-            <PayoffAnalyzer
-              positions={positions}
-              realizedPnl={mtm?.realized_pnl || 0}
-              totalMtm={mtm?.total_pnl}
-              niftyOverview={niftyOverview}
-              sensexOverview={sensexOverview}
-              isPaperMode={isPaperMode}
-              onClose={() => setDrawerTab('positions')}
-            />
-          ) : positions.length === 0 ? (
+          {positions.length === 0 ? (
             <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
               <AlertCircle className="w-6 h-6 text-slate-300" />
               <span className="font-semibold text-slate-600">No active positions currently open.</span>

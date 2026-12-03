@@ -1,94 +1,64 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   TrendingUp,
-  BarChart2,
   Table as TableIcon,
-  ShieldAlert,
   ShieldCheck,
   Target,
   ArrowUpRight,
   ArrowDownRight,
-  Maximize2,
-  Minimize2,
-  Info,
   Layers,
   Activity,
-  Crosshair,
   Percent,
-  CheckCircle,
-  AlertTriangle,
   RotateCcw,
-  ChevronUp,
-  ChevronDown,
   Sliders,
   Calendar,
   Clock,
   Minus,
-  Plus
+  Plus,
+  X,
+  Info
 } from 'lucide-react';
-
-// Normal Cumulative Distribution Function (Abramowitz & Stegun approximation)
-function cnd(x) {
-  const a1 = 0.31938153;
-  const a2 = -0.356563782;
-  const a3 = 1.781477937;
-  const a4 = -1.821255978;
-  const a5 = 1.330274429;
-  const k = 1.0 / (1.0 + 0.2316419 * Math.abs(x));
-  const poly = ((((a5 * k + a4) * k + a3) * k + a2) * k + a1) * k;
-  const pdf = (1.0 / Math.sqrt(2 * Math.PI)) * Math.exp(-0.5 * x * x);
-  const cdf = 1.0 - pdf * poly;
-  return x >= 0 ? cdf : 1.0 - cdf;
-}
-
-// Black-Scholes Option Price & Greeks calculation
-function bsOption(s, k, t, r, sigma, optType) {
-  if (t <= 0.0001) {
-    const intr = optType === 'CE' ? Math.max(0, s - k) : Math.max(0, k - s);
-    return {
-      price: intr,
-      delta: optType === 'CE' ? (s > k ? 1 : 0) : (s < k ? -1 : 0),
-      gamma: 0,
-      theta: 0,
-      vega: 0
-    };
-  }
-  const sqrtT = Math.sqrt(t);
-  const d1 = (Math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / (sigma * sqrtT);
-  const d2 = d1 - sigma * sqrtT;
-  const pdfD1 = (1.0 / Math.sqrt(2 * Math.PI)) * Math.exp(-0.5 * d1 * d1);
-
-  let price = 0;
-  let delta = 0;
-
-  if (optType === 'CE') {
-    price = s * cnd(d1) - k * Math.exp(-r * t) * cnd(d2);
-    delta = cnd(d1);
-  } else {
-    price = k * Math.exp(-r * t) * cnd(-d2) - s * cnd(-d1);
-    delta = cnd(d1) - 1.0;
-  }
-
-  const gamma = pdfD1 / (s * sigma * sqrtT);
-  // Theta per day
-  const theta = (-(s * pdfD1 * sigma) / (2 * sqrtT) - (optType === 'CE' ? r * k * Math.exp(-r * t) * cnd(d2) : -r * k * Math.exp(-r * t) * cnd(-d2))) / 365.0;
-  // Vega per 1% change in IV
-  const vega = (s * sqrtT * pdfD1 * 0.01);
-
-  return { price: Math.max(0, price), delta, gamma, theta, vega };
-}
+import {
+  cnd,
+  bsOption,
+  getImpliedVol,
+  extractExpiryFromPositions
+} from '../utils/greeksHelper';
 
 // Currency formatter with Indian numbering
-const formatCurrency = (val) => {
-  if (val === undefined || val === null || isNaN(val)) return '0.00';
+const formatCurrency = (val, decimals = 2) => {
+  if (val === undefined || val === null || isNaN(val)) return decimals === 0 ? '0' : '0.00';
   const num = Number(val);
   return Math.abs(num).toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals
   });
 };
 
-// Date helpers for Target Adjustment & Expiry calculation
+// Compact Y-axis label formatter (Indian Lakh / Thousand)
+const formatAxisPnl = (val) => {
+  if (Math.abs(val) < 1) return '₹0';
+  const sign = val > 0 ? '+' : '-';
+  const abs = Math.abs(val);
+  if (abs >= 100000) {
+    const lakhs = abs / 100000;
+    return `${sign}₹${Number.isInteger(lakhs) ? lakhs : lakhs.toFixed(1)}L`;
+  }
+  if (abs >= 1000) {
+    const k = abs / 1000;
+    return `${sign}₹${Number.isInteger(k) || k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
+  }
+  return `${sign}₹${Math.round(abs)}`;
+};
+
+// Parse YYYY-MM-DD safely as local Date
+function parseIsoLocal(isoStr) {
+  if (!isoStr || typeof isoStr !== 'string') return new Date();
+  const parts = isoStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return new Date();
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
 function formatDisplayDate(dateObj) {
   if (!dateObj || isNaN(dateObj.getTime())) return '';
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -109,79 +79,6 @@ function toIsoDate(dateObj) {
   return `${y}-${m}-${d}`;
 }
 
-function getUpcomingExpiry(instrument) {
-  const d = new Date();
-  // Target day of week: Thursday (4) for NIFTY, Friday (5) for SENSEX
-  const targetDay = instrument === 'SENSEX' ? 5 : 4;
-  const currentDay = d.getDay();
-  let daysToAdd = (targetDay - currentDay + 7) % 7;
-  // If today is expiry day but past 15:30, roll to next week
-  if (daysToAdd === 0) {
-    const hours = d.getHours();
-    const minutes = d.getMinutes();
-    if (hours > 15 || (hours === 15 && minutes >= 30)) {
-      daysToAdd = 7;
-    }
-  }
-  const expiry = new Date(d);
-  expiry.setDate(d.getDate() + daysToAdd);
-  expiry.setHours(15, 30, 0, 0);
-  return expiry;
-}
-
-function extractExpiryFromPositions(positions, instrument) {
-  const monthMap = {
-    JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5,
-    JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11
-  };
-  const fyersMonthMap = {
-    '1': 0, '2': 1, '3': 2, '4': 3, '5': 4, '6': 5,
-    '7': 6, '8': 7, '9': 8, 'O': 9, 'N': 10, 'D': 11
-  };
-  for (const p of positions) {
-    const sym = (p.symbol || '').toUpperCase();
-    const m1 = sym.match(/(\d{2})([A-Z]{3})(\d{2})/);
-    if (m1) {
-      const day = parseInt(m1[1], 10);
-      const monStr = m1[2];
-      const yr = 2000 + parseInt(m1[3], 10);
-      if (monthMap[monStr] !== undefined) {
-        const exp = new Date(yr, monthMap[monStr], day, 15, 30, 0, 0);
-        if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
-      }
-    }
-    const m2 = sym.match(/(?:NIFTY|SENSEX)(\d{2})([1-9OND])(\d{2})/);
-    if (m2) {
-      const yr = 2000 + parseInt(m2[1], 10);
-      const monCode = m2[2];
-      const day = parseInt(m2[3], 10);
-      if (fyersMonthMap[monCode] !== undefined) {
-        const exp = new Date(yr, fyersMonthMap[monCode], day, 15, 30, 0, 0);
-        if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
-      }
-    }
-  }
-  return getUpcomingExpiry(instrument);
-}
-
-// Numerically solve for option Implied Volatility given its current market LTP
-function getImpliedVol(ltp, s, k, t, r, optType) {
-  const intrinsic = optType === 'CE' ? Math.max(0, s - k) : Math.max(0, k - s);
-  if (ltp <= intrinsic + 0.1 || t <= 0.0001) return 0.14;
-
-  let low = 0.01;
-  let high = 3.0;
-  for (let iter = 0; iter < 24; iter++) {
-    const mid = (low + high) / 2;
-    const p = bsOption(s, k, t, r, mid, optType).price;
-    if (Math.abs(p - ltp) < 0.05) return mid;
-    if (p < ltp) low = mid;
-    else high = mid;
-  }
-  return (low + high) / 2;
-}
-
-// Current market time (defaulting to live market time or 15:30)
 function getCurrentMarketTime() {
   const d = new Date();
   const h = d.getHours();
@@ -192,122 +89,235 @@ function getCurrentMarketTime() {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+function detectPositionInstrument(p) {
+  const inst = String(p?.instrument || '').toUpperCase();
+  const sym = String(p?.symbol || '').toUpperCase();
+  if (inst === 'SENSEX' || sym.includes('SENSEX') || sym.startsWith('BSE:')) return 'SENSEX';
+  return 'NIFTY';
+}
+
+function parsePositionStrike(pos, fallbackSpot, stepSize) {
+  if (pos?.strike && !isNaN(Number(pos.strike)) && Number(pos.strike) > 0) {
+    return Number(pos.strike);
+  }
+  const sym = String(pos?.symbol || '').trim().toUpperCase();
+  const xtsMatch = sym.match(/(?:CE|PE)\s+(\d{4,6})/i);
+  if (xtsMatch) return parseInt(xtsMatch[1], 10);
+  const stripped = sym.replace(/^(?:NSE:|BSE:)?(?:NIFTY|SENSEX)\d{2}(?:[A-Z]{3}|[1-9OND]\d{2})/, '');
+  const fyersMatch = stripped.match(/(\d{4,6})\s*(?:CE|PE)/i) || sym.match(/(\d{4,6})\s*(?:CE|PE)/i);
+  if (fyersMatch) return parseInt(fyersMatch[1], 10);
+  const nums = (stripped || sym).match(/\d{4,5}/g) || [];
+  const nonYear = nums.filter((n) => !['2024', '2025', '2026', '2027', '2028'].includes(n));
+  if (nonYear.length) return parseInt(nonYear[nonYear.length - 1], 10);
+  return Math.round(fallbackSpot / stepSize) * stepSize;
+}
+
+// Generate human-friendly "nice" numeric ticks for an axis range
+function computeNiceTicks(minVal, maxVal, targetCount = 5) {
+  const span = maxVal - minVal;
+  if (!isFinite(span) || span <= 0) return [0];
+  const rawStep = span / Math.max(2, targetCount);
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const norm = rawStep / mag;
+  let niceNorm = 1;
+  if (norm <= 1) niceNorm = 1;
+  else if (norm <= 2) niceNorm = 2;
+  else if (norm <= 2.5) niceNorm = 2.5;
+  else if (norm <= 5) niceNorm = 5;
+  else niceNorm = 10;
+  const step = niceNorm * mag;
+
+  const start = Math.ceil(minVal / step) * step;
+  const ticks = [];
+  for (let v = start; v <= maxVal + step * 0.001; v += step) {
+    // Avoid floating-point drift near 0
+    ticks.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+  }
+  return ticks;
+}
+
 export default function PayoffAnalyzer({
   positions = [],
   realizedPnl = 0,
   totalMtm,
   niftyOverview,
   sensexOverview,
+  activeInstrument = 'NIFTY',
   isPaperMode = false,
   onClose
 }) {
   const [viewMode, setViewMode] = useState('chart'); // 'chart' | 'table' | 'both'
-  const [rangePct, setRangePct] = useState(5.0); // ±5% default range
-  const [tableStep, setTableStep] = useState(100); // Step points for payoff table
+  const [rangePct, setRangePct] = useState(2.0);
+  const [tableStep, setTableStep] = useState(100);
   const [hoverData, setHoverData] = useState(null);
-  const [isExpanded, setIsExpanded] = useState(false);
   const [includeRealized, setIncludeRealized] = useState(true);
+  const [selectedStrategy, setSelectedStrategy] = useState('ALL');
 
-  // Target Adjustment States (FYERS Feature)
+  // Detect instruments present in open positions
+  const instrumentCounts = useMemo(() => {
+    const counts = { NIFTY: 0, SENSEX: 0 };
+    positions.forEach((p) => {
+      const inst = detectPositionInstrument(p);
+      counts[inst] = (counts[inst] || 0) + 1;
+    });
+    return counts;
+  }, [positions]);
+
+  const [selectedInstrument, setSelectedInstrument] = useState(() => {
+    const act = String(activeInstrument || 'NIFTY').toUpperCase() === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+    if (instrumentCounts[act] > 0) return act;
+    if (instrumentCounts.SENSEX > 0 && instrumentCounts.NIFTY === 0) return 'SENSEX';
+    if (instrumentCounts.NIFTY > 0 && instrumentCounts.SENSEX === 0) return 'NIFTY';
+    return act;
+  });
+
+  // Auto-switch if currently selected instrument has 0 positions while the other has > 0
+  useEffect(() => {
+    if (positions.length > 0 && instrumentCounts[selectedInstrument] === 0) {
+      const other = selectedInstrument === 'NIFTY' ? 'SENSEX' : 'NIFTY';
+      if (instrumentCounts[other] > 0) {
+        setSelectedInstrument(other);
+        setTargetSpot(null);
+      }
+    }
+  }, [positions.length, instrumentCounts, selectedInstrument]);
+
+  // Target Adjustment States
   const [targetSpot, setTargetSpot] = useState(null);
   const [targetDate, setTargetDate] = useState(() => toIsoDate(new Date()));
   const [targetTime, setTargetTime] = useState(() => getCurrentMarketTime());
   const [ivAdjustment, setIvAdjustment] = useState(0);
 
+  // Close on Escape key
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && onClose) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  // Dynamic SVG Canvas Sizing via ResizeObserver
+  const chartContainerRef = useRef(null);
   const chartSvgRef = useRef(null);
+  const [svgSize, setSvgSize] = useState({ width: 960, height: 420 });
+
+  useEffect(() => {
+    const el = chartContainerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(360, Math.floor(rect.width));
+      const h = Math.max(260, Math.floor(rect.height));
+      setSvgSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [viewMode]);
+
+  // Filter positions by selected instrument and strategy
+  const instrumentPositions = useMemo(() => {
+    return positions.filter((p) => detectPositionInstrument(p) === selectedInstrument);
+  }, [positions, selectedInstrument]);
+
+  const availableStrategies = useMemo(() => {
+    const tags = new Set();
+    instrumentPositions.forEach((p) => tags.add((p.strategy_tag || 'MANUAL').toUpperCase()));
+    return Array.from(tags);
+  }, [instrumentPositions]);
+
+  useEffect(() => {
+    if (selectedStrategy !== 'ALL' && !availableStrategies.includes(selectedStrategy)) {
+      setSelectedStrategy('ALL');
+    }
+  }, [availableStrategies, selectedStrategy]);
+
+  const scopedPositions = useMemo(() => {
+    if (selectedStrategy === 'ALL') return instrumentPositions;
+    return instrumentPositions.filter((p) => (p.strategy_tag || 'MANUAL').toUpperCase() === selectedStrategy);
+  }, [instrumentPositions, selectedStrategy]);
 
   const numRealizedPnl = Number(realizedPnl) || 0;
-  const realizedOffset = includeRealized ? numRealizedPnl : 0;
+  const canApplyRealized = selectedStrategy === 'ALL' && (instrumentCounts.NIFTY === 0 || instrumentCounts.SENSEX === 0 || selectedInstrument === (instrumentCounts[selectedInstrument] > 0 ? selectedInstrument : 'NIFTY'));
+  const realizedOffset = includeRealized && canApplyRealized ? numRealizedPnl : 0;
 
-  // 1. Detect active instrument and current spot price
-  const { instrument, spotPrice, stepSize } = useMemo(() => {
-    let inst = 'SENSEX';
-    if (positions.length > 0) {
-      const sym = positions[0].symbol.toUpperCase();
-      if (sym.includes('NIFTY') && !sym.includes('BANKNIFTY')) {
-        inst = 'NIFTY';
-      } else if (positions[0].instrument) {
-        inst = positions[0].instrument.toUpperCase();
-      }
-    }
-    const overview = inst === 'SENSEX' ? sensexOverview : niftyOverview;
-    const spot = overview?.spot_ltp || (inst === 'SENSEX' ? 83938.28 : 25819.25);
-    const step = inst === 'SENSEX' ? 100 : 50;
-    return { instrument: inst, spotPrice: spot, stepSize: step };
-  }, [positions, niftyOverview, sensexOverview]);
+  // Spot & step size for selected instrument
+  const { spotPrice, stepSize } = useMemo(() => {
+    const overview = selectedInstrument === 'SENSEX' ? sensexOverview : niftyOverview;
+    const spot = Number(overview?.spot_ltp) || (selectedInstrument === 'SENSEX' ? 83938.28 : 25819.25);
+    const step = selectedInstrument === 'SENSEX' ? 100 : 50;
+    return { spotPrice: spot, stepSize: step };
+  }, [selectedInstrument, niftyOverview, sensexOverview]);
 
-  // Active Target Spot (defaults to live spot price if untouched)
+  // Sync default tableStep when switching instruments
+  useEffect(() => {
+    setTableStep(selectedInstrument === 'SENSEX' ? 200 : 100);
+  }, [selectedInstrument]);
+
   const activeTargetSpot = targetSpot !== null ? targetSpot : spotPrice;
 
-  // Determine Instrument / Position Expiry Date
+  // Determine Expiry Date
   const expiryDate = useMemo(() => {
-    return extractExpiryFromPositions(positions, instrument);
-  }, [positions, instrument]);
+    return extractExpiryFromPositions(scopedPositions, selectedInstrument);
+  }, [scopedPositions, selectedInstrument]);
 
-  // Current Live Time-to-Expiry in years (from NOW to expiry)
+  // Live Time-to-Expiry in years
   const nowTimeToExpiryYears = useMemo(() => {
     const now = new Date();
-    const expiryDateTime = new Date(expiryDate);
-    expiryDateTime.setHours(15, 30, 0, 0);
-
-    const msRemaining = expiryDateTime.getTime() - now.getTime();
-    if (msRemaining <= 0) return 0.00001;
-    return Math.max(0.00001, msRemaining / (1000 * 60 * 60 * 24 * 365));
+    const exp = new Date(expiryDate);
+    exp.setHours(15, 30, 0, 0);
+    const msRemaining = exp.getTime() - now.getTime();
+    if (msRemaining <= 0) return 0.00005;
+    return Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
   }, [expiryDate]);
 
-  // Calculate Exact Remaining Time to Target (in years t) & Days to Expiry (DTE)
+  // Target Date & Time remaining time to expiry
   const { timeToExpiryYears, targetDte } = useMemo(() => {
     const [th, tm] = (targetTime || '15:30').split(':').map(Number);
     const [ty, tmo, td] = (targetDate || toIsoDate(new Date())).split('-').map(Number);
     const targetDateTime = new Date(ty, tmo - 1, td, th || 15, tm || 30, 0, 0);
 
-    const expiryDateTime = new Date(expiryDate);
-    expiryDateTime.setHours(15, 30, 0, 0);
+    const exp = new Date(expiryDate);
+    exp.setHours(15, 30, 0, 0);
 
-    const msRemaining = expiryDateTime.getTime() - targetDateTime.getTime();
+    const msRemaining = exp.getTime() - targetDateTime.getTime();
     const dte = Math.max(0, Math.ceil(msRemaining / (1000 * 60 * 60 * 24)));
+    const tYears = msRemaining <= 0 ? 0.00005 : Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
 
-    let tYears = 0;
-    if (msRemaining <= 0) {
-      tYears = 0.00001; // Intrinsic / at expiry
-    } else {
-      tYears = Math.max(0.00001, msRemaining / (1000 * 60 * 60 * 24 * 365));
-    }
-
-    return {
-      timeToExpiryYears: tYears,
-      targetDte: dte
-    };
+    return { timeToExpiryYears: tYears, targetDte: dte };
   }, [targetDate, targetTime, expiryDate]);
 
-  // 2. Parse positions into normalized option legs calibrated to live LTP & IV
+  // Parse legs & calibrate IV
   const parsedLegs = useMemo(() => {
     const r = 0.07;
-    return positions.map((p) => {
-      let strike = p.strike;
-      if (!strike) {
-        const m =
-          p.symbol.match(/(?:CE|PE)\s+(\d+)/i) ||
-          p.symbol.match(/(\d+)\s*(?:CE|PE)/i) ||
-          p.symbol.match(/(\d{4,5})/);
-        if (m) strike = parseInt(m[1], 10);
-      }
-      if (!strike) strike = Math.round(spotPrice / stepSize) * stepSize;
+    return scopedPositions.map((p) => {
+      const symUpper = String(p.symbol || '').toUpperCase();
+      const rawOptType = String(p.option_type || '').toUpperCase();
+      const optType = rawOptType === 'FUT' || symUpper.includes('FUT')
+        ? 'FUT'
+        : rawOptType === 'CE' || rawOptType === 'PE'
+          ? rawOptType
+          : symUpper.includes('CE')
+            ? 'CE'
+            : 'PE';
 
-      const optType = p.option_type || (p.symbol.toUpperCase().includes('CE') ? 'CE' : 'PE');
-      const isShort = p.action === 'SELL' || p.qty < 0;
-      const absQty = Math.abs(p.qty);
+      const strike = optType === 'FUT' ? Number(p.avg_price) || spotPrice : parsePositionStrike(p, spotPrice, stepSize);
+      const isShort = p.action === 'SELL' || Number(p.qty) < 0;
+      const absQty = Math.abs(Number(p.qty) || 0);
       const signedQty = isShort ? -absQty : absQty;
-      const avgPrice = p.avg_price || p.ltp || 0;
-      const ltp = p.ltp || avgPrice;
-      const currentPnl = p.pnl !== undefined && p.pnl !== null ? p.pnl : (ltp - avgPrice) * signedQty;
+      const avgPrice = Number(p.avg_price) || Number(p.ltp) || 0;
+      const ltp = Number(p.ltp) || avgPrice;
+      const currentPnl = p.pnl !== undefined && p.pnl !== null ? Number(p.pnl) : (ltp - avgPrice) * signedQty;
 
-      // Implied Volatility calibrated to actual live market LTP
-      const iv = getImpliedVol(ltp, spotPrice, strike, nowTimeToExpiryYears, r, optType);
-      const baseBs = bsOption(spotPrice, strike, nowTimeToExpiryYears, r, iv, optType).price;
+      const iv = optType === 'FUT' ? 0 : getImpliedVol(ltp, spotPrice, strike, nowTimeToExpiryYears, r, optType);
+      const baseBs = optType === 'FUT' ? ltp : bsOption(spotPrice, strike, nowTimeToExpiryYears, r, iv, optType).price;
 
       return {
-        id: p.id || p.symbol,
+        id: p.id || `${p.symbol}_${p.action}_${strike}`,
         symbol: p.symbol,
         strike,
         optType,
@@ -321,99 +331,82 @@ export default function PayoffAnalyzer({
         baseBs
       };
     });
-  }, [positions, spotPrice, stepSize, nowTimeToExpiryYears]);
+  }, [scopedPositions, spotPrice, stepSize, nowTimeToExpiryYears]);
 
-  // Current Live Total Net MTM (Broker or Paper)
+  // Live MTM for the displayed scope
   const currentLiveMtm = useMemo(() => {
-    if (totalMtm !== undefined && totalMtm !== null) return Number(totalMtm);
+    if (
+      totalMtm !== undefined &&
+      totalMtm !== null &&
+      selectedStrategy === 'ALL' &&
+      scopedPositions.length === positions.length
+    ) {
+      return includeRealized ? Number(totalMtm) : Number(totalMtm) - numRealizedPnl;
+    }
     let sum = 0;
     for (const leg of parsedLegs) {
-      if (leg.currentPnl !== undefined && leg.currentPnl !== null) {
-        sum += leg.currentPnl;
-      } else {
-        sum += (leg.ltp - leg.avgPrice) * leg.signedQty;
-      }
+      sum += leg.currentPnl;
     }
     return sum + realizedOffset;
-  }, [totalMtm, parsedLegs, realizedOffset]);
+  }, [totalMtm, parsedLegs, realizedOffset, includeRealized, numRealizedPnl, selectedStrategy, scopedPositions.length, positions.length]);
 
-  // 3. Compute Expiry Payoff at given spot price S (incorporates realized/booked profit when active)
+  // Expiry Payoff at spot S
   const calculateExpiryPnl = (spot) => {
     let totalPnl = 0;
     for (const leg of parsedLegs) {
-      let intrinsic = 0;
-      if (leg.optType === 'CE') {
-        intrinsic = Math.max(0, spot - leg.strike);
-      } else if (leg.optType === 'PE') {
-        intrinsic = Math.max(0, leg.strike - spot);
+      if (leg.optType === 'FUT') {
+        totalPnl += (spot - leg.avgPrice) * leg.signedQty;
       } else {
-        intrinsic = spot - leg.strike;
-      }
-      if (leg.isShort) {
-        totalPnl += (leg.avgPrice - intrinsic) * leg.absQty;
-      } else {
-        totalPnl += (intrinsic - leg.avgPrice) * leg.absQty;
+        const intrinsic = leg.optType === 'CE' ? Math.max(0, spot - leg.strike) : Math.max(0, leg.strike - spot);
+        totalPnl += leg.isShort ? (leg.avgPrice - intrinsic) * leg.absQty : (intrinsic - leg.avgPrice) * leg.absQty;
       }
     }
     return totalPnl + realizedOffset;
   };
 
-  // 4. Compute Target Date & Time (T+t) Payoff at given spot price S with IV Shift
-  // Anchored to live market LTP so that at current spot & current time, Projected PnL matches current MTM!
+  // Target Date & Time (T+t) Payoff at spot S with IV Shift
   const calculateTargetPnl = (spot) => {
-    // If target is at or past expiry, return exact expiry intrinsic payoff
-    if (timeToExpiryYears <= 0.0001) {
+    if (timeToExpiryYears <= 0.00008) {
       return calculateExpiryPnl(spot);
     }
     const r = 0.07;
     let totalTargetPnl = 0;
-
     for (const leg of parsedLegs) {
-      // Effective volatility with user's IV shift
-      const legSigma = Math.max(0.01, leg.iv + (ivAdjustment / 100.0));
-
-      // Theoretical BS price at target spot, target time, and target IV
-      const targetBs = bsOption(spot, leg.strike, timeToExpiryYears, r, legSigma, leg.optType).price;
-
-      // Differential BS change from current market state
-      const deltaBs = targetBs - leg.baseBs;
-
-      // Estimated market price anchored to current LTP
-      const estPrice = Math.max(0, leg.ltp + deltaBs);
-
-      if (leg.isShort) {
-        totalTargetPnl += (leg.avgPrice - estPrice) * leg.absQty;
+      if (leg.optType === 'FUT') {
+        const estPrice = Math.max(0, leg.ltp + (spot - spotPrice));
+        totalTargetPnl += (estPrice - leg.avgPrice) * leg.signedQty;
       } else {
-        totalTargetPnl += (estPrice - leg.avgPrice) * leg.absQty;
+        const legSigma = Math.max(0.01, leg.iv + ivAdjustment / 100.0);
+        const targetBs = bsOption(spot, leg.strike, timeToExpiryYears, r, legSigma, leg.optType).price;
+        const deltaBs = targetBs - leg.baseBs;
+        const estPrice = Math.max(0, leg.ltp + deltaBs);
+        totalTargetPnl += leg.isShort ? (leg.avgPrice - estPrice) * leg.absQty : (estPrice - leg.avgPrice) * leg.absQty;
       }
     }
     return totalTargetPnl + realizedOffset;
   };
 
-  // Alias for today/target compatibility
-  const calculateTodayPnl = calculateTargetPnl;
-
-  // Reset Target Adjustment to Live Defaults
   const handleResetTarget = () => {
-    setTargetSpot(spotPrice);
+    setTargetSpot(null);
     setTargetDate(toIsoDate(new Date()));
     setTargetTime(getCurrentMarketTime());
     setIvAdjustment(0);
   };
 
-  // Projected PnL at Target Spot Scenario
   const projectedPnl = calculateTargetPnl(activeTargetSpot);
   const pctFromSpot = spotPrice > 0 ? ((activeTargetSpot - spotPrice) / spotPrice) * 100 : 0;
 
-  // 5. Strategy Analytics: Breakevens, Max Profit, Max Loss, POP, Net Greeks
+  // Strategy Analytics (Breakevens, Max Profit, Max Loss, POP, Risk:Reward, Live Greeks)
   const analytics = useMemo(() => {
     if (parsedLegs.length === 0) {
       return {
         lowerBreakeven: null,
         upperBreakeven: null,
         breakevens: [],
-        maxProfit: 0,
-        maxLoss: 0,
+        maxProfit: realizedOffset,
+        maxLoss: realizedOffset,
+        openMaxProfit: 0,
+        openMaxLoss: 0,
         isMaxProfitUnlimited: false,
         isMaxLossUnlimited: false,
         pop: 0,
@@ -425,25 +418,27 @@ export default function PayoffAnalyzer({
       };
     }
 
-    const minSpot = Math.max(100, spotPrice * (1 - rangePct * 0.01 * 2.5));
-    const maxSpot = spotPrice * (1 + rangePct * 0.01 * 2.5);
-    const sampleStep = 5; // Sample every 5 points for accurate breakeven detection
+    const optStrikes = parsedLegs.filter((l) => l.optType !== 'FUT').map((l) => l.strike);
+    const minLegK = optStrikes.length ? Math.min(...optStrikes) : spotPrice;
+    const maxLegK = optStrikes.length ? Math.max(...optStrikes) : spotPrice;
+
+    const minSpot = Math.max(100, Math.min(spotPrice * (1 - Math.max(0.12, rangePct * 0.025)), minLegK * 0.9));
+    const maxSpot = Math.max(spotPrice * (1 + Math.max(0.12, rangePct * 0.025)), maxLegK * 1.1);
+    const sampleStep = Math.max(5, Math.round((maxSpot - minSpot) / 800));
 
     const breakevens = [];
     let prevSpot = minSpot;
     let prevPnl = calculateExpiryPnl(prevSpot);
 
-    let maxProfit = -Infinity;
-    let maxLoss = Infinity;
+    let maxProfit = prevPnl;
+    let maxLoss = prevPnl;
 
-    // Sample across range
     for (let s = minSpot + sampleStep; s <= maxSpot; s += sampleStep) {
       const pnl = calculateExpiryPnl(s);
       if (pnl > maxProfit) maxProfit = pnl;
       if (pnl < maxLoss) maxLoss = pnl;
 
-      // Check sign crossing for breakeven
-      if ((prevPnl <= 0 && pnl >= 0) || (prevPnl >= 0 && pnl <= 0)) {
+      if ((prevPnl < 0 && pnl >= 0) || (prevPnl > 0 && pnl <= 0)) {
         if (Math.abs(pnl - prevPnl) > 0.0001) {
           const be = prevSpot + (0 - prevPnl) * ((s - prevSpot) / (pnl - prevPnl));
           breakevens.push(Math.round(be * 100) / 100);
@@ -453,61 +448,99 @@ export default function PayoffAnalyzer({
       prevPnl = pnl;
     }
 
-    // Check boundary slopes for unlimited profit / loss
-    const slopeLow = calculateExpiryPnl(minSpot) - calculateExpiryPnl(minSpot - 500);
+    // Also evaluate exact leg strikes to never miss sharp peaks/troughs
+    for (const k of optStrikes) {
+      const pnl = calculateExpiryPnl(k);
+      if (pnl > maxProfit) maxProfit = pnl;
+      if (pnl < maxLoss) maxLoss = pnl;
+    }
+
+    const slopeLow = calculateExpiryPnl(minSpot) - calculateExpiryPnl(Math.max(1, minSpot - 500));
     const slopeHigh = calculateExpiryPnl(maxSpot + 500) - calculateExpiryPnl(maxSpot);
 
-    const isMaxProfitUnlimited = slopeLow > 50 || slopeHigh > 50;
-    const isMaxLossUnlimited = slopeLow < -50 || slopeHigh < -50;
+    // Note: slopeLow < 0 means PnL rises as spot falls (long puts/naked puts upside at spot->0 is bounded by strike, so only upside slopeHigh > 0 is truly unlimited!)
+    const isMaxProfitUnlimited = slopeHigh > 50;
+    const isMaxLossUnlimited = slopeHigh < -50;
+    if (slopeLow < -50 && !isMaxLossUnlimited) {
+      // Short put / short future downside towards 0: evaluate at spot = 0
+      const pnlAtZero = calculateExpiryPnl(0);
+      if (pnlAtZero < maxLoss) maxLoss = pnlAtZero;
+    }
+    if (slopeLow > 50 && !isMaxProfitUnlimited) {
+      const pnlAtZero = calculateExpiryPnl(0);
+      if (pnlAtZero > maxProfit) maxProfit = pnlAtZero;
+    }
 
-    // Identify lower and upper breakevens closest to spot
-    const lowerBEs = breakevens.filter((b) => b < spotPrice);
-    const upperBEs = breakevens.filter((b) => b > spotPrice);
-    const lowerBreakeven = lowerBEs.length > 0 ? Math.max(...lowerBEs) : (breakevens[0] || null);
-    const upperBreakeven = upperBEs.length > 0 ? Math.min(...upperBEs) : (breakevens[1] || null);
+    // Deduplicate nearby zero crossings and determine Lower & Higher Breakevens accurately
+    const sortedBEs = [...breakevens].sort((a, b) => a - b).filter((val, idx, arr) => idx === 0 || Math.abs(val - arr[idx - 1]) > 2);
+    const lowerBEs = sortedBEs.filter((b) => b <= spotPrice);
+    const upperBEs = sortedBEs.filter((b) => b > spotPrice);
+    let lowerBreakeven = null;
+    let upperBreakeven = null;
+    if (lowerBEs.length > 0 && upperBEs.length > 0) {
+      lowerBreakeven = Math.max(...lowerBEs);
+      upperBreakeven = Math.min(...upperBEs);
+    } else if (sortedBEs.length >= 2) {
+      lowerBreakeven = sortedBEs[0];
+      upperBreakeven = sortedBEs[sortedBEs.length - 1];
+    } else if (sortedBEs.length === 1) {
+      if (sortedBEs[0] <= spotPrice) lowerBreakeven = sortedBEs[0];
+      else upperBreakeven = sortedBEs[0];
+    }
 
-    // Probability of Profit (POP) approximation based on normal distribution of breakeven range
+    // Average calibrated IV for POP
+    const optLegs = parsedLegs.filter((l) => l.optType !== 'FUT' && l.iv > 0.02);
+    const avgIv = optLegs.length > 0 ? optLegs.reduce((acc, l) => acc + l.iv, 0) / optLegs.length : 0.14;
+    const tPop = Math.max(1 / 365, nowTimeToExpiryYears);
+    const stdMove = Math.max(1, spotPrice * avgIv * Math.sqrt(tPop));
+
     let pop = 50.0;
     if (lowerBreakeven && upperBreakeven) {
-      const dailyVol = spotPrice * 0.14 * Math.sqrt(1 / 365);
-      const zLower = (lowerBreakeven - spotPrice) / dailyVol;
-      const zUpper = (upperBreakeven - spotPrice) / dailyVol;
-      const prob = (cnd(zUpper) - cnd(zLower)) * 100;
-      pop = Math.min(99.0, Math.max(1.0, Math.round(prob * 10) / 10));
+      const midProfit = calculateExpiryPnl((lowerBreakeven + upperBreakeven) / 2) > 0;
+      const probBetween = (cnd((upperBreakeven - spotPrice) / stdMove) - cnd((lowerBreakeven - spotPrice) / stdMove)) * 100;
+      pop = midProfit ? probBetween : 100 - probBetween;
     } else if (lowerBreakeven && !upperBreakeven) {
-      pop = Math.round(cnd((spotPrice - lowerBreakeven) / (spotPrice * 0.14 * Math.sqrt(1 / 365))) * 100);
+      const rightProfit = calculateExpiryPnl(lowerBreakeven + 500) > 0;
+      const pRight = (1 - cnd((lowerBreakeven - spotPrice) / stdMove)) * 100;
+      pop = rightProfit ? pRight : 100 - pRight;
     } else if (!lowerBreakeven && upperBreakeven) {
-      pop = Math.round(cnd((upperBreakeven - spotPrice) / (spotPrice * 0.14 * Math.sqrt(1 / 365))) * 100);
+      const leftProfit = calculateExpiryPnl(Math.max(1, upperBreakeven - 500)) > 0;
+      const pLeft = cnd((upperBreakeven - spotPrice) / stdMove) * 100;
+      pop = leftProfit ? pLeft : 100 - pLeft;
+    } else {
+      pop = calculateExpiryPnl(spotPrice) > 0 ? 99.0 : 1.0;
     }
+    pop = Math.min(99.0, Math.max(1.0, Math.round(pop * 10) / 10));
 
-    // Risk to Reward Ratio
     let rrRatio = 'N/A';
-    if (!isMaxProfitUnlimited && !isMaxLossUnlimited && maxLoss < 0 && maxProfit > 0) {
-      const ratio = Math.abs(maxLoss) / maxProfit;
-      rrRatio = `1 : ${ratio < 1 ? (1 / ratio).toFixed(2) : (1 / ratio).toFixed(2)}`;
+    if (!isMaxProfitUnlimited && !isMaxLossUnlimited && maxLoss < -1 && maxProfit > 1) {
+      const rewardPerUnitRisk = maxProfit / Math.abs(maxLoss);
+      rrRatio = `1 : ${rewardPerUnitRisk.toFixed(2)}`;
     } else if (isMaxLossUnlimited) {
-      rrRatio = 'Undefined (Unlimited Risk)';
+      rrRatio = 'Unlimited Risk';
     } else if (isMaxProfitUnlimited) {
-      rrRatio = 'Undefined (Unlimited Reward)';
+      rrRatio = 'Unlimited Reward';
+    } else if (maxLoss >= 0) {
+      rrRatio = 'Risk-Free';
     }
 
-    // Portfolio Greeks
+    // Portfolio Greeks using actual live TTE & calibrated IV
     let netDelta = 0;
     let netTheta = 0;
     let netGamma = 0;
     let netVega = 0;
-
-    const t = 1.0 / 365.0;
     const r = 0.07;
-    const sigma = 0.14;
 
     for (const leg of parsedLegs) {
-      const bs = bsOption(spotPrice, leg.strike, t, r, sigma, leg.optType);
-      const mul = leg.signedQty;
-      netDelta += bs.delta * mul;
-      netTheta += bs.theta * mul;
-      netGamma += bs.gamma * mul;
-      netVega += bs.vega * mul;
+      if (leg.optType === 'FUT') {
+        netDelta += leg.signedQty;
+      } else {
+        const bs = bsOption(spotPrice, leg.strike, nowTimeToExpiryYears, r, leg.iv, leg.optType);
+        netDelta += bs.delta * leg.signedQty;
+        netTheta += bs.theta * leg.signedQty;
+        netGamma += bs.gamma * leg.signedQty;
+        netVega += bs.vega * leg.signedQty;
+      }
     }
 
     return {
@@ -516,8 +549,8 @@ export default function PayoffAnalyzer({
       breakevens,
       maxProfit: isMaxProfitUnlimited ? Infinity : maxProfit,
       maxLoss: isMaxLossUnlimited ? -Infinity : maxLoss,
-      openMaxProfit: isMaxProfitUnlimited ? Infinity : (maxProfit - realizedOffset),
-      openMaxLoss: isMaxLossUnlimited ? -Infinity : (maxLoss - realizedOffset),
+      openMaxProfit: isMaxProfitUnlimited ? Infinity : maxProfit - realizedOffset,
+      openMaxLoss: isMaxLossUnlimited ? -Infinity : maxLoss - realizedOffset,
       isMaxProfitUnlimited,
       isMaxLossUnlimited,
       pop,
@@ -527,13 +560,13 @@ export default function PayoffAnalyzer({
       netGamma: Math.round(netGamma * 1000) / 1000,
       netVega: Math.round(netVega)
     };
-  }, [parsedLegs, spotPrice, rangePct, realizedOffset]);
+  }, [parsedLegs, spotPrice, rangePct, realizedOffset, nowTimeToExpiryYears]);
 
-  // 6. Generate SVG Curve Points
+  // SVG Chart Data Points
   const chartData = useMemo(() => {
-    const minS = spotPrice * (1 - rangePct * 0.01);
+    const minS = Math.max(100, spotPrice * (1 - rangePct * 0.01));
     const maxS = spotPrice * (1 + rangePct * 0.01);
-    const pointsCount = 140;
+    const pointsCount = 200;
     const step = (maxS - minS) / pointsCount;
 
     const expiryPoints = [];
@@ -546,20 +579,23 @@ export default function PayoffAnalyzer({
       const s = minS + i * step;
       const expY = calculateExpiryPnl(s);
       const tgtY = calculateTargetPnl(s);
-
       expiryPoints.push({ s, pnl: expY });
       targetPoints.push({ s, pnl: tgtY });
-
       if (expY < minY) minY = expY;
       if (expY > maxY) maxY = expY;
       if (tgtY < minY) minY = tgtY;
       if (tgtY > maxY) maxY = tgtY;
     }
 
-    // Give 15% breathing padding on Y-axis
-    const yPad = Math.max(1000, (maxY - minY) * 0.15);
-    const chartMinY = Math.min(0, minY - yPad);
-    const chartMaxY = Math.max(0, maxY + yPad);
+    if (!isFinite(minY) || !isFinite(maxY)) {
+      minY = -1000;
+      maxY = 1000;
+    }
+
+    const span = Math.max(500, maxY - minY);
+    const yPad = span * 0.14;
+    const chartMinY = Math.min(-span * 0.05, minY - yPad);
+    const chartMaxY = Math.max(span * 0.05, maxY + yPad);
 
     return {
       minS,
@@ -567,104 +603,224 @@ export default function PayoffAnalyzer({
       chartMinY,
       chartMaxY,
       expiryPoints,
-      targetPoints,
-      todayPoints: targetPoints
+      targetPoints
     };
   }, [spotPrice, rangePct, parsedLegs, realizedOffset, timeToExpiryYears, ivAdjustment]);
 
-  // SVG Dimension Constants
-  const width = 850;
-  const height = 220;
-  const padL = 65;
-  const padR = 25;
-  const padT = 20;
-  const padB = 30;
-  const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
+  // SVG Geometry (Pass 1: horizontal scaling & anti-collision top pill rows determine padT)
+  const { width, height } = svgSize;
+  const padL = 74;
+  const padR = 28;
+  const padB = 38;
+  const plotW = Math.max(100, width - padL - padR);
+  const pillH = 25;
+  const rowStep = 31; // 25px pill + 6px clean vertical gap
 
-  // Scale helpers
-  const scaleX = (s) => padL + ((s - chartData.minS) / (chartData.maxS - chartData.minS)) * plotW;
-  const scaleY = (pnl) => padT + (1 - (pnl - chartData.chartMinY) / (chartData.chartMaxY - chartData.chartMinY)) * plotH;
-  const zeroY = scaleY(0);
+  const scaleX = (s) => padL + ((s - chartData.minS) / Math.max(1, chartData.maxS - chartData.minS)) * plotW;
 
-  // SVG Paths
+  const topMarkerLayouts = useMemo(() => {
+    const list = [];
+    const inRange = (s) => s !== null && s !== undefined && s >= chartData.minS && s <= chartData.maxS;
+    const isTargetMoved = Math.abs(activeTargetSpot - spotPrice) >= 0.5;
+    const fmtSpot = (v) => Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+    const fmtBe = (v) => Math.round(v).toLocaleString('en-IN');
+
+    if (inRange(spotPrice)) {
+      const label = `SPOT ₹${fmtSpot(spotPrice)}`;
+      list.push({
+        key: 'spot',
+        x: scaleX(spotPrice),
+        label,
+        pillW: Math.max(130, Math.ceil(label.length * 9.2) + 24),
+        stroke: '#334155',
+        fill: '#0f172a',
+        textFill: '#ffffff',
+        border: '#0f172a',
+        dash: '4 3',
+        dotColor: '#0f172a',
+        priority: 0,
+        kind: 'spot'
+      });
+    }
+
+    if (isTargetMoved && inRange(activeTargetSpot)) {
+      const label = `TARGET ₹${fmtBe(activeTargetSpot)}`;
+      list.push({
+        key: 'target',
+        x: scaleX(activeTargetSpot),
+        label,
+        pillW: Math.max(130, Math.ceil(label.length * 9.2) + 24),
+        stroke: '#2563eb',
+        fill: '#2563eb',
+        textFill: '#ffffff',
+        border: '#1d4ed8',
+        dash: '4 2',
+        dotColor: '#2563eb',
+        priority: 1,
+        kind: 'target'
+      });
+    }
+
+    if (inRange(analytics.lowerBreakeven)) {
+      const label = `LOWER BE ₹${fmtBe(analytics.lowerBreakeven)}`;
+      list.push({
+        key: 'lbe',
+        x: scaleX(analytics.lowerBreakeven),
+        label,
+        pillW: Math.max(140, Math.ceil(label.length * 9.2) + 24),
+        stroke: '#0891b2',
+        fill: '#ecfeff',
+        textFill: '#0e7490',
+        border: '#06b6d4',
+        dash: '3 2',
+        dotColor: '#06b6d4',
+        priority: 1,
+        kind: 'zero'
+      });
+    }
+
+    if (inRange(analytics.upperBreakeven)) {
+      const label = `HIGHER BE ₹${fmtBe(analytics.upperBreakeven)}`;
+      list.push({
+        key: 'ube',
+        x: scaleX(analytics.upperBreakeven),
+        label,
+        pillW: Math.max(144, Math.ceil(label.length * 9.2) + 24),
+        stroke: '#9333ea',
+        fill: '#faf5ff',
+        textFill: '#7e22ce',
+        border: '#a855f7',
+        dash: '3 2',
+        dotColor: '#a855f7',
+        priority: 1,
+        kind: 'zero'
+      });
+    }
+
+    list.sort((a, b) => a.x - b.x);
+
+    const rowEnds = [-Infinity, -Infinity, -Infinity];
+    return list.map((m) => {
+      const half = m.pillW / 2;
+      const pillCx = Math.max(padL + half, Math.min(width - padR - half, m.x));
+      const leftEdge = pillCx - half - 8;
+      let chosenRow = m.priority === 0 ? 0 : 1;
+      if (leftEdge < rowEnds[chosenRow]) {
+        const freeRow = rowEnds.findIndex((end) => leftEdge >= end);
+        if (freeRow !== -1) {
+          chosenRow = freeRow;
+        } else {
+          chosenRow = rowEnds.indexOf(Math.min(...rowEnds));
+        }
+      }
+      rowEnds[chosenRow] = pillCx + half + 8;
+      const pillY = 6 + chosenRow * rowStep;
+      return { ...m, pillCx, pillY, row: chosenRow };
+    });
+  }, [chartData.minS, chartData.maxS, spotPrice, activeTargetSpot, analytics.lowerBreakeven, analytics.upperBreakeven, width]);
+
+  const maxMarkerRow = topMarkerLayouts.reduce((mx, m) => Math.max(mx, m.row), 0);
+  const padT = topMarkerLayouts.length > 0 ? 6 + (maxMarkerRow + 1) * rowStep + 6 : 24;
+  const plotH = Math.max(100, height - padT - padB);
+
+  const scaleY = (pnl) => {
+    const ratio = (pnl - chartData.chartMinY) / Math.max(1, chartData.chartMaxY - chartData.chartMinY);
+    return padT + (1 - ratio) * plotH;
+  };
+  const zeroY = Math.max(padT, Math.min(padT + plotH, scaleY(0)));
+
+  const topMarkers = useMemo(() => {
+    return topMarkerLayouts.map((m) => ({
+      ...m,
+      dotY:
+        m.kind === 'spot'
+          ? scaleY(calculateExpiryPnl(spotPrice))
+          : m.kind === 'target'
+            ? scaleY(projectedPnl)
+            : zeroY
+    }));
+  }, [topMarkerLayouts, spotPrice, projectedPnl, zeroY, chartData.chartMinY, chartData.chartMaxY, padT, plotH]);
+
   const expiryPathD = useMemo(() => {
     return chartData.expiryPoints
       .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${scaleX(pt.s).toFixed(1)} ${scaleY(pt.pnl).toFixed(1)}`)
       .join(' ');
-  }, [chartData]);
+  }, [chartData, width, height, padT, plotH]);
 
   const targetPathD = useMemo(() => {
     return chartData.targetPoints
       .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${scaleX(pt.s).toFixed(1)} ${scaleY(pt.pnl).toFixed(1)}`)
       .join(' ');
-  }, [chartData]);
+  }, [chartData, width, height, padT, plotH]);
 
-  const todayPathD = targetPathD;
-
-  // Profit Area polygon (fill above zero line)
-  const profitAreaD = useMemo(() => {
-    const pts = chartData.expiryPoints.map((pt) => ({
-      x: scaleX(pt.s),
-      y: Math.min(zeroY, scaleY(pt.pnl))
-    }));
-    let d = `M ${scaleX(chartData.minS)} ${zeroY}`;
-    pts.forEach((p) => {
-      d += ` L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
+  // Closed polygon under expiry curve anchored to zeroY (used with clipPath for exact profit/loss fill)
+  const closedAreaD = useMemo(() => {
+    if (chartData.expiryPoints.length === 0) return '';
+    let d = `M ${scaleX(chartData.minS).toFixed(1)} ${zeroY.toFixed(1)}`;
+    chartData.expiryPoints.forEach((pt) => {
+      d += ` L ${scaleX(pt.s).toFixed(1)} ${scaleY(pt.pnl).toFixed(1)}`;
     });
-    d += ` L ${scaleX(chartData.maxS)} ${zeroY} Z`;
+    d += ` L ${scaleX(chartData.maxS).toFixed(1)} ${zeroY.toFixed(1)} Z`;
     return d;
-  }, [chartData, zeroY]);
+  }, [chartData, zeroY, width, height, padT, plotH]);
 
-  // Loss Area polygon (fill below zero line)
-  const lossAreaD = useMemo(() => {
-    const pts = chartData.expiryPoints.map((pt) => ({
-      x: scaleX(pt.s),
-      y: Math.max(zeroY, scaleY(pt.pnl))
-    }));
-    let d = `M ${scaleX(chartData.minS)} ${zeroY}`;
-    pts.forEach((p) => {
-      d += ` L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
+  const yTicks = useMemo(() => {
+    return computeNiceTicks(chartData.chartMinY, chartData.chartMaxY, 5).filter(
+      (v) => Math.abs(v) > (chartData.chartMaxY - chartData.chartMinY) * 0.04
+    );
+  }, [chartData.chartMinY, chartData.chartMaxY]);
+
+  const xTicks = useMemo(() => {
+    const raw = computeNiceTicks(chartData.minS, chartData.maxS, Math.min(8, Math.max(4, Math.floor(plotW / 120))));
+    return raw.filter((s) => s >= chartData.minS && s <= chartData.maxS);
+  }, [chartData.minS, chartData.maxS, plotW]);
+
+  // Unique strike markers along bottom axis
+  const strikeMarkers = useMemo(() => {
+    const map = new Map();
+    parsedLegs.forEach((leg) => {
+      if (leg.optType === 'FUT') return;
+      if (leg.strike < chartData.minS || leg.strike > chartData.maxS) return;
+      const prev = map.get(leg.strike) || { strike: leg.strike, hasShort: false, hasLong: false };
+      if (leg.isShort) prev.hasShort = true;
+      else prev.hasLong = true;
+      map.set(leg.strike, prev);
     });
-    d += ` L ${scaleX(chartData.maxS)} ${zeroY} Z`;
-    return d;
-  }, [chartData, zeroY]);
+    return Array.from(map.values());
+  }, [parsedLegs, chartData.minS, chartData.maxS]);
 
   // Mouse hover tracking
   const handleMouseMove = (e) => {
-    if (!chartSvgRef.current) return;
+    if (!chartSvgRef.current || parsedLegs.length === 0) return;
     const rect = chartSvgRef.current.getBoundingClientRect();
-    const mouseX = e.clientX - rect.left;
-    const plotX = (mouseX / rect.width) * width;
+    const mouseX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * width;
 
-    if (plotX < padL || plotX > width - padR) {
+    if (mouseX < padL || mouseX > width - padR) {
       setHoverData(null);
       return;
     }
 
-    const spot = chartData.minS + ((plotX - padL) / plotW) * (chartData.maxS - chartData.minS);
+    const spot = chartData.minS + ((mouseX - padL) / plotW) * (chartData.maxS - chartData.minS);
     const expPnl = calculateExpiryPnl(spot);
     const tgtPnl = calculateTargetPnl(spot);
     const changePts = spot - spotPrice;
-    const changePct = (changePts / spotPrice) * 100;
+    const changePct = spotPrice > 0 ? (changePts / spotPrice) * 100 : 0;
 
     setHoverData({
       spot: Math.round(spot * 10) / 10,
-      x: plotX,
-      yExp: scaleY(expPnl),
-      yTgt: scaleY(tgtPnl),
-      yTod: scaleY(tgtPnl),
+      x: mouseX,
+      yExp: Math.max(padT, Math.min(padT + plotH, scaleY(expPnl))),
+      yTgt: Math.max(padT, Math.min(padT + plotH, scaleY(tgtPnl))),
       expPnl,
       tgtPnl,
-      todPnl: tgtPnl,
       changePts,
       changePct
     });
   };
 
-  // 7. Generate Comprehensive Payoff Matrix Table Rows
+  // Payoff Matrix Table Rows
   const tableRows = useMemo(() => {
-    const minS = spotPrice * (1 - rangePct * 0.01);
+    const minS = Math.max(100, spotPrice * (1 - rangePct * 0.01));
     const maxS = spotPrice * (1 + rangePct * 0.01);
     const startStrike = Math.floor(minS / tableStep) * tableStep;
     const endStrike = Math.ceil(maxS / tableStep) * tableStep;
@@ -672,29 +828,18 @@ export default function PayoffAnalyzer({
     const rows = [];
     const specialSpots = [
       { price: spotPrice, label: 'Current Spot', isSpot: true },
-      analytics.lowerBreakeven
-        ? { price: analytics.lowerBreakeven, label: 'Lower BE', isBE: true }
-        : null,
-      analytics.upperBreakeven
-        ? { price: analytics.upperBreakeven, label: 'Upper BE', isBE: true }
-        : null
+      analytics.lowerBreakeven ? { price: analytics.lowerBreakeven, label: 'Lower BE', isBE: true } : null,
+      analytics.upperBreakeven ? { price: analytics.upperBreakeven, label: 'Upper BE', isBE: true } : null
     ].filter(Boolean);
 
     for (let s = startStrike; s <= endStrike; s += tableStep) {
       rows.push({ price: s, label: '', isSpot: false, isBE: false });
     }
 
-    // Merge in exact spot and breakeven rows
     specialSpots.forEach((sp) => {
-      const exists = rows.some((r) => Math.abs(r.price - sp.price) < tableStep * 0.2);
-      if (!exists) {
-        rows.push(sp);
-      } else {
-        const idx = rows.findIndex((r) => Math.abs(r.price - sp.price) < tableStep * 0.2);
-        if (idx !== -1) {
-          rows[idx] = { ...rows[idx], ...sp };
-        }
-      }
+      const idx = rows.findIndex((r) => Math.abs(r.price - sp.price) < tableStep * 0.25);
+      if (idx === -1) rows.push(sp);
+      else rows[idx] = { ...rows[idx], ...sp };
     });
 
     rows.sort((a, b) => a.price - b.price);
@@ -703,44 +848,107 @@ export default function PayoffAnalyzer({
       const expPnl = calculateExpiryPnl(r.price);
       const tgtPnl = calculateTargetPnl(r.price);
       const changePts = r.price - spotPrice;
-      const changePct = (changePts / spotPrice) * 100;
+      const changePct = spotPrice > 0 ? (changePts / spotPrice) * 100 : 0;
       const isProfit = expPnl > 5;
       const isLoss = expPnl < -5;
-
       return {
         ...r,
         changePts,
         changePct,
         expiryPnl: expPnl,
         targetPnl: tgtPnl,
-        todayPnl: tgtPnl,
         status: isProfit ? 'PROFIT' : isLoss ? 'LOSS' : 'BREAKEVEN'
       };
     });
-  }, [spotPrice, rangePct, tableStep, analytics, parsedLegs, timeToExpiryYears, ivAdjustment]);
+  }, [spotPrice, rangePct, tableStep, analytics, parsedLegs, timeToExpiryYears, ivAdjustment, realizedOffset]);
+
+  const todayIso = toIsoDate(new Date());
+  const expiryIso = toIsoDate(expiryDate);
+  const maxDateIso = expiryIso >= todayIso ? expiryIso : todayIso;
 
   return (
-    <div className={`flex flex-col bg-white text-slate-800 rounded-xl border border-slate-200/90 shadow-md overflow-hidden transition-all duration-200 ${
-      isExpanded ? 'fixed inset-4 z-50 overflow-y-auto' : 'w-full'
-    }`}>
-      {/* Top Header Bar */}
-      <div className="flex items-center justify-between px-4 py-2 bg-slate-50/90 border-b border-slate-200">
-        <div className="flex items-center gap-2.5">
+    <div className="w-full h-full flex flex-col bg-slate-100 text-slate-800 overflow-hidden select-none">
+      {/* 1. Full-Screen Top Header Bar */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-white border-b border-slate-200 shadow-xs">
+        {/* Left: Title + Instrument Switcher + Spot + Mode + Booked Toggle */}
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2">
-            <span className="p-1 rounded-md bg-indigo-100 text-indigo-700 border border-indigo-200">
-              <TrendingUp className="w-3.5 h-3.5" />
+            <span className="p-1.5 rounded-lg bg-indigo-600 text-white shadow-xs">
+              <TrendingUp className="w-4 h-4" />
             </span>
             <div>
-              <span className="font-extrabold text-xs text-slate-900 tracking-tight">
+              <h1 className="font-extrabold text-sm text-slate-900 tracking-tight leading-none">
                 Payoff Graph & Breakeven Analytics
-              </span>
-              <span className="text-[10px] text-slate-500 ml-2 font-mono">
-                {instrument} Spot: <strong className="text-indigo-600 font-bold">₹{formatCurrency(spotPrice)}</strong>
-              </span>
+              </h1>
+              <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2">
+                <span>
+                  Expiry: <strong className="text-slate-700">{formatDisplayDate(expiryDate)}</strong>
+                </span>
+                <span>•</span>
+                <span>
+                  {selectedInstrument} Spot: <strong className="text-indigo-700 tabular-nums">₹{formatCurrency(spotPrice)}</strong>
+                </span>
+              </div>
             </div>
           </div>
 
-          <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase leading-none ${
+          {/* Instrument Selector */}
+          <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+            {['NIFTY', 'SENSEX'].map((inst) => (
+              <button
+                key={inst}
+                type="button"
+                onClick={() => {
+                  setSelectedInstrument(inst);
+                  setTargetSpot(null);
+                }}
+                className={`px-2 py-0.5 text-[11px] font-bold rounded-md cursor-pointer transition-all flex items-center gap-1 ${
+                  selectedInstrument === inst
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                }`}
+              >
+                <span>{inst}</span>
+                {instrumentCounts[inst] > 0 && (
+                  <span className={`px-1 rounded text-[9px] font-extrabold ${
+                    selectedInstrument === inst ? 'bg-indigo-500 text-white' : 'bg-slate-200 text-slate-700'
+                  }`}>
+                    {instrumentCounts[inst]}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          {/* Strategy Filter (when >1 strategy active) */}
+          {availableStrategies.length > 1 && (
+            <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setSelectedStrategy('ALL')}
+                className={`px-2 py-0.5 text-[10px] font-bold rounded-md cursor-pointer transition-all ${
+                  selectedStrategy === 'ALL' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                All ({instrumentPositions.length})
+              </button>
+              {availableStrategies.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => setSelectedStrategy(tag)}
+                  className={`px-2 py-0.5 text-[10px] font-bold rounded-md cursor-pointer transition-all ${
+                    selectedStrategy === tag ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {tag}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Paper / Live Badge */}
+          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase leading-none ${
             isPaperMode
               ? 'bg-amber-50 text-amber-800 border-amber-300'
               : 'bg-emerald-50 text-emerald-800 border-emerald-300'
@@ -748,12 +956,12 @@ export default function PayoffAnalyzer({
             {isPaperMode ? '📝 Paper' : '⚡ Live Broker'}
           </span>
 
-          {/* Booked / Realized Profit in Payoff Toggle */}
-          {numRealizedPnl !== 0 && (
+          {/* Booked / Realized Profit Toggle */}
+          {numRealizedPnl !== 0 && canApplyRealized && (
             <button
               type="button"
               onClick={() => setIncludeRealized(!includeRealized)}
-              className={`flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-bold rounded-lg border cursor-pointer transition-all ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold rounded-lg border cursor-pointer transition-all ${
                 includeRealized
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-300 shadow-2xs'
                   : 'bg-slate-100 text-slate-500 border-slate-200 hover:text-slate-800'
@@ -765,24 +973,26 @@ export default function PayoffAnalyzer({
               }
             >
               <span className={`w-1.5 h-1.5 rounded-full ${includeRealized ? 'bg-emerald-600' : 'bg-slate-400'}`} />
-              <span>Booked: {numRealizedPnl >= 0 ? '+' : '-'}₹{formatCurrency(numRealizedPnl)}</span>
-              <span className={`text-[8px] uppercase font-mono px-1 py-0.2 rounded font-extrabold ${includeRealized ? 'bg-emerald-200/80 text-emerald-900' : 'bg-slate-200 text-slate-600'}`}>
-                {includeRealized ? 'INCLUDED' : 'OFF'}
+              <span className="tabular-nums">Booked: {numRealizedPnl >= 0 ? '+' : '-'}₹{formatCurrency(numRealizedPnl)}</span>
+              <span className={`text-[9px] uppercase px-1 rounded font-extrabold ${
+                includeRealized ? 'bg-emerald-200/80 text-emerald-900' : 'bg-slate-200 text-slate-600'
+              }`}>
+                {includeRealized ? 'ON' : 'OFF'}
               </span>
             </button>
           )}
         </div>
 
-        {/* View Switcher Tabs (Chart | Table | Both) + Range + Expand */}
-        <div className="flex items-center gap-1.5">
-          {/* Zoom / Range Selectors */}
+        {/* Right: Range + View Mode + Close Button */}
+        <div className="flex items-center gap-2">
+          {/* Range Selectors */}
           <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-            {[3, 5, 8, 12].map((r) => (
+            {[1, 2, 3, 5, 8, 12].map((r) => (
               <button
                 key={r}
                 type="button"
                 onClick={() => setRangePct(r)}
-                className={`px-1.5 py-0.5 text-[10px] font-bold rounded cursor-pointer transition-all ${
+                className={`px-2 py-0.5 text-[11px] font-bold rounded-md cursor-pointer transition-all ${
                   rangePct === r
                     ? 'bg-indigo-600 text-white shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
@@ -794,97 +1004,93 @@ export default function PayoffAnalyzer({
             ))}
           </div>
 
-          {/* View Mode Toggle */}
+          {/* View Mode Switcher */}
           <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
             <button
+              type="button"
               onClick={() => setViewMode('chart')}
-              className={`px-2 py-0.5 text-[11px] font-bold rounded flex items-center gap-1 cursor-pointer transition-all ${
+              className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md flex items-center gap-1 cursor-pointer transition-all ${
                 viewMode === 'chart'
                   ? 'bg-indigo-600 text-white shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
               }`}
             >
-              <LineChartIcon className="w-3 h-3" />
+              <LineChartIcon className="w-3.5 h-3.5" />
               <span>Chart</span>
             </button>
             <button
-              onClick={() => setViewMode('table')}
-              className={`px-2 py-0.5 text-[11px] font-bold rounded flex items-center gap-1 cursor-pointer transition-all ${
-                viewMode === 'table'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-              }`}
-            >
-              <TableIcon className="w-3 h-3" />
-              <span>Table</span>
-            </button>
-            <button
+              type="button"
               onClick={() => setViewMode('both')}
-              className={`px-2 py-0.5 text-[11px] font-bold rounded flex items-center gap-1 cursor-pointer transition-all ${
+              className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md flex items-center gap-1 cursor-pointer transition-all ${
                 viewMode === 'both'
                   ? 'bg-indigo-600 text-white shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
               }`}
             >
-              <Layers className="w-3 h-3" />
+              <Layers className="w-3.5 h-3.5" />
               <span>Split</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md flex items-center gap-1 cursor-pointer transition-all ${
+                viewMode === 'table'
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+              }`}
+            >
+              <TableIcon className="w-3.5 h-3.5" />
+              <span>Table</span>
             </button>
           </div>
 
-          {/* Fullscreen Expand / Collapse */}
-          <button
-            onClick={() => setIsExpanded(!isExpanded)}
-            className="p-1 text-slate-500 hover:text-slate-900 bg-white hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors cursor-pointer"
-            title={isExpanded ? 'Restore Size' : 'Expand Fullscreen'}
-          >
-            {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
-
+          {/* Close Full-Screen Button */}
           {onClose && (
             <button
+              type="button"
               onClick={onClose}
-              className="p-1 text-slate-500 hover:text-rose-600 bg-white hover:bg-rose-50 rounded-lg border border-slate-200 transition-colors cursor-pointer"
-              title="Close Payoff Panel"
+              className="flex items-center gap-1.5 px-3 py-1 text-xs font-bold text-slate-700 hover:text-rose-700 bg-slate-100 hover:bg-rose-50 rounded-lg border border-slate-300 hover:border-rose-300 transition-colors cursor-pointer"
+              title="Close Payoff Graph (Esc)"
             >
-              <Minimize2 className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
+              <span>Close</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* 2. Executive Metrics Summary Grid (Breakevens, Max Profit, Max Loss, POP, Net Greeks) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 p-2 bg-slate-50/70 border-b border-slate-200">
+      {/* 2. Executive Metrics Strip */}
+      <div className="shrink-0 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 px-4 py-2 bg-slate-50 border-b border-slate-200">
         {/* Lower Breakeven */}
-        <div className="bg-white border border-slate-200/90 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        <div className="bg-white border border-slate-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-bold uppercase tracking-wider">
             <span>Lower Breakeven</span>
-            <Target className="w-3 h-3 text-cyan-600" />
+            <Target className="w-3.5 h-3.5 text-cyan-600" />
           </div>
-          <div className="mt-0.5">
-            <span className="text-xs font-black text-cyan-700 tabular-nums">
+          <div className="mt-1">
+            <span className="text-sm font-black text-cyan-700 tabular-nums">
               {analytics.lowerBreakeven ? `₹${formatCurrency(analytics.lowerBreakeven)}` : 'None'}
             </span>
             {analytics.lowerBreakeven && (
-              <span className="block text-[9px] text-slate-500 tabular-nums font-mono">
-                {analytics.lowerBreakeven < spotPrice ? '-' : '+'}
-                {Math.abs(spotPrice - analytics.lowerBreakeven).toFixed(1)} pts ({(((analytics.lowerBreakeven - spotPrice) / spotPrice) * 100).toFixed(2)}%)
+              <span className="block text-[10px] text-slate-500 tabular-nums">
+                -{Math.abs(spotPrice - analytics.lowerBreakeven).toFixed(1)} pts ({(((analytics.lowerBreakeven - spotPrice) / spotPrice) * 100).toFixed(2)}%)
               </span>
             )}
           </div>
         </div>
 
-        {/* Upper Breakeven */}
-        <div className="bg-white border border-slate-200/90 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        {/* Higher Breakeven */}
+        <div className="bg-white border border-slate-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-bold uppercase tracking-wider">
-            <span>Upper Breakeven</span>
-            <Target className="w-3 h-3 text-purple-600" />
+            <span>Higher Breakeven</span>
+            <Target className="w-3.5 h-3.5 text-purple-600" />
           </div>
-          <div className="mt-0.5">
-            <span className="text-xs font-black text-purple-700 tabular-nums">
+          <div className="mt-1">
+            <span className="text-sm font-black text-purple-700 tabular-nums">
               {analytics.upperBreakeven ? `₹${formatCurrency(analytics.upperBreakeven)}` : 'None'}
             </span>
             {analytics.upperBreakeven && (
-              <span className="block text-[9px] text-slate-500 tabular-nums font-mono">
+              <span className="block text-[10px] text-slate-500 tabular-nums">
                 +{Math.abs(analytics.upperBreakeven - spotPrice).toFixed(1)} pts (+{(((analytics.upperBreakeven - spotPrice) / spotPrice) * 100).toFixed(2)}%)
               </span>
             )}
@@ -892,51 +1098,51 @@ export default function PayoffAnalyzer({
         </div>
 
         {/* Max Profit */}
-        <div className="bg-white border border-emerald-200 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        <div className="bg-white border border-emerald-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
           <div className="flex items-center justify-between text-[10px] text-emerald-700 font-bold uppercase tracking-wider">
             <span>Max Profit</span>
-            <ArrowUpRight className="w-3 h-3 text-emerald-600" />
+            <ArrowUpRight className="w-3.5 h-3.5 text-emerald-600" />
           </div>
-          <div className="mt-0.5">
-            <span className="text-xs font-black text-emerald-700 tabular-nums">
+          <div className="mt-1">
+            <span className="text-sm font-black text-emerald-700 tabular-nums">
               {analytics.isMaxProfitUnlimited ? 'Unlimited (₹∞)' : `${analytics.maxProfit >= 0 ? '+' : '-'}₹${formatCurrency(analytics.maxProfit)}`}
             </span>
-            <span className="block text-[9px] text-slate-500 font-mono truncate">
-              {includeRealized && numRealizedPnl !== 0 && !analytics.isMaxProfitUnlimited
+            <span className="block text-[10px] text-slate-500 truncate tabular-nums">
+              {includeRealized && realizedOffset !== 0 && !analytics.isMaxProfitUnlimited
                 ? `Open: ₹${formatCurrency(analytics.openMaxProfit)} | Booked: ${numRealizedPnl >= 0 ? '+' : '-'}₹${formatCurrency(numRealizedPnl)}`
-                : (analytics.isMaxProfitUnlimited ? 'Capped: No' : 'Defined Cap')}
+                : (analytics.isMaxProfitUnlimited ? 'Uncapped Upside' : 'Defined Cap')}
             </span>
           </div>
         </div>
 
-        {/* Max Loss / Guaranteed Minimum Profit */}
-        {analytics.maxLoss >= 0 && !analytics.isMaxLossUnlimited ? (
-          <div className="bg-white border border-emerald-300 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        {/* Max Loss / Min Guaranteed Profit */}
+        {analytics.maxLoss >= 0 && !analytics.isMaxLossUnlimited && parsedLegs.length > 0 ? (
+          <div className="bg-white border border-emerald-300 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
             <div className="flex items-center justify-between text-[10px] text-emerald-700 font-bold uppercase tracking-wider">
-              <span>Min Guaranteed Profit</span>
+              <span>Min Guaranteed</span>
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
             </div>
-            <div className="mt-0.5">
-              <span className="text-xs font-black text-emerald-700 tabular-nums">
+            <div className="mt-1">
+              <span className="text-sm font-black text-emerald-700 tabular-nums">
                 +₹{formatCurrency(analytics.maxLoss)}
               </span>
-              <span className="block text-[9px] text-emerald-600 font-mono font-bold">
-                Risk-Free (Booked Cushion)
+              <span className="block text-[10px] text-emerald-600 font-semibold">
+                Risk-Free Cushion
               </span>
             </div>
           </div>
         ) : (
-          <div className="bg-white border border-rose-200 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+          <div className="bg-white border border-rose-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
             <div className="flex items-center justify-between text-[10px] text-rose-700 font-bold uppercase tracking-wider">
               <span>Max Loss</span>
-              <ArrowDownRight className="w-3 h-3 text-rose-600" />
+              <ArrowDownRight className="w-3.5 h-3.5 text-rose-600" />
             </div>
-            <div className="mt-0.5">
-              <span className="text-xs font-black text-rose-700 tabular-nums">
-                {analytics.isMaxLossUnlimited ? 'Unlimited (-₹∞)' : `-₹${formatCurrency(Math.abs(analytics.maxLoss))}`}
+            <div className="mt-1">
+              <span className="text-sm font-black text-rose-700 tabular-nums">
+                {analytics.isMaxLossUnlimited ? 'Unlimited (-₹∞)' : `${analytics.maxLoss >= 0 ? '+' : '-'}₹${formatCurrency(analytics.maxLoss)}`}
               </span>
-              <span className="block text-[9px] text-slate-500 font-mono truncate">
-                {includeRealized && numRealizedPnl !== 0
+              <span className="block text-[10px] text-slate-500 truncate tabular-nums">
+                {includeRealized && realizedOffset !== 0
                   ? `Cushioned by ${numRealizedPnl >= 0 ? '+' : '-'}₹${formatCurrency(numRealizedPnl)}`
                   : (analytics.isMaxLossUnlimited ? 'Unhedged Risk' : 'Defined Risk')}
               </span>
@@ -945,472 +1151,388 @@ export default function PayoffAnalyzer({
         )}
 
         {/* POP & Risk:Reward */}
-        <div className="bg-white border border-slate-200/90 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        <div className="bg-white border border-slate-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-bold uppercase tracking-wider">
-            <span>Prob. of Profit (POP)</span>
-            <Percent className="w-3 h-3 text-amber-600" />
+            <span>Prob. of Profit</span>
+            <Percent className="w-3.5 h-3.5 text-amber-600" />
           </div>
-          <div className="mt-0.5">
-            <span className="text-xs font-black text-amber-700 tabular-nums">
+          <div className="mt-1">
+            <span className="text-sm font-black text-amber-700 tabular-nums">
               {analytics.pop}%
             </span>
-            <span className="block text-[9px] text-slate-500 font-mono">
-              R:R: <strong className="text-slate-700">{analytics.rrRatio}</strong>
+            <span className="block text-[10px] text-slate-500 tabular-nums">
+              R:R <strong className="text-slate-700">{analytics.rrRatio}</strong>
             </span>
           </div>
         </div>
 
-        {/* Net Greeks Pill Card */}
-        <div className="bg-white border border-slate-200/90 rounded-lg p-2 flex flex-col justify-between shadow-2xs">
+        {/* Portfolio Greeks */}
+        <div className="bg-white border border-slate-200 rounded-xl px-3 py-2 flex flex-col justify-between shadow-2xs">
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-bold uppercase tracking-wider">
             <span>Portfolio Greeks</span>
-            <Activity className="w-3 h-3 text-indigo-600" />
+            <Activity className="w-3.5 h-3.5 text-indigo-600" />
           </div>
-          <div className="grid grid-cols-2 gap-x-1 gap-y-0.5 mt-0.5 text-[9px] tabular-nums font-mono">
+          <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 mt-1 text-[10px] tabular-nums">
             <div>
-              <span className="text-slate-400">Δ: </span>
+              <span className="text-slate-400 font-semibold">Δ </span>
               <span className={analytics.netDelta >= 0 ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
                 {analytics.netDelta > 0 ? `+${analytics.netDelta}` : analytics.netDelta}
               </span>
             </div>
             <div>
-              <span className="text-slate-400">Θ: </span>
+              <span className="text-slate-400 font-semibold">Θ </span>
               <span className={analytics.netTheta >= 0 ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
-                {analytics.netTheta >= 0 ? '+' : ''}₹{Math.abs(analytics.netTheta)}/d
+                {analytics.netTheta >= 0 ? '+' : '-'}₹{formatCurrency(analytics.netTheta, 0)}/d
               </span>
             </div>
             <div>
-              <span className="text-slate-400">Γ: </span>
-              <span className="text-slate-700">{analytics.netGamma}</span>
+              <span className="text-slate-400 font-semibold">Γ </span>
+              <span className="text-slate-700 font-semibold">{analytics.netGamma}</span>
             </div>
             <div>
-              <span className="text-slate-400">ν: </span>
-              <span className="text-slate-700">₹{analytics.netVega}</span>
+              <span className="text-slate-400 font-semibold">ν </span>
+              <span className="text-slate-700 font-semibold">₹{analytics.netVega}</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Main Content Area: Chart (75%) + Target Adjustment (25%), Table, or Both */}
-      <div className={`p-2.5 gap-2.5 ${viewMode === 'both' ? 'flex flex-col' : 'flex flex-col'}`}>
-        {/* CHART & TARGET ADJUSTMENT SECTION */}
+      {/* 3. Main Content Workspace */}
+      <div className={`flex-1 min-h-0 p-3 flex flex-col gap-3 ${viewMode === 'both' ? 'overflow-y-auto' : 'overflow-hidden'}`}>
         {(viewMode === 'chart' || viewMode === 'both') && (
-          <div className="grid grid-cols-1 lg:grid-cols-4 gap-2.5 items-stretch">
-            {/* 1. Left 75%: Payoff Chart Canvas (3 cols) */}
-            <div className="lg:col-span-3 flex flex-col bg-slate-50/50 border border-slate-200/90 rounded-xl p-2.5 relative">
-              {/* Chart Legend & Indicators Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 text-xs">
-                <div className="flex items-center gap-3">
+          <div className={`grid grid-cols-1 lg:grid-cols-12 gap-3 ${viewMode === 'chart' ? 'flex-1 min-h-0' : 'shrink-0'}`}>
+            {/* Left: Interactive Payoff Chart Canvas */}
+            <div className={`lg:col-span-9 flex flex-col bg-white border border-slate-200 rounded-xl p-3 shadow-xs ${
+              viewMode === 'chart' ? 'min-h-0 h-full' : 'min-h-[380px]'
+            }`}>
+              {/* Chart Legend & Projected PnL Pill */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-4">
                   <div className="flex items-center gap-1.5">
-                    <div className="w-3.5 h-0.5 bg-rose-600 rounded-full" />
-                    <span className="text-[11px] font-bold text-rose-900">Expiry Payoff</span>
+                    <span className="w-4 h-0.5 bg-rose-600 rounded-full inline-block" />
+                    <span className="text-[11px] font-bold text-slate-800">Expiry Payoff</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <div className="w-3.5 h-0.5 bg-blue-600 rounded-full" />
+                    <span className="w-4 h-0.5 bg-blue-600 rounded-full inline-block" />
                     <span className="text-[11px] font-bold text-blue-900">
-                      Target Payoff ({formatDisplayDate(new Date(targetDate))} {targetTime})
+                      Target ({formatDisplayDate(parseIsoLocal(targetDate))} {targetTime})
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <div className="w-2 h-2 rounded-xs bg-emerald-100 border border-emerald-500" />
+                    <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500/20 border border-emerald-500 inline-block" />
                     <span className="text-[11px] font-semibold text-emerald-800">Profit Zone</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <div className="w-2 h-2 rounded-xs bg-rose-100 border border-rose-500" />
+                    <span className="w-2.5 h-2.5 rounded-xs bg-rose-500/20 border border-rose-500 inline-block" />
                     <span className="text-[11px] font-semibold text-rose-800">Loss Zone</span>
                   </div>
                 </div>
 
-                {/* Spot and Breakeven labels */}
-                <div className="flex items-center gap-1.5 text-[10px] font-mono">
-                  <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-bold">
+                {/* Spot, Lower BE, Higher BE & Projected PnL Pills */}
+                <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  <span className="px-2.5 py-1 rounded-md bg-slate-900 text-white font-extrabold">
                     Spot: ₹{formatCurrency(spotPrice)}
                   </span>
                   {analytics.lowerBreakeven && (
-                    <span className="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 font-semibold">
-                      L.BE: {analytics.lowerBreakeven}
+                    <span className="px-2.5 py-1 rounded-md bg-cyan-50 text-cyan-800 border border-cyan-300 font-extrabold">
+                      Lower BE: ₹{formatCurrency(analytics.lowerBreakeven, 0)}
                     </span>
                   )}
                   {analytics.upperBreakeven && (
-                    <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 font-semibold">
-                      U.BE: {analytics.upperBreakeven}
+                    <span className="px-2.5 py-1 rounded-md bg-purple-50 text-purple-800 border border-purple-300 font-extrabold">
+                      Higher BE: ₹{formatCurrency(analytics.upperBreakeven, 0)}
                     </span>
                   )}
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-50 border border-slate-200">
+                    <span className="text-slate-500 font-bold">Projected P&amp;L:</span>
+                    <span className={`font-black ${projectedPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                      {projectedPnl >= 0 ? '+' : '-'}₹{formatCurrency(projectedPnl)} ({pctFromSpot >= 0 ? '+' : ''}{pctFromSpot.toFixed(2)}%)
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              {/* Interactive SVG Payoff Canvas */}
-              <div className="relative w-full overflow-hidden bg-white border border-slate-200/80 rounded-lg shadow-2xs">
-                <svg
-                  ref={chartSvgRef}
-                  viewBox={`0 0 ${width} ${height}`}
-                  className="w-full h-auto cursor-crosshair select-none"
-                  onMouseMove={handleMouseMove}
-                  onMouseLeave={() => setHoverData(null)}
-                >
-                  <defs>
-                    {/* Profit Area Green Gradient */}
-                    <linearGradient id="profitGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#10b981" stopOpacity="0.22" />
-                      <stop offset="100%" stopColor="#10b981" stopOpacity="0.03" />
-                    </linearGradient>
-
-                    {/* Loss Area Red Gradient */}
-                    <linearGradient id="lossGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#ef4444" stopOpacity="0.03" />
-                      <stop offset="100%" stopColor="#ef4444" stopOpacity="0.18" />
-                    </linearGradient>
-
-                    {/* Grid Line Pattern */}
-                    <pattern id="grid" width="40" height="25" patternUnits="userSpaceOnUse">
-                      <path d="M 40 0 L 0 0 0 25" fill="none" stroke="#f1f5f9" strokeWidth="0.8" />
-                    </pattern>
-                  </defs>
-
-                  {/* Grid Background */}
-                  <rect x={padL} y={padT} width={plotW} height={plotH} fill="url(#grid)" />
-
-                  {/* Profit and Loss Filled Polygons */}
-                  <path d={profitAreaD} fill="url(#profitGrad)" />
-                  <path d={lossAreaD} fill="url(#lossGrad)" />
-
-                  {/* Zero Horizontal PnL Axis */}
-                  <line
-                    x1={padL}
-                    y1={zeroY}
-                    x2={width - padR}
-                    y2={zeroY}
-                    stroke="#94a3b8"
-                    strokeWidth="1.2"
-                    strokeDasharray="4 3"
-                  />
-                  <text
-                    x={padL - 6}
-                    y={zeroY + 3}
-                    textAnchor="end"
-                    fill="#64748b"
-                    fontSize="10"
-                    fontFamily="monospace"
-                    fontWeight="bold"
+              {/* SVG Canvas Container (fills available vertical & horizontal space) */}
+              <div
+                ref={chartContainerRef}
+                className="relative flex-1 min-h-[260px] w-full bg-white rounded-lg overflow-hidden"
+              >
+                {parsedLegs.length === 0 ? (
+                  <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 gap-2 p-6 text-center">
+                    <Info className="w-8 h-8 text-slate-300" />
+                    <div className="text-sm font-bold text-slate-600">
+                      No open positions for {selectedInstrument}
+                      {selectedStrategy !== 'ALL' ? ` (${selectedStrategy})` : ''}
+                    </div>
+                    <div className="text-xs text-slate-400 max-w-md">
+                      {positions.length > 0
+                        ? `Switch instrument or strategy filter above to view your active positions.`
+                        : `Open single legs or straddles from the option chain to visualize the real-time payoff curve, breakevens, and target scenarios.`}
+                    </div>
+                  </div>
+                ) : (
+                  <svg
+                    ref={chartSvgRef}
+                    width={width}
+                    height={height}
+                    viewBox={`0 0 ${width} ${height}`}
+                    className="w-full h-full block cursor-crosshair select-none"
+                    onMouseMove={handleMouseMove}
+                    onMouseLeave={() => setHoverData(null)}
                   >
-                    ₹0
-                  </text>
+                    <defs>
+                      <linearGradient id="profitGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#10b981" stopOpacity="0.28" />
+                        <stop offset="100%" stopColor="#10b981" stopOpacity="0.04" />
+                      </linearGradient>
+                      <linearGradient id="lossGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#ef4444" stopOpacity="0.04" />
+                        <stop offset="100%" stopColor="#ef4444" stopOpacity="0.24" />
+                      </linearGradient>
+                      <clipPath id="profitClip">
+                        <rect x={padL} y={padT} width={plotW} height={Math.max(0, zeroY - padT)} />
+                      </clipPath>
+                      <clipPath id="lossClip">
+                        <rect x={padL} y={zeroY} width={plotW} height={Math.max(0, padT + plotH - zeroY)} />
+                      </clipPath>
+                      <clipPath id="plotClip">
+                        <rect x={padL} y={padT} width={plotW} height={plotH} />
+                      </clipPath>
+                    </defs>
 
-                  {/* Live Spot Price Vertical Dotted Line, Circle & Intelligent Anti-Collision Pill */}
-                  {(() => {
-                    if (spotPrice < chartData.minS || spotPrice > chartData.maxS) return null;
-                    const xSpot = scaleX(spotPrice);
-                    const xLower = (analytics.lowerBreakeven && analytics.lowerBreakeven >= chartData.minS && analytics.lowerBreakeven <= chartData.maxS)
-                      ? scaleX(analytics.lowerBreakeven)
-                      : null;
-                    const xUpper = (analytics.upperBreakeven && analytics.upperBreakeven >= chartData.minS && analytics.upperBreakeven <= chartData.maxS)
-                      ? scaleX(analytics.upperBreakeven)
-                      : null;
+                    {/* Plot Area Background */}
+                    <rect x={padL} y={padT} width={plotW} height={plotH} fill="#fcfcfd" stroke="#e2e8f0" strokeWidth="1" rx="4" />
 
-                    const isNearLower = xLower !== null && Math.abs(xSpot - xLower) < 76;
-                    const isNearUpper = xUpper !== null && Math.abs(xSpot - xUpper) < 76;
-                    const isColliding = isNearLower || isNearUpper;
+                    {/* Horizontal Gridlines & Y-Axis Labels */}
+                    {yTicks.map((val, idx) => {
+                      const y = scaleY(val);
+                      if (y < padT + 8 || y > padT + plotH - 8) return null;
+                      return (
+                        <g key={`y-${idx}`}>
+                          <line x1={padL} y1={y} x2={width - padR} y2={y} stroke="#f1f5f9" strokeWidth="1" />
+                          <text
+                            x={padL - 8}
+                            y={y + 4}
+                            textAnchor="end"
+                            fill={val > 0 ? '#059669' : '#e11d48'}
+                            fontSize="11.5"
+                            fontWeight="700"
+                          >
+                            {formatAxisPnl(val)}
+                          </text>
+                        </g>
+                      );
+                    })}
 
-                    const pillY = isColliding ? padT + 4 : padT - 15;
-                    const textY = isColliding ? padT + 13 : padT - 6;
+                    {/* Vertical Gridlines & X-Axis Strike Ticks */}
+                    {xTicks.map((s) => {
+                      const x = scaleX(s);
+                      return (
+                        <g key={`x-${s}`}>
+                          <line x1={x} y1={padT} x2={x} y2={padT + plotH} stroke="#f1f5f9" strokeWidth="1" />
+                          <line x1={x} y1={padT + plotH} x2={x} y2={padT + plotH + 5} stroke="#cbd5e1" strokeWidth="1" />
+                          <text
+                            x={x}
+                            y={padT + plotH + 20}
+                            textAnchor="middle"
+                            fill="#64748b"
+                            fontSize="11.5"
+                            fontWeight="600"
+                          >
+                            {Math.round(s).toLocaleString('en-IN')}
+                          </text>
+                        </g>
+                      );
+                    })}
 
-                    return (
+                    {/* Pixel-Exact Clipped Profit & Loss Area Shading */}
+                    {closedAreaD && (
+                      <>
+                        <path d={closedAreaD} fill="url(#profitGrad)" clipPath="url(#profitClip)" />
+                        <path d={closedAreaD} fill="url(#lossGrad)" clipPath="url(#lossClip)" />
+                      </>
+                    )}
+
+                    {/* Zero Horizontal PnL Axis */}
+                    <line
+                      x1={padL}
+                      y1={zeroY}
+                      x2={width - padR}
+                      y2={zeroY}
+                      stroke="#64748b"
+                      strokeWidth="1.4"
+                      strokeDasharray="5 4"
+                    />
+                    <text
+                      x={padL - 8}
+                      y={zeroY + 3.5}
+                      textAnchor="end"
+                      fill="#334155"
+                      fontSize="11"
+                      fontWeight="800"
+                    >
+                      ₹0
+                    </text>
+
+                    {/* Open Option Strike Markers on Bottom Axis */}
+                    {strikeMarkers.map((m) => {
+                      const x = scaleX(m.strike);
+                      const color = m.hasShort && m.hasLong ? '#6366f1' : m.hasShort ? '#e11d48' : '#10b981';
+                      return (
+                        <g key={`strike-${m.strike}`}>
+                          <line x1={x} y1={padT + plotH - 6} x2={x} y2={padT + plotH} stroke={color} strokeWidth="2" />
+                          <circle cx={x} cy={padT + plotH} r="3" fill={color} stroke="#ffffff" strokeWidth="1" />
+                        </g>
+                      );
+                    })}
+
+                    {/* Target Payoff Curve (Blue) */}
+                    <path
+                      d={targetPathD}
+                      fill="none"
+                      stroke="#2563eb"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      clipPath="url(#plotClip)"
+                    />
+
+                    {/* Expiry Payoff Curve (Red) */}
+                    <path
+                      d={expiryPathD}
+                      fill="none"
+                      stroke="#dc2626"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      clipPath="url(#plotClip)"
+                    />
+
+                    {/* Staggered Anti-Collision Top Markers (Pass 1: guide lines, Pass 2: dots, Pass 3: bigger font pills) */}
+                    {topMarkers.map((m) => (
+                      <line
+                        key={`line-${m.key}`}
+                        x1={m.x}
+                        y1={m.pillY + pillH}
+                        x2={m.x}
+                        y2={padT + plotH}
+                        stroke={m.stroke}
+                        strokeWidth="1.5"
+                        strokeDasharray={m.dash}
+                        opacity="0.9"
+                      />
+                    ))}
+                    {topMarkers.map((m) =>
+                      m.dotY >= padT && m.dotY <= padT + plotH ? (
+                        <circle
+                          key={`dot-${m.key}`}
+                          cx={m.x}
+                          cy={m.dotY}
+                          r="5"
+                          fill={m.dotColor}
+                          stroke="#ffffff"
+                          strokeWidth="2"
+                        />
+                      ) : null
+                    )}
+                    {topMarkers.map((m) => (
+                      <g key={`pill-${m.key}`}>
+                        <rect
+                          x={m.pillCx - m.pillW / 2}
+                          y={m.pillY}
+                          width={m.pillW}
+                          height={pillH}
+                          rx="5"
+                          fill={m.fill}
+                          stroke={m.border}
+                          strokeWidth="1.25"
+                        />
+                        <text
+                          x={m.pillCx}
+                          y={m.pillY + 17}
+                          textAnchor="middle"
+                          fill={m.textFill}
+                          fontSize="13"
+                          fontWeight="800"
+                        >
+                          {m.label}
+                        </text>
+                      </g>
+                    ))}
+
+                    {/* Interactive Hover Crosshair */}
+                    {hoverData && (
                       <g>
                         <line
-                          x1={xSpot}
+                          x1={hoverData.x}
                           y1={padT}
-                          x2={xSpot}
-                          y2={height - padB}
-                          stroke="#64748b"
-                          strokeWidth="1"
+                          x2={hoverData.x}
+                          y2={padT + plotH}
+                          stroke="#475569"
+                          strokeWidth="1.2"
                           strokeDasharray="3 3"
+                          opacity="0.85"
                         />
                         <circle
-                          cx={xSpot}
-                          cy={scaleY(calculateExpiryPnl(spotPrice))}
-                          r="3"
-                          fill="#475569"
+                          cx={hoverData.x}
+                          cy={hoverData.yExp}
+                          r="4.5"
+                          fill="#dc2626"
                           stroke="#ffffff"
-                          strokeWidth="1.5"
+                          strokeWidth="2"
                         />
-                        <rect
-                          x={xSpot - 32}
-                          y={pillY}
-                          width="64"
-                          height="12"
-                          rx="3"
-                          fill="#ffffff"
-                          fillOpacity="0.96"
-                          stroke="#64748b"
-                          strokeWidth="0.8"
+                        <circle
+                          cx={hoverData.x}
+                          cy={hoverData.yTgt}
+                          r="4"
+                          fill="#2563eb"
+                          stroke="#ffffff"
+                          strokeWidth="1.8"
                         />
-                        <text
-                          x={xSpot}
-                          y={textY}
-                          textAnchor="middle"
-                          fill="#334155"
-                          fontSize="8"
-                          fontFamily="monospace"
-                          fontWeight="bold"
-                        >
-                          SPOT {spotPrice.toFixed(0)}
-                        </text>
                       </g>
-                    );
-                  })()}
+                    )}
+                  </svg>
+                )}
 
-                  {/* Target Spot Price Vertical Line & Marker (Blue FYERS Indicator) */}
-                  {activeTargetSpot >= chartData.minS && activeTargetSpot <= chartData.maxS && (
-                    <g>
-                      <line
-                        x1={scaleX(activeTargetSpot)}
-                        y1={padT}
-                        x2={scaleX(activeTargetSpot)}
-                        y2={height - padB}
-                        stroke="#2563eb"
-                        strokeWidth="1.4"
-                        strokeDasharray="4 2"
-                      />
-                      <circle
-                        cx={scaleX(activeTargetSpot)}
-                        cy={scaleY(projectedPnl)}
-                        r="4.5"
-                        fill="#2563eb"
-                        stroke="#ffffff"
-                        strokeWidth="2"
-                      />
-                      {/* Target Rate Pill */}
-                      <rect
-                        x={scaleX(activeTargetSpot) - 36}
-                        y={padT - 16}
-                        width="72"
-                        height="13"
-                        rx="3"
-                        fill="#2563eb"
-                        stroke="#1d4ed8"
-                        strokeWidth="1"
-                      />
-                      <text
-                        x={scaleX(activeTargetSpot)}
-                        y={padT - 7}
-                        textAnchor="middle"
-                        fill="#ffffff"
-                        fontSize="8"
-                        fontFamily="monospace"
-                        fontWeight="bold"
-                      >
-                        TARGET {activeTargetSpot.toFixed(0)}
-                      </text>
-                    </g>
-                  )}
-
-                  {/* Lower Breakeven Line & Label */}
-                  {analytics.lowerBreakeven && analytics.lowerBreakeven >= chartData.minS && analytics.lowerBreakeven <= chartData.maxS && (
-                    <g>
-                      <line
-                        x1={scaleX(analytics.lowerBreakeven)}
-                        y1={padT}
-                        x2={scaleX(analytics.lowerBreakeven)}
-                        y2={height - padB}
-                        stroke="#06b6d4"
-                        strokeWidth="1.2"
-                        strokeDasharray="2 2"
-                      />
-                      <rect
-                        x={scaleX(analytics.lowerBreakeven) - 34}
-                        y={padT - 15}
-                        width="68"
-                        height="12"
-                        rx="3"
-                        fill="#ffffff"
-                        fillOpacity="0.96"
-                        stroke="#06b6d4"
-                        strokeWidth="0.9"
-                      />
-                      <text
-                        x={scaleX(analytics.lowerBreakeven)}
-                        y={padT - 6}
-                        textAnchor="middle"
-                        fill="#0e7490"
-                        fontSize="8.5"
-                        fontFamily="monospace"
-                        fontWeight="bold"
-                      >
-                        BE {analytics.lowerBreakeven}
-                      </text>
-                    </g>
-                  )}
-
-                  {/* Upper Breakeven Line & Label */}
-                  {analytics.upperBreakeven && analytics.upperBreakeven >= chartData.minS && analytics.upperBreakeven <= chartData.maxS && (
-                    <g>
-                      <line
-                        x1={scaleX(analytics.upperBreakeven)}
-                        y1={padT}
-                        x2={scaleX(analytics.upperBreakeven)}
-                        y2={height - padB}
-                        stroke="#a855f7"
-                        strokeWidth="1.2"
-                        strokeDasharray="2 2"
-                      />
-                      <rect
-                        x={scaleX(analytics.upperBreakeven) - 34}
-                        y={padT - 15}
-                        width="68"
-                        height="12"
-                        rx="3"
-                        fill="#ffffff"
-                        fillOpacity="0.96"
-                        stroke="#a855f7"
-                        strokeWidth="0.9"
-                      />
-                      <text
-                        x={scaleX(analytics.upperBreakeven)}
-                        y={padT - 6}
-                        textAnchor="middle"
-                        fill="#7e22ce"
-                        fontSize="8.5"
-                        fontFamily="monospace"
-                        fontWeight="bold"
-                      >
-                        BE {analytics.upperBreakeven}
-                      </text>
-                    </g>
-                  )}
-
-                  {/* Target Payoff Curve (Blue curve - FYERS style) */}
-                  <path
-                    d={targetPathD}
-                    fill="none"
-                    stroke="#2563eb"
-                    strokeWidth="2.2"
-                    opacity="0.95"
-                  />
-
-                  {/* Expiry Payoff Curve (Red solid line) */}
-                  <path
-                    d={expiryPathD}
-                    fill="none"
-                    stroke="#dc2626"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-
-                  {/* X-Axis Ticks & Labels */}
-                  {[0, 0.25, 0.5, 0.75, 1.0].map((pct) => {
-                    const s = chartData.minS + pct * (chartData.maxS - chartData.minS);
-                    const x = scaleX(s);
-                    return (
-                      <g key={pct}>
-                        <line x1={x} y1={height - padB} x2={x} y2={height - padB + 4} stroke="#cbd5e1" strokeWidth="1" />
-                        <text
-                          x={x}
-                          y={height - padB + 14}
-                          textAnchor="middle"
-                          fill="#64748b"
-                          fontSize="9"
-                          fontFamily="monospace"
-                          fontWeight="600"
-                        >
-                          {Math.round(s).toLocaleString('en-IN')}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {/* Y-Axis PnL Ticks */}
-                  {[chartData.chartMaxY, chartData.chartMaxY * 0.5, chartData.chartMinY * 0.5, chartData.chartMinY].map((val, idx) => {
-                    if (Math.abs(val) < 100) return null;
-                    const y = scaleY(val);
-                    return (
-                      <g key={idx}>
-                        <text
-                          x={padL - 6}
-                          y={y + 3}
-                          textAnchor="end"
-                          fill={val > 0 ? '#059669' : '#e11d48'}
-                          fontSize="9"
-                          fontFamily="monospace"
-                          fontWeight="bold"
-                        >
-                          {val > 0 ? '+' : '-'}₹{(Math.abs(val) / 1000).toFixed(0)}k
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {/* Interactive Crosshair & Hover Tooltip Marker */}
-                  {hoverData && (
-                    <g>
-                      <line
-                        x1={hoverData.x}
-                        y1={padT}
-                        x2={hoverData.x}
-                        y2={height - padB}
-                        stroke="#64748b"
-                        strokeWidth="1"
-                        strokeDasharray="2 2"
-                        opacity="0.8"
-                      />
-                      {/* Circle on Expiry Line */}
-                      <circle
-                        cx={hoverData.x}
-                        cy={hoverData.yExp}
-                        r="4"
-                        fill="#dc2626"
-                        stroke="#ffffff"
-                        strokeWidth="2"
-                      />
-                      {/* Circle on Target Line */}
-                      <circle
-                        cx={hoverData.x}
-                        cy={hoverData.yTgt}
-                        r="3.5"
-                        fill="#2563eb"
-                        stroke="#ffffff"
-                        strokeWidth="1.5"
-                      />
-                    </g>
-                  )}
-                </svg>
-
-                {/* Hover Floating Glass Tooltip */}
-                {hoverData && (
+                {/* Hover Floating Glass Tooltip (auto-flips left/right to never clip) */}
+                {hoverData && parsedLegs.length > 0 && (
                   <div
-                    className="absolute pointer-events-none bg-white/95 backdrop-blur-md border border-slate-300 p-2 rounded-lg shadow-xl text-xs z-20 min-w-[200px]"
+                    className="absolute pointer-events-none bg-white/95 backdrop-blur-md border border-slate-300 p-2.5 rounded-xl shadow-xl text-xs z-20 min-w-[215px]"
                     style={{
-                      left: `${Math.min(width - 220, Math.max(10, (hoverData.x / width) * 100))}%`,
-                      top: '12px'
+                      left:
+                        hoverData.x > width * 0.62
+                          ? `${Math.max(8, hoverData.x - 230)}px`
+                          : `${Math.min(width - 230, hoverData.x + 14)}px`,
+                      top: `${padT + 8}px`
                     }}
                   >
-                    <div className="flex items-center justify-between border-b border-slate-200 pb-1 mb-1">
-                      <span className="font-extrabold text-slate-900 font-mono">
+                    <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 mb-1.5">
+                      <span className="font-extrabold text-slate-900 tabular-nums">
                         ₹{formatCurrency(hoverData.spot)}
                       </span>
-                      <span className={`text-[10px] font-bold font-mono ${
+                      <span className={`text-[10px] font-bold tabular-nums ${
                         hoverData.changePts >= 0 ? 'text-emerald-700' : 'text-rose-700'
                       }`}>
                         {hoverData.changePts >= 0 ? '+' : ''}{hoverData.changePts.toFixed(1)} ({hoverData.changePct.toFixed(2)}%)
                       </span>
                     </div>
                     <div className="flex justify-between items-center py-0.5">
-                      <span className="text-slate-600 text-[11px] flex items-center gap-1">
-                        <div className="w-2 h-2 rounded-full bg-rose-600" />
-                        Expiry P&L:
+                      <span className="text-slate-600 text-[11px] flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-rose-600 inline-block" />
+                        Expiry P&amp;L:
                       </span>
-                      <span className={`font-extrabold tabular-nums font-mono ${
+                      <span className={`font-extrabold tabular-nums ${
                         hoverData.expPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'
                       }`}>
                         {hoverData.expPnl >= 0 ? '+' : '-'}₹{formatCurrency(hoverData.expPnl)}
                       </span>
                     </div>
                     <div className="flex justify-between items-center py-0.5">
-                      <span className="text-slate-600 text-[11px] flex items-center gap-1">
-                        <div className="w-2 h-2 rounded-full bg-blue-600" />
-                        Target ({formatDisplayDate(new Date(targetDate))} {targetTime}):
+                      <span className="text-slate-600 text-[11px] flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-blue-600 inline-block" />
+                        Target P&amp;L:
                       </span>
-                      <span className={`font-bold tabular-nums font-mono ${
+                      <span className={`font-bold tabular-nums ${
                         hoverData.tgtPnl >= 0 ? 'text-emerald-600' : 'text-rose-600'
                       }`}>
                         {hoverData.tgtPnl >= 0 ? '+' : '-'}₹{formatCurrency(hoverData.tgtPnl)}
@@ -1418,23 +1540,14 @@ export default function PayoffAnalyzer({
                     </div>
                   </div>
                 )}
-
-                {/* Projected P&L Banner Inside Chart Canvas (FYERS Style) */}
-                <div className="absolute bottom-2 left-1/2 -translate-x-1/2 pointer-events-none px-3.5 py-1 bg-white/95 backdrop-blur-md rounded-full border border-slate-300 shadow-sm flex items-center gap-2 text-xs font-mono">
-                  <span className="text-slate-500 font-bold">Projected P&L:</span>
-                  <span className={`font-black tabular-nums ${projectedPnl >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                    {projectedPnl >= 0 ? '+' : '-'}₹{formatCurrency(projectedPnl)} ({pctFromSpot >= 0 ? '+' : ''}{pctFromSpot.toFixed(2)}%)
-                  </span>
-                </div>
               </div>
             </div>
 
-            {/* 2. Right 25%: Target Adjustment Panel (1 col) */}
-            <div className="lg:col-span-1 flex flex-col justify-between bg-slate-50/70 border border-slate-200/90 rounded-xl p-2.5 shadow-xs gap-2">
-              {/* Header */}
-              <div className="flex items-center justify-between pb-1.5 border-b border-slate-200/80">
+            {/* Right: Target Adjustment Controls */}
+            <div className="lg:col-span-3 flex flex-col justify-between bg-white border border-slate-200 rounded-xl p-3 shadow-xs gap-2.5 overflow-y-auto">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
                 <div className="flex items-center gap-1.5">
-                  <Sliders className="w-3.5 h-3.5 text-indigo-600" />
+                  <Sliders className="w-4 h-4 text-indigo-600" />
                   <span className="text-xs font-black text-slate-800 tracking-wide uppercase">
                     Target Adjustment
                   </span>
@@ -1442,7 +1555,7 @@ export default function PayoffAnalyzer({
                 <button
                   type="button"
                   onClick={handleResetTarget}
-                  className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 hover:text-indigo-600 bg-white hover:bg-indigo-50 border border-slate-200 rounded-md transition-all cursor-pointer shadow-2xs"
+                  className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold text-slate-600 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 border border-slate-200 rounded-md transition-all cursor-pointer"
                   title="Reset to current live spot and default time"
                 >
                   <RotateCcw className="w-3 h-3" />
@@ -1450,98 +1563,96 @@ export default function PayoffAnalyzer({
                 </button>
               </div>
 
-              {/* Controls Vertical Stack */}
-              <div className="space-y-2 flex-1">
-                {/* 1. Underlying Target Spot */}
-                <div className="flex flex-col gap-1 p-2 bg-white rounded-lg border border-slate-200/80 shadow-2xs">
+              <div className="space-y-2.5 flex-1">
+                {/* 1. Target Spot */}
+                <div className="flex flex-col gap-1.5 p-2.5 bg-slate-50/80 rounded-xl border border-slate-200/80">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider">
-                      {instrument} Target
+                      {selectedInstrument} Target Spot
                     </span>
-                    <span className={`text-[9px] font-bold font-mono px-1 py-0.2 rounded ${
+                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
                       pctFromSpot >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
                     }`}>
-                      {pctFromSpot >= 0 ? '+' : ''}{pctFromSpot.toFixed(2)}% Spot
+                      {pctFromSpot >= 0 ? '+' : ''}{pctFromSpot.toFixed(2)}%
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-1 mt-0.5">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setTargetSpot(Math.max(100, Math.round((activeTargetSpot - stepSize) * 10) / 10))}
-                      className="w-6 h-6 flex items-center justify-center bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold cursor-pointer transition-colors"
+                      className="w-7 h-7 flex items-center justify-center bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-lg font-bold cursor-pointer transition-colors"
                     >
-                      <Minus className="w-3 h-3" />
+                      <Minus className="w-3.5 h-3.5" />
                     </button>
                     <input
                       type="number"
                       step={stepSize}
-                      value={activeTargetSpot}
-                      onChange={(e) => setTargetSpot(Number(e.target.value) || spotPrice)}
-                      className="w-full text-center py-0.5 font-mono font-black text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded focus:bg-white focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                      value={Math.round(activeTargetSpot * 100) / 100}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setTargetSpot(isNaN(v) || v <= 0 ? null : v);
+                      }}
+                      className="w-full text-center py-1 font-black text-xs text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-1 focus:ring-indigo-500 tabular-nums"
                     />
                     <button
                       type="button"
                       onClick={() => setTargetSpot(Math.round((activeTargetSpot + stepSize) * 10) / 10)}
-                      className="w-6 h-6 flex items-center justify-center bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold cursor-pointer transition-colors"
+                      className="w-7 h-7 flex items-center justify-center bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-lg font-bold cursor-pointer transition-colors"
                     >
-                      <Plus className="w-3 h-3" />
+                      <Plus className="w-3.5 h-3.5" />
                     </button>
                   </div>
 
-                  {/* Spot Range Slider */}
                   <input
                     type="range"
                     min={Math.round(spotPrice * (1 - rangePct * 0.01))}
                     max={Math.round(spotPrice * (1 + rangePct * 0.01))}
-                    step={stepSize / 2}
+                    step={Math.max(1, stepSize / 2)}
                     value={activeTargetSpot}
                     onChange={(e) => setTargetSpot(Number(e.target.value))}
-                    className="w-full accent-indigo-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer mt-0.5"
+                    className="w-full accent-indigo-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer"
                   />
                 </div>
 
                 {/* 2. Target Date */}
-                <div className="flex flex-col gap-1 p-2 bg-white rounded-lg border border-slate-200/80 shadow-2xs">
+                <div className="flex flex-col gap-1.5 p-2.5 bg-slate-50/80 rounded-xl border border-slate-200/80">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider">
                       Target Date
                     </span>
-                    <span className="text-[9px] font-extrabold font-mono px-1 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 tabular-nums">
                       {targetDte} DTE
                     </span>
                   </div>
-
-                  <div className="flex items-center gap-1.5 mt-0.5">
+                  <div className="flex items-center gap-1.5">
                     <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <input
                       type="date"
-                      min={toIsoDate(new Date())}
-                      max={toIsoDate(expiryDate)}
+                      min={todayIso}
+                      max={maxDateIso}
                       value={targetDate}
                       onChange={(e) => setTargetDate(e.target.value)}
-                      className="w-full py-0.5 px-1.5 font-mono font-bold text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded focus:bg-white focus:outline-hidden focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                      className="w-full py-1 px-2 font-bold text-xs text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-1 focus:ring-indigo-500 cursor-pointer"
                     />
                   </div>
-
-                  <div className="flex items-center justify-between text-[8.5px] text-slate-400 font-mono mt-0.5">
+                  <div className="flex items-center justify-between text-[9px] text-slate-500">
                     <span>Today: {formatDisplayDate(new Date())}</span>
                     <span>Exp: {formatDisplayDate(expiryDate)}</span>
                   </div>
                 </div>
 
                 {/* 3. Target Time */}
-                <div className="flex flex-col gap-1 p-2 bg-white rounded-lg border border-slate-200/80 shadow-2xs">
+                <div className="flex flex-col gap-1.5 p-2.5 bg-slate-50/80 rounded-xl border border-slate-200/80">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider">
                       Target Time
                     </span>
-                    <span className="text-[9px] font-bold font-mono px-1 py-0.2 rounded bg-slate-100 text-slate-700">
-                      {targetTime <= '12:00' ? `${targetTime} AM` : `${String(Number(targetTime.split(':')[0]) - 12).padStart(2, '0')}:${targetTime.split(':')[1]} PM`}
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700 tabular-nums">
+                      {targetTime}
                     </span>
                   </div>
-
-                  <div className="flex items-center gap-1.5 mt-0.5">
+                  <div className="flex items-center gap-1.5">
                     <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <input
                       type="time"
@@ -1549,21 +1660,19 @@ export default function PayoffAnalyzer({
                       max="15:30"
                       value={targetTime}
                       onChange={(e) => setTargetTime(e.target.value)}
-                      className="w-full py-0.5 px-1.5 font-mono font-bold text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded focus:bg-white focus:outline-hidden focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                      className="w-full py-1 px-2 font-bold text-xs text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-1 focus:ring-indigo-500 cursor-pointer"
                     />
                   </div>
-
-                  {/* Quick Time Presets */}
-                  <div className="flex items-center justify-between gap-1 mt-0.5">
+                  <div className="flex items-center gap-1">
                     {['09:15', '11:30', '13:30', '15:30'].map((preset) => (
                       <button
                         key={preset}
                         type="button"
                         onClick={() => setTargetTime(preset)}
-                        className={`flex-1 py-0.5 text-[8.5px] font-mono rounded border transition-colors ${
+                        className={`flex-1 py-0.5 text-[9.5px] rounded border cursor-pointer transition-colors tabular-nums ${
                           targetTime === preset
                             ? 'bg-indigo-600 text-white font-bold border-indigo-600'
-                            : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border-slate-200'
+                            : 'bg-white text-slate-600 hover:bg-slate-100 border-slate-200'
                         }`}
                       >
                         {preset}
@@ -1573,26 +1682,23 @@ export default function PayoffAnalyzer({
                 </div>
 
                 {/* 4. IV Shift Slider */}
-                <div className="flex flex-col gap-1 p-2 bg-white rounded-lg border border-slate-200/80 shadow-2xs">
+                <div className="flex flex-col gap-1.5 p-2.5 bg-slate-50/80 rounded-xl border border-slate-200/80">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider">
                       IV Shift (Vol)
                     </span>
-                    <div className="flex items-center gap-1 font-mono">
-                      <span className={`text-[9px] font-black px-1 py-0.2 rounded ${
-                        ivAdjustment > 0
-                          ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                          : ivAdjustment < 0
-                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                            : 'bg-slate-100 text-slate-600'
-                      }`}>
-                        {ivAdjustment >= 0 ? '+' : ''}{ivAdjustment.toFixed(1)}%
-                      </span>
-                    </div>
+                    <span className={`text-[10px] font-black px-1.5 py-0.5 rounded tabular-nums ${
+                      ivAdjustment > 0
+                        ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                        : ivAdjustment < 0
+                          ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                          : 'bg-white text-slate-600 border border-slate-200'
+                    }`}>
+                      {ivAdjustment >= 0 ? '+' : ''}{ivAdjustment.toFixed(1)}%
+                    </span>
                   </div>
-
-                  <div className="flex items-center gap-1.5 mt-0.5">
-                    <span className="text-[8px] font-mono text-slate-400">-10%</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[9px] text-slate-400">-10%</span>
                     <input
                       type="range"
                       min={-10}
@@ -1602,10 +1708,9 @@ export default function PayoffAnalyzer({
                       onChange={(e) => setIvAdjustment(Number(e.target.value))}
                       className="w-full accent-purple-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer"
                     />
-                    <span className="text-[8px] font-mono text-slate-400">+10%</span>
+                    <span className="text-[9px] text-slate-400">+10%</span>
                   </div>
-
-                  <div className="flex items-center justify-between text-[8.5px] mt-0.5">
+                  <div className="flex items-center justify-between text-[9.5px]">
                     <button
                       type="button"
                       onClick={() => setIvAdjustment(0)}
@@ -1613,24 +1718,24 @@ export default function PayoffAnalyzer({
                     >
                       Reset IV
                     </button>
-                    <span className="text-slate-400 font-mono">
-                      {ivAdjustment > 0 ? 'Expansion' : ivAdjustment < 0 ? 'Crush' : 'Neutral'}
+                    <span className="text-slate-500">
+                      {ivAdjustment > 0 ? 'IV Expansion' : ivAdjustment < 0 ? 'IV Crush' : 'Neutral'}
                     </span>
                   </div>
                 </div>
               </div>
 
-              {/* 5. Projected P&L Result Card */}
-              <div className="p-2.5 bg-indigo-50/90 border border-indigo-200/80 rounded-lg shadow-2xs">
-                <div className="text-[9px] font-extrabold uppercase tracking-wider text-slate-500 mb-0.5">
+              {/* 5. Projected Payoff Summary Card */}
+              <div className="p-3 bg-indigo-50/90 border border-indigo-200 rounded-xl">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700 mb-0.5">
                   Projected Payoff
                 </div>
-                <div className={`text-base font-black font-mono tabular-nums leading-tight ${
+                <div className={`text-lg font-black tabular-nums leading-tight ${
                   projectedPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'
                 }`}>
                   {projectedPnl >= 0 ? '+' : '-'}₹{formatCurrency(projectedPnl)}
                 </div>
-                <div className="mt-1 pt-1 border-t border-indigo-100/90 flex flex-col gap-0.5 text-[9px] font-mono text-slate-600">
+                <div className="mt-1.5 pt-1.5 border-t border-indigo-200/80 flex flex-col gap-1 text-[10px] text-slate-600 tabular-nums">
                   <div className="flex justify-between">
                     <span>Live Net MTM:</span>
                     <strong className={currentLiveMtm >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
@@ -1639,15 +1744,15 @@ export default function PayoffAnalyzer({
                   </div>
                   <div className="flex justify-between">
                     <span>Diff vs Live:</span>
-                    <span className="text-slate-700 font-semibold">
-                      {projectedPnl - currentLiveMtm >= 0 ? '+' : ''}₹{formatCurrency(projectedPnl - currentLiveMtm)}
-                    </span>
+                    <strong className={projectedPnl - currentLiveMtm >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                      {projectedPnl - currentLiveMtm >= 0 ? '+' : '-'}₹{formatCurrency(projectedPnl - currentLiveMtm)}
+                    </strong>
                   </div>
                   <div className="flex justify-between">
                     <span>At Final Expiry:</span>
-                    <span className="text-slate-700 font-semibold">
-                      ₹{formatCurrency(calculateExpiryPnl(activeTargetSpot))}
-                    </span>
+                    <strong className={calculateExpiryPnl(activeTargetSpot) >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                      {calculateExpiryPnl(activeTargetSpot) >= 0 ? '+' : '-'}₹{formatCurrency(calculateExpiryPnl(activeTargetSpot))}
+                    </strong>
                   </div>
                 </div>
               </div>
@@ -1655,32 +1760,33 @@ export default function PayoffAnalyzer({
           </div>
         )}
 
-        {/* PAYOFF TABLE SECTION */}
+        {/* PAYOFF MATRIX TABLE SECTION */}
         {(viewMode === 'table' || viewMode === 'both') && (
-          <div className="flex flex-col bg-slate-50/50 border border-slate-200 rounded-xl p-2.5">
-            <div className="flex items-center justify-between mb-1.5">
-              <div className="flex items-center gap-1.5">
-                <TableIcon className="w-3.5 h-3.5 text-indigo-600" />
-                <span className="font-bold text-xs text-slate-900 uppercase tracking-wider">
+          <div className={`flex flex-col bg-white border border-slate-200 rounded-xl p-3 shadow-xs ${
+            viewMode === 'table' ? 'flex-1 min-h-0' : 'shrink-0'
+          }`}>
+            <div className="shrink-0 flex items-center justify-between mb-2">
+              <div className="flex items-center gap-2">
+                <TableIcon className="w-4 h-4 text-indigo-600" />
+                <span className="font-extrabold text-xs text-slate-900 uppercase tracking-wider">
                   Payoff Matrix Table
                 </span>
-                <span className="text-[10px] text-slate-500">
-                  (Underlying Price vs Expiry PnL)
+                <span className="text-[11px] text-slate-500">
+                  (Underlying Spot vs Expiry &amp; Target P&amp;L)
                 </span>
               </div>
 
-              {/* Step Interval Selector */}
               <div className="flex items-center gap-1 text-[10px]">
-                <span className="text-slate-500 font-semibold">Step:</span>
+                <span className="text-slate-500 font-semibold mr-1">Step:</span>
                 {[50, 100, 200, 500].map((step) => (
                   <button
                     key={step}
                     type="button"
                     onClick={() => setTableStep(step)}
-                    className={`px-1.5 py-0.5 rounded font-mono font-bold cursor-pointer transition-colors ${
+                    className={`px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors ${
                       tableStep === step
                         ? 'bg-indigo-600 text-white'
-                        : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                        : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
                     }`}
                   >
                     {step}
@@ -1689,75 +1795,68 @@ export default function PayoffAnalyzer({
               </div>
             </div>
 
-            {/* Scrollable Payoff Matrix Table */}
-            <div className="overflow-x-auto max-h-[260px] overflow-y-auto border border-slate-200 rounded-lg bg-white">
+            <div className={`overflow-x-auto overflow-y-auto border border-slate-200 rounded-lg bg-white select-text ${
+              viewMode === 'table' ? 'flex-1 min-h-0' : 'max-h-[280px]'
+            }`}>
               <table className="w-full text-center border-collapse text-xs">
                 <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[10px]">
                   <tr>
-                    <th className="py-1.5 px-3 text-left">Underlying Spot</th>
-                    <th className="py-1.5 px-2">Change (Pts / %)</th>
-                    <th className="py-1.5 px-3 text-right">Expiry PnL (₹)</th>
-                    <th className="py-1.5 px-3 text-right">Target PnL (₹)</th>
-                    <th className="py-1.5 px-2 text-center">Status</th>
+                    <th className="py-2 px-3 text-left">Underlying Spot</th>
+                    <th className="py-2 px-2">Change (Pts / %)</th>
+                    <th className="py-2 px-3 text-right">Expiry PnL (₹)</th>
+                    <th className="py-2 px-3 text-right">Target PnL (₹)</th>
+                    <th className="py-2 px-2 text-center">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 font-mono">
+                <tbody className="divide-y divide-slate-100 tabular-nums">
                   {tableRows.map((r, i) => {
                     const isPositive = r.expiryPnl >= 0;
+                    const isTargetPositive = r.targetPnl >= 0;
                     return (
                       <tr
                         key={i}
                         className={`transition-colors ${
                           r.isSpot
-                            ? 'bg-blue-50/80 font-extrabold border-y border-blue-300'
+                            ? 'bg-blue-50/90 font-extrabold border-y border-blue-300'
                             : r.isBE
-                              ? 'bg-purple-50/80 font-bold border-y border-purple-300'
+                              ? 'bg-purple-50/90 font-bold border-y border-purple-300'
                               : 'hover:bg-slate-50'
                         }`}
                       >
-                        {/* 1. Underlying Price + Marker Badges */}
-                        <td className="py-1 px-3 text-left">
-                          <div className="flex items-center gap-1.5">
+                        <td className="py-1.5 px-3 text-left">
+                          <div className="flex items-center gap-2">
                             <span className={r.isSpot ? 'text-blue-800 font-extrabold' : r.isBE ? 'text-purple-800 font-bold' : 'text-slate-800'}>
                               ₹{formatCurrency(r.price)}
                             </span>
                             {r.isSpot && (
-                              <span className="px-1.5 py-0.2 text-[8px] font-extrabold bg-blue-600 text-white rounded">
+                              <span className="px-1.5 py-0.5 text-[8px] font-extrabold bg-blue-600 text-white rounded">
                                 CURRENT SPOT
                               </span>
                             )}
                             {r.isBE && (
-                              <span className="px-1.5 py-0.2 text-[8px] font-extrabold bg-purple-600 text-white rounded">
+                              <span className="px-1.5 py-0.5 text-[8px] font-extrabold bg-purple-600 text-white rounded">
                                 BREAKEVEN
                               </span>
                             )}
                           </div>
                         </td>
-
-                        {/* 2. Change Pts & % */}
-                        <td className="py-1 px-2 tabular-nums">
+                        <td className="py-1.5 px-2">
                           <span className={r.changePts >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'}>
                             {r.changePts >= 0 ? '+' : ''}{r.changePts.toFixed(1)} ({r.changePct.toFixed(2)}%)
                           </span>
                         </td>
-
-                        {/* 3. Expiry PnL */}
-                        <td className={`py-1 px-3 text-right font-extrabold tabular-nums ${
+                        <td className={`py-1.5 px-3 text-right font-extrabold ${
                           isPositive ? 'text-emerald-700' : 'text-rose-700'
                         }`}>
                           {isPositive ? '+' : '-'}₹{formatCurrency(r.expiryPnl)}
                         </td>
-
-                        {/* 4. Target PnL */}
-                        <td className={`py-1 px-3 text-right font-bold tabular-nums ${
-                          (r.targetPnl ?? r.todayPnl) >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                        <td className={`py-1.5 px-3 text-right font-bold ${
+                          isTargetPositive ? 'text-emerald-600' : 'text-rose-600'
                         }`}>
-                          {(r.targetPnl ?? r.todayPnl) >= 0 ? '+' : '-'}₹{formatCurrency(r.targetPnl ?? r.todayPnl)}
+                          {isTargetPositive ? '+' : '-'}₹{formatCurrency(r.targetPnl)}
                         </td>
-
-                        {/* 5. Status Pill */}
-                        <td className="py-1 px-2 text-center">
-                          <span className={`px-2 py-0.2 text-[9px] font-bold rounded ${
+                        <td className="py-1.5 px-2 text-center">
+                          <span className={`px-2 py-0.5 text-[9px] font-bold rounded ${
                             r.status === 'PROFIT'
                               ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
                               : r.status === 'LOSS'
@@ -1777,34 +1876,46 @@ export default function PayoffAnalyzer({
         )}
       </div>
 
-      {/* Leg Contributions Breakdown Footer */}
-      <div className="px-4 py-1.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between text-[11px] text-slate-500">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-slate-700">Open Legs in Strategy ({parsedLegs.length}):</span>
-          <div className="flex flex-wrap gap-1.5">
-            {parsedLegs.map((leg) => (
-              <span
-                key={leg.id}
-                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[9px] shadow-2xs"
-              >
-                <strong className={leg.isShort ? 'text-rose-700' : 'text-emerald-700'}>
-                  {leg.isShort ? 'SELL' : 'BUY'}
-                </strong>{' '}
-                {leg.strike} {leg.optType} ({Math.abs(leg.signedQty)} Qty @ ₹{formatCurrency(leg.avgPrice)})
-              </span>
-            ))}
-          </div>
+      {/* 4. Open Legs Breakdown Footer */}
+      <div className="shrink-0 px-4 py-2 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-bold text-slate-700">Open Legs ({parsedLegs.length}):</span>
+          {parsedLegs.length === 0 ? (
+            <span className="text-slate-400 italic">None</span>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {parsedLegs.map((leg) => (
+                <span
+                  key={leg.id}
+                  className="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-[10px] tabular-nums flex items-center gap-1"
+                >
+                  <strong className={leg.isShort ? 'text-rose-700' : 'text-emerald-700'}>
+                    {leg.isShort ? 'SELL' : 'BUY'}
+                  </strong>
+                  <span className="font-bold text-slate-800">
+                    {leg.optType === 'FUT' ? 'FUT' : `${leg.strike} ${leg.optType}`}
+                  </span>
+                  <span className="text-slate-500">
+                    ({leg.absQty} Qty @ ₹{formatCurrency(leg.avgPrice)} • LTP ₹{formatCurrency(leg.ltp)}
+                    {leg.optType !== 'FUT' ? ` • IV ${(leg.iv * 100).toFixed(1)}%` : ''})
+                  </span>
+                  <strong className={leg.currentPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                    {leg.currentPnl >= 0 ? '+' : '-'}₹{formatCurrency(leg.currentPnl, 0)}
+                  </strong>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div className="text-[10px] text-slate-400 font-mono">
-          Model: Exact Expiry Payoff + Black-Scholes (Dynamic Target Date/Time & IV Shift)
+        <div className="text-[10px] text-slate-400">
+          Black-Scholes Calibrated Live IV + Exact Expiry Payoff
         </div>
       </div>
     </div>
   );
 }
 
-// Icon helper
 function LineChartIcon(props) {
   return (
     <svg

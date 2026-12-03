@@ -10,6 +10,7 @@ import GreeksHedgeView from './components/GreeksHedgeView';
 import SupertrendApexView from './components/SupertrendApexView';
 import NiftyMartingaleView from './components/NiftyMartingaleView';
 import MtmChartModal from './components/MtmChartModal';
+import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
 import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight } from 'lucide-react';
 import { calculatePortfolioGreeks, playAlertChime, sendDesktopNotification } from './utils/greeksHelper';
@@ -68,6 +69,7 @@ export default function App() {
   const [marginData, setMarginData] = useState({ net_margin_available: 2740220.28, margin_utilized: 7259779.72 });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isMtmChartOpen, setIsMtmChartOpen] = useState(false);
+  const [isPayoffOpen, setIsPayoffOpen] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [latestMtmSnapshot, setLatestMtmSnapshot] = useState(null);
   const [toast, setToast] = useState(null);
@@ -1958,7 +1960,24 @@ export default function App() {
         globalSlPct={globalSlPct}
         onSetGlobalTargetSL={handleSetGlobalTargetSL}
         onOpenMtmChart={() => setIsMtmChartOpen(true)}
+        onOpenPayoff={() => setIsPayoffOpen(true)}
       />
+
+      {/* Full-Screen Payoff Graph & Breakeven Analytics Overlay */}
+      {isPayoffOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col overflow-hidden">
+          <PayoffAnalyzer
+            positions={positions}
+            realizedPnl={mtm?.realized_pnl || 0}
+            totalMtm={mtm?.total_pnl}
+            niftyOverview={niftyOverview}
+            sensexOverview={sensexOverview}
+            activeInstrument={activeInstrument}
+            isPaperMode={isPaperMode}
+            onClose={() => setIsPayoffOpen(false)}
+          />
+        </div>
+      )}
 
       {/* Real-Time Intraday MTM Line Chart Modal */}
       <MtmChartModal
