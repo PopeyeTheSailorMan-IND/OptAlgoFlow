@@ -234,10 +234,12 @@ class FeedDiagnosticsMonitor:
             ages = [a for a in (elapsed_since_tick, elapsed_since_rest) if a is not None]
             effective_age = min(ages) if ages else None
 
-            if market_open is False:
-                feed_mode = "MARKET_CLOSED"
-            elif self.connection_status == "CONNECTED" and not is_quiet and self.total_ticks > 0:
+            # If authentic WS ticks are actively arriving (e.g. pre-open 09:00-09:15 or live session),
+            # never mask an active live stream as MARKET_CLOSED.
+            if self.connection_status == "CONNECTED" and not is_quiet and self.total_ticks > 0:
                 feed_mode = "WS_LIVE"
+            elif market_open is False:
+                feed_mode = "MARKET_CLOSED"
             elif elapsed_since_rest is not None and elapsed_since_rest <= 12.0:
                 feed_mode = "REST_SYNC"
             elif is_stalled:

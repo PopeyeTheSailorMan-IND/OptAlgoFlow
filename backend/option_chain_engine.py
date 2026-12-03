@@ -222,7 +222,8 @@ class OptionChainEngine:
             row = self.chain_cache.get(inst, {}).get(stk)
             if row:
                 sym = row.ce_symbol if opt == "CE" else row.pe_symbol
-                self.extra_position_lookup[(inst, stk, opt)] = sym
+                if self.fetched_strike_range > 0:
+                    self.extra_position_lookup[(inst, stk, opt)] = sym
                 return sym
             cached = self.extra_position_lookup.get((inst, stk, opt))
             if cached:
@@ -256,7 +257,9 @@ class OptionChainEngine:
                                 sym = f"{base_exch}{weekly_code}{stk}{opt}"
                         else:
                             sym = f"{prefix}{stk}{opt}"
-                        self.extra_position_lookup[(inst, stk, opt)] = sym
+                        # Never cache placeholder symbols generated before FYERS option chain syncs
+                        if self.fetched_strike_range > 0:
+                            self.extra_position_lookup[(inst, stk, opt)] = sym
                         return sym
                     break
         return None

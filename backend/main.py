@@ -268,6 +268,7 @@ async def background_xts_sync():
     """Synchronizes XTS balance and positions every 3 seconds independently of tick streaming."""
     import time
     last_login_retry = 0.0
+    last_pos_syms: set = set()
     while True:
         try:
             if xts_client.is_connected:
@@ -276,6 +277,19 @@ async def background_xts_sync():
                     xts_client.get_positions(force=True),
                     return_exceptions=True,
                 )
+                cur_syms = {
+                    str(p.get("TradingSymbol", ""))
+                    for p in (xts_client.cached_positions or [])
+                    if int(float(p.get("Quantity", p.get("OpenPositionQuantity", 0)) or 0)) != 0
+                }
+                if cur_syms != last_pos_syms:
+                    last_pos_syms = cur_syms
+                    if cur_syms:
+                        pos_fyers = await asyncio.to_thread(fyers_ws_manager._collect_position_fyers_symbols)
+                        if pos_fyers and fyers_client_wrapper.is_connected:
+                            await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_fyers)
+                        if pos_fyers:
+                            await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
             elif xts_client.app_key and xts_client.secret_key and (time.time() - last_login_retry) >= 20.0:
                 last_login_retry = time.time()
                 res = await xts_client.login()
@@ -534,6 +548,9 @@ async def background_tick_stream():
                         "is_connected": feed_health.get("is_connected"),
                         "is_quiet": feed_health.get("is_quiet"),
                         "is_stalled": feed_health.get("is_stalled"),
+                        "total_ticks_received": feed_health.get("total_ticks_received"),
+                        "last_tick_iso": feed_health.get("last_tick_iso"),
+                        "last_tick_epoch": feed_health.get("last_tick_epoch"),
                         "seconds_since_last_tick": feed_health.get("seconds_since_last_tick"),
                         "last_rest_sync_seconds_ago": feed_health.get("last_rest_sync_seconds_ago"),
                         "seconds_since_last_update": feed_health.get("seconds_since_last_update"),

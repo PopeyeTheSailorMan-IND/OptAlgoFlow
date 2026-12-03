@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ChevronUp,
   ChevronDown,
@@ -19,6 +19,19 @@ import {
   Activity
 } from 'lucide-react';
 import PayoffAnalyzer from './PayoffAnalyzer';
+
+const parsePositionStrike = (pos) => {
+  if (pos?.strike && !isNaN(Number(pos.strike))) return Number(pos.strike);
+  const sym = String(pos?.symbol || '').trim().toUpperCase();
+  const xtsMatch = sym.match(/(?:CE|PE)\s+(\d{4,6})/i);
+  if (xtsMatch) return parseInt(xtsMatch[1], 10);
+  const stripped = sym.replace(/^(?:NSE:|BSE:)?(?:NIFTY|SENSEX)\d{2}(?:[A-Z]{3}|[1-9OND]\d{2})/, '');
+  const fyersMatch = stripped.match(/(\d{4,6})\s*(?:CE|PE)/i) || sym.match(/(\d{4,6})\s*(?:CE|PE)/i);
+  if (fyersMatch) return parseInt(fyersMatch[1], 10);
+  const nums = (stripped || sym).match(/\d{4,5}/g) || [];
+  const nonYear = nums.filter((n) => !['2024', '2025', '2026', '2027', '2028'].includes(n));
+  return nonYear.length ? parseInt(nonYear[nonYear.length - 1], 10) : 0;
+};
 
 export default function PositionDrawer({
   positions = [],
@@ -88,7 +101,19 @@ export default function PositionDrawer({
   // Strategy Isolation counts & filtered positions
   const rangeflowCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'RANGEFLOW').length;
   const straddleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRADDLE').length;
+  const vwapCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'VWAP').length;
+  const apexCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'APEX').length;
+  const martingaleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'MARTINGALE').length;
   const manualCount = positions.filter((p) => !(p.strategy_tag) || (p.strategy_tag || '').toUpperCase() === 'MANUAL').length;
+
+  useEffect(() => {
+    if (selectedStrategy !== 'ALL' && positions.length > 0) {
+      const hasMatch = positions.some((p) => (p.strategy_tag || 'MANUAL').toUpperCase() === selectedStrategy);
+      if (!hasMatch) {
+        setSelectedStrategy('ALL');
+      }
+    }
+  }, [positions, selectedStrategy]);
 
   const filteredPositions = positions.filter((p) => {
     if (selectedStrategy === 'ALL') return true;
@@ -103,15 +128,6 @@ export default function PositionDrawer({
   // 2. In SHORT: CEs (Biggest Strike first -> descending), then PEs (Biggest Strike first -> descending)
   // 3. In LONG: CEs (Biggest Strike first -> descending), then PEs (Biggest Strike first -> descending)
   const sortedPositions = React.useMemo(() => {
-    const parseStrike = (p) => {
-      if (p.strike && !isNaN(Number(p.strike))) return Number(p.strike);
-      const m =
-        p.symbol?.match(/(?:CE|PE)\s+(\d+)/i) ||
-        p.symbol?.match(/(\d+)\s*(?:CE|PE)/i) ||
-        p.symbol?.match(/(\d{4,5})/);
-      return m ? parseInt(m[1], 10) : 0;
-    };
-
     const getOptType = (p) => {
       return (p.option_type || (p.symbol?.toUpperCase().includes('CE') ? 'CE' : 'PE')).toUpperCase();
     };
@@ -133,8 +149,8 @@ export default function PositionDrawer({
       }
 
       // 3. Biggest strike first -> descending order (e.g. 25750, 25700, 25550)
-      const strikeA = parseStrike(a);
-      const strikeB = parseStrike(b);
+      const strikeA = parsePositionStrike(a);
+      const strikeB = parsePositionStrike(b);
       return strikeB - strikeA;
     });
   }, [filteredPositions]);
@@ -146,19 +162,21 @@ export default function PositionDrawer({
     const atm = overview?.atm_strike || (inst === 'SENSEX' ? 83900 : 25800);
     const step = inst === 'SENSEX' ? 100 : 50;
 
-    // Parse strike
-    let strike = pos.strike;
-    if (!strike) {
-      const m =
-        pos.symbol.match(/(?:CE|PE)\s+(\d+)/i) ||
-        pos.symbol.match(/(\d+)\s*(?:CE|PE)/i) ||
-        pos.symbol.match(/(\d{4,5})/);
-      if (m) strike = parseInt(m[1], 10);
-    }
+    let strike = parsePositionStrike(pos);
     if (!strike) strike = atm;
 
     const optType = pos.option_type || (pos.symbol.toUpperCase().includes('CE') ? 'CE' : 'PE');
     const cacheList = strikesCache && strikesCache[inst] ? strikesCache[inst] : [];
+
+    // Derive exact FYERS prefix (including expiry code) from cached strikes when available
+    let fyersPrefix = inst === 'SENSEX' ? 'BSE:SENSEX' : 'NSE:NIFTY';
+    if (cacheList.length > 0) {
+      const sample = cacheList.find((r) => r.ce_symbol && r.strike);
+      if (sample) {
+        const idx = sample.ce_symbol.indexOf(`${sample.strike}CE`);
+        if (idx > 0) fyersPrefix = sample.ce_symbol.slice(0, idx);
+      }
+    }
 
     const closerStrikes = [];
     const awayStrikes = [];
@@ -193,8 +211,7 @@ export default function PositionDrawer({
       offsets.forEach((off) => {
         const s = strike + off * step;
         const estLtp = Math.max(1.5, Math.round((pos.ltp * (1 + off * 0.25)) * 100) / 100);
-        const prefix = inst === 'SENSEX' ? 'BSE:SENSEX' : 'NSE:NIFTY';
-        const sym = `${prefix}${s}${optType}`;
+        const sym = `${fyersPrefix}${s}${optType}`;
         closerStrikes.push({ strike: s, ltp: estLtp, symbol: sym, optType });
       });
     }
@@ -204,8 +221,7 @@ export default function PositionDrawer({
       offsets.forEach((off) => {
         const s = strike + off * step;
         const estLtp = Math.max(1.0, Math.round((pos.ltp * (1 - Math.abs(off) * 0.18)) * 100) / 100);
-        const prefix = inst === 'SENSEX' ? 'BSE:SENSEX' : 'NSE:NIFTY';
-        const sym = `${prefix}${s}${optType}`;
+        const sym = `${fyersPrefix}${s}${optType}`;
         awayStrikes.push({ strike: s, ltp: estLtp, symbol: sym, optType });
       });
     }
@@ -619,6 +635,45 @@ export default function PositionDrawer({
                       }`}
                     >
                       RangeFlow ({rangeflowCount})
+                    </button>
+                  )}
+                  {vwapCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStrategy('VWAP')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        selectedStrategy === 'VWAP'
+                          ? 'bg-indigo-600 text-white shadow-2xs'
+                          : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
+                      }`}
+                    >
+                      VWAP ({vwapCount})
+                    </button>
+                  )}
+                  {apexCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStrategy('APEX')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        selectedStrategy === 'APEX'
+                          ? 'bg-sky-600 text-white shadow-2xs'
+                          : 'bg-white text-sky-800 hover:bg-sky-50 border border-sky-300'
+                      }`}
+                    >
+                      Apex ({apexCount})
+                    </button>
+                  )}
+                  {martingaleCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStrategy('MARTINGALE')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        selectedStrategy === 'MARTINGALE'
+                          ? 'bg-amber-600 text-white shadow-2xs'
+                          : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
+                      }`}
+                    >
+                      Martingale ({martingaleCount})
                     </button>
                   )}
                   {manualCount > 0 && (

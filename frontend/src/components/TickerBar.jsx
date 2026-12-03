@@ -7,10 +7,15 @@ export default function TickerBar({
   activeInstrument,
   selectedExpiry,
   setSelectedExpiry,
-  onOpenMtmChart
+  onOpenMtmChart,
+  feedHealth
 }) {
   const current = activeInstrument === 'NIFTY' ? niftyData : sensexData;
   const isPositive = (current?.spot_change || 0) >= 0;
+  const isWsStreaming =
+    feedHealth?.feed_mode === 'WS_LIVE' ||
+    (feedHealth?.is_connected && typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5);
+  const showClosedBadge = Boolean(current?.is_market_closed) && !isWsStreaming;
 
   return (
     <div className="glass-card mx-4 mt-2 mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-4 text-xs">
@@ -75,15 +80,15 @@ export default function TickerBar({
         </div>
 
         {/* Market Status Badge */}
-        {current?.is_market_closed ? (
+        {showClosedBadge ? (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 text-[10px] font-bold">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-            Market Closed (Last Saved LTP)
+            Market Closed{current?.last_saved_time ? ` (${current.last_saved_time})` : ' (Last Saved LTP)'}
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            Market Live
+            {current?.is_market_closed && isWsStreaming ? 'Pre-Open Live' : 'Market Live'}
           </span>
         )}
 

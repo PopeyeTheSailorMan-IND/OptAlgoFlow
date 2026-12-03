@@ -32,6 +32,9 @@ class XTSInteractiveClient:
         self._last_positions_time: float = 0.0
         self._balance_lock = asyncio.Lock()
         self._positions_lock = asyncio.Lock()
+        self._login_lock = asyncio.Lock()
+        self._last_login_success_at: float = 0.0
+        self._is_dealer_account: Optional[bool] = None
         self._order_lock = asyncio.Lock()
         self._last_order_time: float = 0.0
         self._min_order_interval: float = 0.12  # Minimum 120ms spacing (~8 req/s max) to strictly prevent HTTP 429
@@ -59,45 +62,58 @@ class XTSInteractiveClient:
         return headers
 
     async def login(self) -> Dict:
-        """Authenticates with XTS Interactive API."""
-        url = self._get_interactive_url("user/session")
-        payload = {
-            "appKey": self.app_key,
-            "secretKey": self.secret_key,
-            "source": self.source
-        }
-        headers = {"Content-Type": "application/json"}
+        """Authenticates with XTS Interactive API (serialized to prevent concurrent login races)."""
+        async with self._login_lock:
+            if self.is_connected and self.token and (time.time() - self._last_login_success_at) < 2.0:
+                return {
+                    "success": True,
+                    "token": self.token,
+                    "user_id": self.session_data.get("userID", ""),
+                    "client_codes": self.session_data.get("clientCodes", []),
+                    "message": "XTS Already Connected"
+                }
 
-        try:
-            client = self._get_client()
-            res = await client.post(url, json=payload, headers=headers)
-            data = res.json()
-            
-            if data.get("type") == "success" or res.status_code == 200:
-                token = data.get("result", {}).get("token")
-                if token:
-                    self.token = token
-                    self.is_connected = True
-                    self.session_data = data.get("result", {})
-                    user_id = self.session_data.get("userID", "")
-                    client_codes = self.session_data.get("clientCodes", [])
-                    print(f"[XTS] Connected! UserID: {user_id}, ClientCodes: {client_codes}")
-                    
-                    # Immediately fetch live balance & positions on login
-                    await self.get_balance(force=True)
-                    await self.get_positions(force=True)
-                    
-                    return {
-                        "success": True,
-                        "token": token,
-                        "user_id": user_id,
-                        "client_codes": client_codes,
-                        "message": "XTS Connected Successfully"
-                    }
-            
-            return {"success": False, "message": data.get("description", "Failed to login to XTS")}
-        except Exception as e:
-            return {"success": False, "message": f"XTS connection error: {str(e)}"}
+            url = self._get_interactive_url("user/session")
+            payload = {
+                "appKey": self.app_key,
+                "secretKey": self.secret_key,
+                "source": self.source
+            }
+            headers = {"Content-Type": "application/json"}
+
+            try:
+                client = self._get_client()
+                res = await client.post(url, json=payload, headers=headers)
+                data = res.json()
+                
+                if data.get("type") == "success" or res.status_code == 200:
+                    token = data.get("result", {}).get("token")
+                    if token:
+                        self.token = token
+                        self.is_connected = True
+                        self._last_login_success_at = time.time()
+                        self.session_data = data.get("result", {})
+                        user_id = self.session_data.get("userID", "")
+                        client_codes = self.session_data.get("clientCodes", [])
+                        if self.session_data.get("isInvestorClient") is False or str(self.client_id).upper().startswith("PRO"):
+                            self._is_dealer_account = True
+                        print(f"[XTS] Connected! UserID: {user_id}, ClientCodes: {client_codes}")
+                        
+                        # Immediately fetch live balance & positions on login
+                        await self.get_balance(force=True)
+                        await self.get_positions(force=True)
+                        
+                        return {
+                            "success": True,
+                            "token": token,
+                            "user_id": user_id,
+                            "client_codes": client_codes,
+                            "message": "XTS Connected Successfully"
+                        }
+                
+                return {"success": False, "message": data.get("description", "Failed to login to XTS")}
+            except Exception as e:
+                return {"success": False, "message": f"XTS connection error: {str(e)}"}
 
     async def place_order(
         self,
@@ -214,6 +230,7 @@ class XTSInteractiveClient:
                 )
 
             # 1. Try dealer positions endpoint first (for dealer/admin users like SB01)
+            dealer_failed_transiently = False
             dealer_url = self._get_interactive_url("portfolio/dealerpositions?dayOrNet=NetWise")
             try:
                 res = await client.get(dealer_url, headers=self._get_headers())
@@ -227,20 +244,33 @@ class XTSInteractiveClient:
                         data = res.json()
 
                 if data.get("type") == "success":
+                    self._is_dealer_account = True
                     positions = data.get("result", {}).get("positionList", [])
                     if self.client_id:
-                        positions = [p for p in positions if p.get("AccountID") == self.client_id]
+                        target_cid = str(self.client_id).strip().upper()
+                        positions = [
+                            p for p in positions
+                            if not p.get("AccountID") or str(p.get("AccountID")).strip().upper() == target_cid
+                        ]
                     self.cached_positions = positions
                     self._last_positions_time = time.time()
                     return positions
                 if data.get("code") == "e-portfolio-0005":
+                    self._is_dealer_account = True
                     self.cached_positions = []
                     self._last_positions_time = time.time()
                     return []
+                dealer_failed_transiently = True
             except Exception as e:
+                dealer_failed_transiently = True
                 print(f"[XTS] Dealer positions error: {e}")
 
-            # 2. Fallback to standard client positions endpoint
+            # If this is known to be a dealer account, never fall back to client endpoint
+            # (which returns e-portfolio-0005 and would wipe valid cached_positions on transient errors).
+            if self._is_dealer_account or dealer_failed_transiently and self.cached_positions:
+                return self.cached_positions
+
+            # 2. Fallback to standard client positions endpoint (only for non-dealer accounts)
             url = self._get_interactive_url("portfolio/positions?dayOrNet=NetWise")
             try:
                 res = await client.get(url, headers=self._get_headers())
@@ -255,11 +285,13 @@ class XTSInteractiveClient:
                 
                 # Check for "Data Not Available" (which means 0 open positions)
                 if data.get("code") == "e-portfolio-0005":
-                    self.cached_positions = []
-                    self._last_positions_time = time.time()
-                    return []
+                    if not dealer_failed_transiently:
+                        self.cached_positions = []
+                        self._last_positions_time = time.time()
+                    return self.cached_positions if dealer_failed_transiently else []
                 
                 if data.get("type") == "success":
+                    self._is_dealer_account = False
                     positions = data.get("result", {}).get("positionList", [])
                     self.cached_positions = positions
                     self._last_positions_time = time.time()

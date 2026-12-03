@@ -169,6 +169,33 @@ class ExecutionEngine:
             target = ltp * (1.0 + pct)
             return round_to_tick(target, 0.05)
 
+    @staticmethod
+    def _parse_strike_and_opt(symbol: str) -> Tuple[Optional[int], str]:
+        """
+        Extracts (strike, option_type) cleanly across XTS ('SENSEX 03DEC2026 CE 84500')
+        and FYERS ('BSE:SENSEX26D0384500CE', 'NSE:NIFTY26D0825700CE') symbol formats.
+        """
+        sym = (symbol or "").strip().upper()
+        opt_type = "CE" if (" CE " in sym or sym.endswith("CE")) else ("PE" if (" PE " in sym or sym.endswith("PE")) else "FUT")
+        # 1. XTS space-separated format: 'SENSEX 03DEC2026 CE 84500'
+        m = re.search(r'(CE|PE)\s+(\d{4,6})', sym)
+        if m:
+            return int(m.group(2)), m.group(1)
+
+        # 2. Strip FYERS underlying+expiry prefix (e.g. SENSEX26D03, NIFTY26DEC) before matching strike
+        stripped = re.sub(r'^(?:NSE:|BSE:)?(?:NIFTY|SENSEX)\d{2}(?:[A-Z]{3}|[1-9OND]\d{2})', '', sym)
+        m2 = re.search(r'(\d{4,6})\s*(CE|PE)', stripped)
+        if m2:
+            return int(m2.group(1)), m2.group(2)
+
+        m3 = re.search(r'(\d{4,6})\s*(CE|PE)', sym)
+        if m3:
+            return int(m3.group(1)), m3.group(2)
+
+        all_nums = re.findall(r'(\d{4,5})', stripped or sym)
+        non_years = [int(n) for n in all_nums if n not in ("2024", "2025", "2026", "2027", "2028")]
+        return (non_years[-1] if non_years else None), opt_type
+
     def resolve_instrument(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> str:
         """
         Determines whether the instrument is SENSEX or NIFTY based on strike, symbol or name.
@@ -645,21 +672,7 @@ class ExecutionEngine:
             else: norm_tag = u_tag
         
         # Determine option type and strike
-        opt_type = "CE" if "CE" in symbol.upper() else ("PE" if "PE" in symbol.upper() else "FUT")
-        strike = None
-        m = re.search(r'(CE|PE)\s+(\d+)', symbol)
-        if m:
-            strike = int(m.group(2))
-            opt_type = m.group(1)
-        else:
-            m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
-            if m2:
-                strike = int(m2.group(1))
-                opt_type = m2.group(2)
-            else:
-                m3 = re.search(r'(\d{4,5})', symbol)
-                if m3:
-                    strike = int(m3.group(1))
+        strike, opt_type = self._parse_strike_and_opt(symbol)
         
         signed_qty = qty if action == "BUY" else -qty
         
@@ -807,16 +820,7 @@ class ExecutionEngine:
                     # Accurate live LTP: strike & option type lookup from chain cache, then XTS LastTradedPrice
                     current_ltp = 0.0
                     instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in str(p.get("ExchangeSegment", "")) else "NIFTY"
-                    opt_type = "CE" if " CE " in symbol or symbol.endswith("CE") else ("PE" if " PE " in symbol or symbol.endswith("PE") else "FUT")
-                    m = re.search(r'(CE|PE)\s+(\d+)', symbol)
-                    if m:
-                        stk = int(m.group(2))
-                        opt_type = m.group(1)
-                    else:
-                        m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
-                        stk = int(m2.group(1)) if m2 else None
-                        if m2:
-                            opt_type = m2.group(2)
+                    stk, opt_type = self._parse_strike_and_opt(symbol)
 
                     if stk:
                         try:
@@ -1296,17 +1300,7 @@ class ExecutionEngine:
                     lot_size = self.get_lot_size(instrument, symbol=symbol)
                     
                     # Extract Option Type and Strike
-                    opt_type = "CE" if " CE " in symbol or symbol.endswith("CE") else ("PE" if " PE " in symbol or symbol.endswith("PE") else "FUT")
-                    strike = None
-                    m = re.search(r'(CE|PE)\s+(\d+)', symbol)
-                    if m:
-                        strike = int(m.group(2))
-                        opt_type = m.group(1)
-                    else:
-                        m2 = re.search(r'(\d+)\s*(CE|PE)', symbol)
-                        if m2:
-                            strike = int(m2.group(1))
-                            opt_type = m2.group(2)
+                    strike, opt_type = self._parse_strike_and_opt(symbol)
 
                     # Determine open position execution average price:
                     # If long (net_qty > 0): BuyAveragePrice
@@ -1413,9 +1407,9 @@ class ExecutionEngine:
                         pass
                     if strat_tag == "MANUAL":
                         try:
-                            from sensex_vwap_engine import vwap_engine
-                            if vwap_engine and getattr(vwap_engine, "positions", None):
-                                for p_rec in vwap_engine.positions.values():
+                            from sensex_vwap_engine import sensex_vwap_engine
+                            if sensex_vwap_engine and getattr(sensex_vwap_engine, "positions", None):
+                                for p_rec in sensex_vwap_engine.positions.values():
                                     if p_rec and p_rec.get("symbol") == symbol:
                                         strat_tag = "VWAP"
                                         break
@@ -1423,22 +1417,19 @@ class ExecutionEngine:
                             pass
                     if strat_tag == "MANUAL":
                         try:
-                            from supertrend_apex_engine import apex_engine
-                            if apex_engine and getattr(apex_engine, "active_trades", None):
-                                for at in apex_engine.active_trades.values():
-                                    if at and at.get("symbol") == symbol:
-                                        strat_tag = "APEX"
-                                        break
+                            from supertrend_apex_engine import supertrend_apex_engine
+                            ap = getattr(supertrend_apex_engine, "active_position", None)
+                            if ap and ap.get("symbol") == symbol:
+                                strat_tag = "APEX"
                         except Exception:
                             pass
                     if strat_tag == "MANUAL":
                         try:
-                            from nifty_martingale_engine import martingale_engine
-                            if martingale_engine and getattr(martingale_engine, "legs", None):
-                                for leg in martingale_engine.legs:
-                                    if leg and leg.get("symbol") == symbol:
-                                        strat_tag = "MARTINGALE"
-                                        break
+                            from nifty_martingale_engine import nifty_martingale_engine
+                            for leg in (getattr(nifty_martingale_engine, "ce_leg", None), getattr(nifty_martingale_engine, "pe_leg", None)):
+                                if leg and leg.get("state") == "IN_TRADE" and symbol in (leg.get("symbol"), leg.get("hedge_symbol")):
+                                    strat_tag = "MARTINGALE"
+                                    break
                         except Exception:
                             pass
                     if strat_tag == "MANUAL" and hasattr(self, "order_logs"):
@@ -1461,8 +1452,10 @@ class ExecutionEngine:
                                     strat_tag = "APEX"
                                     break
 
+                    prod_type = p.get("ProductType", "NRML")
+                    pos_id = symbol if not any(it.symbol == symbol for it in items) else f"{symbol}_{prod_type}"
                     items.append(PositionItem(
-                        id=symbol,
+                        id=pos_id,
                         symbol=symbol,
                         instrument=instrument,
                         option_type=opt_type,
@@ -1471,11 +1464,11 @@ class ExecutionEngine:
                         qty=net_qty,
                         lots=int(net_qty / lot_size),
                         avg_price=round(avg_price, 2),
-                        bep=round(avg_price, 2),
+                        bep=round(bep_val, 2),
                         ltp=round(ltp, 2),
                         pnl=round(pnl, 2),
                         pnl_pct=pnl_pct,
-                        product_type=p.get("ProductType", "NRML"),
+                        product_type=prod_type,
                         is_paper=False,
                         strategy_tag=strat_tag,
                         target=target_val,
@@ -1509,13 +1502,14 @@ class ExecutionEngine:
                 symbol = p.get("symbol", "")
                 instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in symbol else "NIFTY"
                 lot_size = self.get_lot_size(instrument, symbol=symbol)
-                opt_type = "CE" if "CE" in symbol else ("PE" if "PE" in symbol else "FUT")
+                strike, opt_type = self._parse_strike_and_opt(symbol)
                 
                 items.append(PositionItem(
                     id=symbol,
                     symbol=symbol,
                     instrument=instrument,
                     option_type=opt_type,
+                    strike=strike,
                     action="BUY" if net_qty > 0 else "SELL",
                     qty=net_qty,
                     lots=int(net_qty / lot_size),

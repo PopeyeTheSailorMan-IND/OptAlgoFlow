@@ -34,21 +34,29 @@ export default function Header({
     return () => clearInterval(timer);
   }, []);
 
-  const { elapsedText, diffSec } = useMemo(() => {
-    if (!lastTickTime) return { elapsedText: '--', diffSec: 0 };
-    const tickMs = lastTickTime instanceof Date ? lastTickTime.getTime() : new Date(lastTickTime).getTime();
-    if (isNaN(tickMs)) return { elapsedText: '--', diffSec: 0 };
+  const { elapsedText, diffSec, receivedAtText } = useMemo(() => {
+    if (!lastTickTime) return { elapsedText: '--', diffSec: 999, receivedAtText: '' };
+    const tickDate = lastTickTime instanceof Date ? lastTickTime : new Date(lastTickTime);
+    const tickMs = tickDate.getTime();
+    if (isNaN(tickMs)) return { elapsedText: '--', diffSec: 999, receivedAtText: '' };
     const diff = Math.max(0, Math.floor((now - tickMs) / 1000));
+    const timeStr = tickDate.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
 
-    if (diff < 2) return { elapsedText: '0s ago', diffSec: diff };
-    if (diff < 60) return { elapsedText: `${diff}s ago`, diffSec: diff };
+    if (diff < 2) return { elapsedText: '0s ago', diffSec: diff, receivedAtText: timeStr };
+    if (diff < 60) return { elapsedText: `${diff}s ago`, diffSec: diff, receivedAtText: timeStr };
     const mins = Math.floor(diff / 60);
     const secs = diff % 60;
     if (mins < 60) {
-      return { elapsedText: `${mins}m ${secs}s ago`, diffSec: diff };
+      return { elapsedText: `${mins}m ${secs}s ago`, diffSec: diff, receivedAtText: timeStr };
     }
     const hrs = Math.floor(mins / 60);
-    return { elapsedText: `${hrs}h ${mins % 60}m ago`, diffSec: diff };
+    return { elapsedText: `${hrs}h ${mins % 60}m ago`, diffSec: diff, receivedAtText: timeStr };
   }, [lastTickTime, now]);
   return (
     <header className="glass-panel border-b border-slate-200/80 px-4 py-2">
@@ -68,7 +76,9 @@ export default function Header({
 
             {/* Feed source & last data fetch elapsed timer */}
             {(() => {
-              const feedMode = feedHealth?.feed_mode || (feedHealth?.is_connected ? 'WS_LIVE' : '');
+              const hasFreshTick = typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5;
+              const rawMode = feedHealth?.feed_mode || (feedHealth?.is_connected ? 'WS_LIVE' : '');
+              const feedMode = hasFreshTick && rawMode === 'MARKET_CLOSED' ? 'WS_LIVE' : rawMode;
               const isClosed = feedMode === 'MARKET_CLOSED';
               const isWsLive = feedMode === 'WS_LIVE';
               const isRestSync = feedMode === 'REST_SYNC';
@@ -96,9 +106,9 @@ export default function Header({
                 <div
                   className="flex items-center gap-1 mt-1 ml-0.5"
                   title={
-                    lastTickTime instanceof Date
-                      ? `Last update at: ${lastTickTime.toLocaleTimeString('en-IN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}${feedHealth?.feed_mode ? ` | Mode: ${feedHealth.feed_mode}` : ''}${feedHealth?.current_tps !== undefined ? ` (${feedHealth.current_tps} tps)` : ''}`
-                      : 'Live data refresh status'
+                    receivedAtText
+                      ? `Last tick received at: ${receivedAtText} IST (${elapsedText})${feedHealth?.feed_mode ? ` | Mode: ${feedHealth.feed_mode}` : ''}${feedHealth?.current_tps !== undefined ? ` (${feedHealth.current_tps} tps)` : ''}`
+                      : 'Waiting for first live tick'
                   }
                 >
                   <button
@@ -123,7 +133,9 @@ export default function Header({
                       </span>
                     )}
                     <span className="tabular-nums font-mono font-bold text-[11px] text-slate-700 tracking-tight">
-                      {isClosed ? 'Market Closed' : elapsedText}
+                      {isClosed
+                        ? (receivedAtText ? `Market Closed • Last: ${receivedAtText}` : 'Market Closed')
+                        : (receivedAtText ? `${receivedAtText} (${elapsedText})` : 'Waiting for tick...')}
                     </span>
                   </button>
                 </div>

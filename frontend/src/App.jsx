@@ -71,7 +71,7 @@ export default function App() {
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [latestMtmSnapshot, setLatestMtmSnapshot] = useState(null);
   const [toast, setToast] = useState(null);
-  const [lastTickTime, setLastTickTime] = useState(() => new Date());
+  const [lastTickTime, setLastTickTime] = useState(null);
   const [feedHealth, setFeedHealth] = useState(null);
   const [globalTargetMtm, setGlobalTargetMtm] = useState(null);
   const [globalSlMtm, setGlobalSlMtm] = useState(null);
@@ -178,6 +178,23 @@ export default function App() {
   };
 
   // 1. Fetch initial status and strikes
+  const fetchFeedHealth = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/diagnostics/feed-status`);
+      if (res.ok) {
+        const fh = await res.json();
+        setFeedHealth(fh);
+        if (typeof fh.last_tick_epoch === 'number' && fh.last_tick_epoch > 0) {
+          setLastTickTime(new Date(fh.last_tick_epoch * 1000));
+        } else if (typeof fh.seconds_since_last_update === 'number') {
+          setLastTickTime(new Date(Date.now() - Math.max(0, fh.seconds_since_last_update) * 1000));
+        }
+      }
+    } catch (e) {
+      // ignore initial feed health failure
+    }
+  };
+
   const fetchStatus = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/status`);
@@ -392,6 +409,7 @@ export default function App() {
     fetchAllStrikes();
     fetchPositions();
     fetchMtm();
+    fetchFeedHealth();
   }, []);
 
   // Sync strategy Paper vs Live mode on mount and whenever user switches Paper vs Live mode
@@ -426,16 +444,16 @@ export default function App() {
         if (fh.xts_connected !== undefined) setXtsConnected(fh.xts_connected);
       }
 
-      const isMarketClosed = (msg.nifty?.is_market_closed && msg.sensex?.is_market_closed) || fh?.feed_mode === 'MARKET_CLOSED';
-      const updateAge = typeof fh?.seconds_since_last_update === 'number'
-        ? fh.seconds_since_last_update
-        : fh?.seconds_since_last_tick;
-      if (!isMarketClosed && fh && typeof updateAge === 'number') {
-        setLastTickTime(new Date(Date.now() - Math.max(0, updateAge) * 1000));
-      } else if (!isMarketClosed && fh && fh.fyers_connected && !fh.is_connected && typeof fh.last_rest_sync_seconds_ago !== 'number') {
-        // FYERS WS is still connecting/reconnecting during market hours: keep elapsed timer honest
+      if (typeof fh?.last_tick_epoch === 'number' && fh.last_tick_epoch > 0) {
+        setLastTickTime(new Date(fh.last_tick_epoch * 1000));
       } else {
-        setLastTickTime(new Date());
+        const isMarketClosed = (msg.nifty?.is_market_closed && msg.sensex?.is_market_closed) || fh?.feed_mode === 'MARKET_CLOSED';
+        const updateAge = typeof fh?.seconds_since_last_update === 'number'
+          ? fh.seconds_since_last_update
+          : fh?.seconds_since_last_tick;
+        if (!isMarketClosed && fh && typeof updateAge === 'number') {
+          setLastTickTime(new Date(Date.now() - Math.max(0, updateAge) * 1000));
+        }
       }
 
       if (msg.nifty) setNiftyOverview(msg.nifty);
@@ -494,15 +512,13 @@ export default function App() {
       if (fallbackInFlight || disposed) return;
       fallbackInFlight = true;
       try {
-        const [ovOk] = await Promise.all([
+        await Promise.all([
           fetchOverview(),
           fetchAllStrikes(),
           fetchPositions(),
-          fetchMtm()
+          fetchMtm(),
+          fetchFeedHealth()
         ]);
-        if (ovOk && !disposed) {
-          setLastTickTime(new Date());
-        }
       } finally {
         fallbackInFlight = false;
       }
@@ -1506,6 +1522,7 @@ export default function App() {
             selectedExpiry={selectedExpiry}
             setSelectedExpiry={setSelectedExpiry}
             onOpenMtmChart={() => setIsMtmChartOpen(true)}
+            feedHealth={feedHealth}
           />
 
           {/* Strategy Navigation Tabs */}
