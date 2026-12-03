@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Shield, Zap, Settings, Wifi, WifiOff, AlertTriangle, Clock, Activity } from 'lucide-react';
+import optAlgoIcon from '../assets/optalgoflow-icon.png';
 
 export default function Header({
   activeInstrument,
@@ -66,9 +67,11 @@ export default function Header({
         <div className="flex items-center gap-3">
           <div className="flex flex-col">
             <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white font-bold shadow-md shadow-blue-500/20 text-xs">
-                ⚡
-              </div>
+              <img
+                src={optAlgoIcon}
+                alt="OptAlgoFlow"
+                className="w-8 h-8 rounded-lg object-contain shadow-sm"
+              />
               <span className="font-bold text-base tracking-tight text-slate-900 leading-none">
                 OptAlgoFlow
               </span>
@@ -172,7 +175,10 @@ export default function Header({
         <div className="flex items-center gap-3">
 
           {/* Universal Lot Input Box */}
-          <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1 shadow-sm">
+          <div
+            className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1 shadow-sm"
+            title={`${activeInstrument} Lot Size: ${activeInstrument === 'SENSEX' ? 20 : 65} Qty/Lot • Order Qty: ${universalLots * (activeInstrument === 'SENSEX' ? 20 : 65)}`}
+          >
             <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Lot:</span>
             <input
               type="number"
@@ -196,6 +202,13 @@ export default function Header({
                 ▼
               </button>
             </div>
+            <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border tabular-nums ${
+              activeInstrument === 'SENSEX'
+                ? 'bg-purple-50 text-purple-700 border-purple-200'
+                : 'bg-blue-50 text-blue-700 border-blue-200'
+            }`}>
+              {universalLots * (activeInstrument === 'SENSEX' ? 20 : 65)} Qty ({activeInstrument === 'SENSEX' ? '20/L' : '65/L'})
+            </span>
           </div>
 
           {/* HEDGE Toggle & Strike Distance Selector */}

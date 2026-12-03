@@ -4,6 +4,7 @@ import { TrendingUp, TrendingDown, Clock, Activity } from 'lucide-react';
 export default function TickerBar({
   niftyData,
   sensexData,
+  strikes = [],
   activeInstrument,
   selectedExpiry,
   setSelectedExpiry,
@@ -12,6 +13,15 @@ export default function TickerBar({
 }) {
   const current = activeInstrument === 'NIFTY' ? niftyData : sensexData;
   const isPositive = (current?.spot_change || 0) >= 0;
+  const atmRow = Array.isArray(strikes)
+    ? (strikes.find((r) => r.strike === current?.atm_strike) || strikes.find((r) => r.is_atm))
+    : null;
+  const atmPrice =
+    typeof current?.atm_straddle_ltp === 'number' && current.atm_straddle_ltp > 0
+      ? current.atm_straddle_ltp
+      : (typeof atmRow?.straddle_ltp === 'number' && atmRow.straddle_ltp > 0 ? atmRow.straddle_ltp : null);
+  const atmCeLtp = typeof current?.atm_ce_ltp === 'number' ? current.atm_ce_ltp : atmRow?.ce_ltp;
+  const atmPeLtp = typeof current?.atm_pe_ltp === 'number' ? current.atm_pe_ltp : atmRow?.pe_ltp;
   const isWsStreaming =
     feedHealth?.feed_mode === 'WS_LIVE' ||
     (feedHealth?.is_connected && typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5);
@@ -53,10 +63,25 @@ export default function TickerBar({
             <span>L: </span>
             <span className="tabular-nums font-semibold text-slate-700">₹{current?.spot_low ? current.spot_low.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '---'}</span>
           </div>
-          <div>
+          <div className="flex items-center gap-1.5">
             <span>ATM: </span>
             <span className="tabular-nums font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
               {current?.atm_strike ? current.atm_strike.toLocaleString('en-IN') : '---'}
+            </span>
+            <span
+              title={
+                typeof atmPrice === 'number' && typeof atmCeLtp === 'number' && typeof atmPeLtp === 'number'
+                  ? `ATM Straddle Price (${current?.atm_strike}): ₹${atmPrice.toFixed(2)} (CE: ₹${atmCeLtp.toFixed(2)} + PE: ₹${atmPeLtp.toFixed(2)})`
+                  : 'ATM Straddle Price (CE + PE)'
+              }
+              className="inline-flex items-center gap-1 tabular-nums font-bold text-indigo-700 bg-indigo-50/90 px-2.5 py-0.5 rounded-full border border-indigo-200 shadow-xs"
+            >
+              <span className="text-[10px] font-semibold text-indigo-500 uppercase tracking-wide">ATM Price:</span>
+              <span>
+                {typeof atmPrice === 'number' && atmPrice > 0
+                  ? `₹${atmPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                  : '---'}
+              </span>
             </span>
           </div>
         </div>

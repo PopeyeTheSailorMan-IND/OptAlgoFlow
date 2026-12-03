@@ -296,16 +296,22 @@ export default function GreeksHedgeView({
         const projectedLtp = greeks.price;
         const projectedPnl = (projectedLtp - avgPrice) * signedQty;
 
+        const lotSize = isSensex ? 20 : 65;
+        const lots = Number(p.lots) || Math.round(absQty / lotSize);
+        const signedLots = isShort ? -lots : lots;
+
         return {
           id: p.id || p.symbol || String(strike),
           symbol: p.symbol || `${instrument} ${strike} ${optType}`,
           instrument,
+          lotSize,
           strike,
           optType,
           isShort,
           absQty,
           signedQty,
-          lots: Number(p.lots) || Math.round(absQty / (instrument === 'SENSEX' ? 20 : 65)),
+          lots,
+          signedLots,
           avgPrice,
           ltp,
           livePnl,
@@ -330,15 +336,58 @@ export default function GreeksHedgeView({
     }
   }, [indexPositions, niftySpot, sensexSpot, whatIfSpotShiftPct, whatIfIvShiftPct]);
 
-  // Aggregate Greeks
+  // Aggregate Greeks (including lot counts & per-instrument breakdown)
   const aggregates = useMemo(() => {
     let callTheta = 0, callVega = 0, callGamma = 0, callUnitDelta = 0, callCashDelta = 0;
     let callShortQty = 0, callLongQty = 0, callNetQty = 0, callPnl = 0;
+    let callShortLots = 0, callLongLots = 0, callNetLots = 0;
 
     let putTheta = 0, putVega = 0, putGamma = 0, putUnitDelta = 0, putCashDelta = 0;
     let putShortQty = 0, putLongQty = 0, putNetQty = 0, putPnl = 0;
+    let putShortLots = 0, putLongLots = 0, putNetLots = 0;
+
+    const makeInstBucket = (inst, lotSize) => ({
+      instrument: inst,
+      lotSize,
+      legsCount: 0,
+      shortQty: 0,
+      longQty: 0,
+      netQty: 0,
+      shortLots: 0,
+      longLots: 0,
+      netLots: 0,
+      unitDelta: 0,
+      cashDelta: 0,
+      theta: 0,
+      vega: 0,
+      gamma: 0,
+      pnl: 0
+    });
+
+    const byInstrument = {
+      NIFTY: makeInstBucket('NIFTY', 65),
+      SENSEX: makeInstBucket('SENSEX', 20)
+    };
 
     for (const leg of legsWithGreeks) {
+      const bucket = byInstrument[leg.instrument] || byInstrument.NIFTY;
+      bucket.legsCount += 1;
+      bucket.netQty += (leg.signedQty || 0);
+      bucket.netLots += (leg.signedLots || 0);
+      bucket.unitDelta += (leg.unitDelta || 0);
+      bucket.cashDelta += (leg.cashDelta || 0);
+      bucket.theta += (leg.thetaVal || 0);
+      bucket.vega += (leg.vegaVal || 0);
+      bucket.gamma += (leg.gammaVal || 0);
+      bucket.pnl += (leg.livePnl || 0);
+      if (leg.isShort) {
+        bucket.shortQty += leg.absQty;
+        bucket.shortLots += (leg.lots || 0);
+      } else {
+        bucket.longQty += leg.absQty;
+        bucket.longLots += (leg.lots || 0);
+      }
+
       if (leg.optType === 'CE') {
         callTheta += (leg.thetaVal || 0);
         callVega += (leg.vegaVal || 0);
@@ -346,9 +395,15 @@ export default function GreeksHedgeView({
         callUnitDelta += (leg.unitDelta || 0);
         callCashDelta += (leg.cashDelta || 0);
         callNetQty += (leg.signedQty || 0);
+        callNetLots += (leg.signedLots || 0);
         callPnl += (leg.livePnl || 0);
-        if (leg.isShort) callShortQty += leg.absQty;
-        else callLongQty += leg.absQty;
+        if (leg.isShort) {
+          callShortQty += leg.absQty;
+          callShortLots += (leg.lots || 0);
+        } else {
+          callLongQty += leg.absQty;
+          callLongLots += (leg.lots || 0);
+        }
       } else {
         putTheta += (leg.thetaVal || 0);
         putVega += (leg.vegaVal || 0);
@@ -356,9 +411,15 @@ export default function GreeksHedgeView({
         putUnitDelta += (leg.unitDelta || 0);
         putCashDelta += (leg.cashDelta || 0);
         putNetQty += (leg.signedQty || 0);
+        putNetLots += (leg.signedLots || 0);
         putPnl += (leg.livePnl || 0);
-        if (leg.isShort) putShortQty += leg.absQty;
-        else putLongQty += leg.absQty;
+        if (leg.isShort) {
+          putShortQty += leg.absQty;
+          putShortLots += (leg.lots || 0);
+        } else {
+          putLongQty += leg.absQty;
+          putLongLots += (leg.lots || 0);
+        }
       }
     }
 
@@ -370,9 +431,13 @@ export default function GreeksHedgeView({
     const totalShortQty = callShortQty + putShortQty;
     const totalLongQty = callLongQty + putLongQty;
     const totalNetQty = callNetQty + putNetQty;
+    const totalShortLots = callShortLots + putShortLots;
+    const totalLongLots = callLongLots + putLongLots;
+    const totalNetLots = callNetLots + putNetLots;
     const totalLivePnl = callPnl + putPnl;
 
     return {
+      byInstrument,
       call: {
         theta: callTheta,
         vega: callVega,
@@ -382,6 +447,9 @@ export default function GreeksHedgeView({
         shortQty: callShortQty,
         longQty: callLongQty,
         netQty: callNetQty,
+        shortLots: callShortLots,
+        longLots: callLongLots,
+        netLots: callNetLots,
         pnl: callPnl
       },
       put: {
@@ -393,6 +461,9 @@ export default function GreeksHedgeView({
         shortQty: putShortQty,
         longQty: putLongQty,
         netQty: putNetQty,
+        shortLots: putShortLots,
+        longLots: putLongLots,
+        netLots: putNetLots,
         pnl: putPnl
       },
       total: {
@@ -404,10 +475,30 @@ export default function GreeksHedgeView({
         shortQty: totalShortQty,
         longQty: totalLongQty,
         netQty: totalNetQty,
+        shortLots: totalShortLots,
+        longLots: totalLongLots,
+        netLots: totalNetLots,
         pnl: totalLivePnl
       }
     };
   }, [legsWithGreeks]);
+
+  // Active instrument for Lot-Size calculations & Re-Hedge Suggestions:
+  // Uses selected filter, or auto-detects SENSEX when SENSEX positions dominate / are the only positions.
+  const activeCalcInstrument = useMemo(() => {
+    if (selectedInstrument === 'SENSEX') return 'SENSEX';
+    if (selectedInstrument === 'NIFTY') return 'NIFTY';
+    const sx = aggregates.byInstrument.SENSEX;
+    const nf = aggregates.byInstrument.NIFTY;
+    if (sx.legsCount > 0 && nf.legsCount === 0) return 'SENSEX';
+    if (nf.legsCount > 0 && sx.legsCount === 0) return 'NIFTY';
+    if (sx.legsCount > 0 && nf.legsCount > 0) {
+      return Math.abs(sx.unitDelta) >= Math.abs(nf.unitDelta) ? 'SENSEX' : 'NIFTY';
+    }
+    return 'NIFTY';
+  }, [selectedInstrument, aggregates.byInstrument]);
+
+  const activeLotSize = activeCalcInstrument === 'SENSEX' ? 20 : 65;
 
   // 3-Tier Dynamic Glass Theme for Continuous Delta Monitoring:
   // - Tier 1 (-150 to +150): BLUE (Safe Inaction Zone)
@@ -453,52 +544,81 @@ export default function GreeksHedgeView({
     }
   }, [aggregates.total.unitDelta]);
 
-  // Delta-Neutral Re-Hedge Recommendation
+  // Delta-Neutral Re-Hedge Recommendation (Instrument & Lot-Size Aware)
   const hedgeRecommendation = useMemo(() => {
     const netDelta = aggregates.total.unitDelta || 0;
+    const primaryInst = activeCalcInstrument;
+    const lotSize = primaryInst === 'SENSEX' ? 20 : 65;
+
     if (Math.abs(netDelta) < 30) {
       return {
         isNeutral: true,
-        message: 'Your portfolio is currently well balanced and Delta-Neutral (Δ ≈ 0). No hedge required.'
+        instrument: primaryInst,
+        lotSize,
+        message: `Your ${legsWithGreeks.length > 0 ? primaryInst : ''} portfolio is currently well balanced and Delta-Neutral (Δ ≈ 0). No hedge required.`.trim()
       };
     }
 
-    const primaryInst = selectedInstrument === 'SENSEX' ? 'SENSEX' : 'NIFTY';
-    const lotSize = primaryInst === 'SENSEX' ? 20 : 65;
-    const atmStrike = primaryInst === 'SENSEX'
-      ? Math.round(sensexSpot / 100) * 100
-      : Math.round(niftySpot / 50) * 50;
+    const spot = primaryInst === 'SENSEX' ? sensexSpot : niftySpot;
+    const step = primaryInst === 'SENSEX' ? 100 : 50;
+    const atmStrike = Math.round(spot / step) * step;
+
+    const chain = Array.isArray(strikesCache?.[primaryInst]) ? strikesCache[primaryInst] : [];
+    const atmRow = chain.find((row) => row.strike === atmStrike) || null;
+    let atmCeDelta = 0.5;
+    if (atmRow && atmRow.ce_ltp > 0) {
+      const expDate = getUpcomingExpiry(primaryInst);
+      const timeToExp = Math.max(0.00005, (expDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24 * 365));
+      const ceIv = getImpliedVol(atmRow.ce_ltp, spot, atmStrike, timeToExp, r, 'CE');
+      const bs = bsOption(spot, atmStrike, timeToExp, r, ceIv, 'CE');
+      if (bs.delta > 0.1 && bs.delta < 0.9) {
+        atmCeDelta = bs.delta;
+      }
+    }
+
+    const deltaPerLot = Math.max(1, atmCeDelta * lotSize);
+    const unitsToHedge = Math.abs(netDelta);
+    const lotsToHedge = Math.max(1, Math.round(unitsToHedge / deltaPerLot));
+    const qtyToHedge = lotsToHedge * lotSize;
+    const ceSymbol = atmRow?.ce_symbol || `${primaryInst} ${atmStrike} CE`;
+    const ceLtp = atmRow?.ce_ltp || 0;
 
     if (netDelta > 0) {
-      const unitsToHedge = Math.round(netDelta);
-      const lotsToHedge = Math.max(1, Math.round(unitsToHedge / (lotSize * 0.5)));
       return {
         isNeutral: false,
         bias: 'LONG',
         action: 'SELL',
         strike: atmStrike,
         optType: 'CE',
+        symbol: ceSymbol,
+        ltp: ceLtp,
         lots: lotsToHedge,
-        qty: lotsToHedge * lotSize,
+        qty: qtyToHedge,
+        lotSize,
+        atmDelta: atmCeDelta,
+        deltaPerLot,
         instrument: primaryInst,
-        explanation: `Portfolio has +${formatNumber(netDelta, 0)} Unit Delta long exposure. To neutralize directional risk, consider SELLing ~${lotsToHedge} lots (${lotsToHedge * lotSize} qty) of ATM ${atmStrike} CE or BUYing ATM PE.`
+        explanation: `Portfolio has +${formatNumber(netDelta, 0)} Unit Delta long exposure. Using ${primaryInst} Lot Size = ${lotSize} (ATM ${atmStrike} CE Δ ≈ ${formatNumber(atmCeDelta, 2)} → ~${formatNumber(deltaPerLot, 1)} Δ/lot), consider SELLing ~${lotsToHedge} Lot(s) (${qtyToHedge} Qty) of ${primaryInst} ${atmStrike} CE or BUYing ATM PE.`
       };
     } else {
-      const unitsToHedge = Math.round(Math.abs(netDelta));
-      const lotsToHedge = Math.max(1, Math.round(unitsToHedge / (lotSize * 0.5)));
       return {
         isNeutral: false,
         bias: 'SHORT',
         action: 'BUY',
         strike: atmStrike,
         optType: 'CE',
+        symbol: ceSymbol,
+        ltp: ceLtp,
         lots: lotsToHedge,
-        qty: lotsToHedge * lotSize,
+        qty: qtyToHedge,
+        lotSize,
+        atmDelta: atmCeDelta,
+        deltaPerLot,
         instrument: primaryInst,
-        explanation: `Portfolio has ${formatNumber(netDelta, 0)} Unit Delta short exposure. To neutralize directional risk, consider BUYing ~${lotsToHedge} lots (${lotsToHedge * lotSize} qty) of ATM ${atmStrike} CE or SELLing ATM PE.`
+        explanation: `Portfolio has ${formatNumber(netDelta, 0)} Unit Delta short exposure. Using ${primaryInst} Lot Size = ${lotSize} (ATM ${atmStrike} CE Δ ≈ ${formatNumber(atmCeDelta, 2)} → ~${formatNumber(deltaPerLot, 1)} Δ/lot), consider BUYing ~${lotsToHedge} Lot(s) (${qtyToHedge} Qty) of ${primaryInst} ${atmStrike} CE or SELLing ATM PE.`
       };
     }
-  }, [aggregates.total.unitDelta, selectedInstrument, niftySpot, sensexSpot]);
+  }, [aggregates.total.unitDelta, activeCalcInstrument, legsWithGreeks.length, niftySpot, sensexSpot, strikesCache]);
 
   return (
     <div className="flex flex-col gap-3 p-3 bg-slate-950 text-slate-100 min-h-[calc(100vh-140px)] rounded-2xl border border-slate-800 shadow-2xl font-sans">
@@ -668,12 +788,17 @@ export default function GreeksHedgeView({
               {deltaTheme.capsuleLabel}
             </span>
           </div>
-          <div className="my-1.5 flex items-baseline gap-2">
-            <div className={`text-2xl font-black font-mono tracking-tight transition-colors duration-300 ${deltaTheme.textColor}`}>
-              {aggregates.total.unitDelta >= 0 ? '+' : ''}
-              {formatNumber(aggregates.total.unitDelta, 1)}
+          <div className="my-1.5 flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline gap-2">
+              <div className={`text-2xl font-black font-mono tracking-tight transition-colors duration-300 ${deltaTheme.textColor}`}>
+                {aggregates.total.unitDelta >= 0 ? '+' : ''}
+                {formatNumber(aggregates.total.unitDelta, 1)}
+              </div>
+              <span className="text-[10px] text-slate-400 font-mono">Δ</span>
             </div>
-            <span className="text-[10px] text-slate-400 font-mono">Δ</span>
+            <span className="text-[10px] font-bold text-slate-300 bg-slate-800/80 px-1.5 py-0.5 rounded border border-slate-700">
+              {activeCalcInstrument} ({activeLotSize}/L) ≈ {formatNumber(Math.abs(aggregates.total.unitDelta) / (activeLotSize * 0.5), 1)}L
+            </span>
           </div>
           <div className="text-[10px] font-bold text-slate-300 truncate">
             {deltaTheme.subtext}
@@ -767,6 +892,51 @@ export default function GreeksHedgeView({
         </div>
       </div>
 
+      {/* 3b. INSTRUMENT LOT-SIZE EXPOSURE SUMMARY (When SENSEX or NIFTY positions are open) */}
+      {(aggregates.byInstrument.SENSEX.legsCount > 0 || aggregates.byInstrument.NIFTY.legsCount > 0) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 font-mono text-xs">
+          {['SENSEX', 'NIFTY']
+            .filter((inst) => aggregates.byInstrument[inst].legsCount > 0)
+            .map((inst) => {
+              const b = aggregates.byInstrument[inst];
+              const atmDeltaPerLot = (b.lotSize * 0.5);
+              const eqvAtmLots = Math.abs(b.unitDelta) / atmDeltaPerLot;
+              return (
+                <div
+                  key={inst}
+                  className={`px-3.5 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                    inst === 'SENSEX'
+                      ? 'bg-purple-950/30 border-purple-500/40 text-purple-100'
+                      : 'bg-blue-950/30 border-blue-500/40 text-blue-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                      inst === 'SENSEX' ? 'bg-purple-600 text-white' : 'bg-blue-600 text-white'
+                    }`}>
+                      {inst}
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-300">
+                      Lot Size: <strong className="text-white">{b.lotSize}</strong>
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      • Net: <strong className="text-white">{b.netLots > 0 ? `+${b.netLots}` : b.netLots} Lots</strong> ({b.netQty > 0 ? `+${b.netQty}` : b.netQty} Qty)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px]">
+                    <span className={b.unitDelta >= 0 ? 'text-sky-300 font-bold' : 'text-rose-300 font-bold'}>
+                      {b.unitDelta >= 0 ? '+' : ''}{formatNumber(b.unitDelta, 1)} Δ (≈ {formatNumber(eqvAtmLots, 1)} ATM Lots)
+                    </span>
+                    <span className={b.pnl >= 0 ? 'text-emerald-400 font-extrabold' : 'text-rose-400 font-extrabold'}>
+                      {b.pnl >= 0 ? '+' : '-'}₹{formatCurrency(b.pnl, 2)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      )}
+
       {/* 4. CALL vs PUT vs TOTAL AGGREGATE MATRIX */}
       <div className="bg-slate-900/95 border border-slate-800 rounded-xl overflow-hidden shadow-lg">
         <div className="px-4 py-2 border-b border-slate-800 bg-slate-950/60 flex items-center justify-between">
@@ -818,12 +988,21 @@ export default function GreeksHedgeView({
                 </td>
                 <td className="py-2 px-3 text-right font-bold text-rose-400">
                   {aggregates.call.shortQty > 0 ? `-${formatNumber(aggregates.call.shortQty, 0)}` : '0'}
+                  {aggregates.call.shortLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(-{aggregates.call.shortLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2 px-3 text-right font-bold text-emerald-400">
                   {aggregates.call.longQty > 0 ? `+${formatNumber(aggregates.call.longQty, 0)}` : '0'}
+                  {aggregates.call.longLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(+{aggregates.call.longLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2 px-3 text-right font-extrabold text-white">
                   {aggregates.call.netQty > 0 ? `+${formatNumber(aggregates.call.netQty, 0)}` : formatNumber(aggregates.call.netQty, 0)}
+                  {aggregates.call.netLots !== 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">({aggregates.call.netLots > 0 ? `+${aggregates.call.netLots}` : aggregates.call.netLots}L)</span>
+                  )}
                 </td>
                 <td className={`py-2 px-3 text-right font-black ${
                   aggregates.call.unitDelta >= 0 ? 'text-sky-400' : 'text-rose-400'
@@ -862,12 +1041,21 @@ export default function GreeksHedgeView({
                 </td>
                 <td className="py-2 px-3 text-right font-bold text-rose-400">
                   {aggregates.put.shortQty > 0 ? `-${formatNumber(aggregates.put.shortQty, 0)}` : '0'}
+                  {aggregates.put.shortLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(-{aggregates.put.shortLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2 px-3 text-right font-bold text-emerald-400">
                   {aggregates.put.longQty > 0 ? `+${formatNumber(aggregates.put.longQty, 0)}` : '0'}
+                  {aggregates.put.longLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(+{aggregates.put.longLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2 px-3 text-right font-extrabold text-white">
                   {aggregates.put.netQty > 0 ? `+${formatNumber(aggregates.put.netQty, 0)}` : formatNumber(aggregates.put.netQty, 0)}
+                  {aggregates.put.netLots !== 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">({aggregates.put.netLots > 0 ? `+${aggregates.put.netLots}` : aggregates.put.netLots}L)</span>
+                  )}
                 </td>
                 <td className={`py-2 px-3 text-right font-black ${
                   aggregates.put.unitDelta >= 0 ? 'text-sky-400' : 'text-rose-400'
@@ -906,12 +1094,21 @@ export default function GreeksHedgeView({
                 </td>
                 <td className="py-2.5 px-3 text-right text-rose-400 font-black">
                   {aggregates.total.shortQty > 0 ? `-${formatNumber(aggregates.total.shortQty, 0)}` : '0'}
+                  {aggregates.total.shortLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(-{aggregates.total.shortLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2.5 px-3 text-right text-emerald-400 font-black">
                   {aggregates.total.longQty > 0 ? `+${formatNumber(aggregates.total.longQty, 0)}` : '0'}
+                  {aggregates.total.longLots > 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">(+{aggregates.total.longLots}L)</span>
+                  )}
                 </td>
                 <td className="py-2.5 px-3 text-right text-white font-black">
                   {aggregates.total.netQty > 0 ? `+${formatNumber(aggregates.total.netQty, 0)}` : formatNumber(aggregates.total.netQty, 0)}
+                  {aggregates.total.netLots !== 0 && (
+                    <span className="text-[10px] text-slate-400 ml-1">({aggregates.total.netLots > 0 ? `+${aggregates.total.netLots}` : aggregates.total.netLots}L)</span>
+                  )}
                 </td>
                 <td className={`py-2.5 px-3 text-right text-sm ${
                   aggregates.total.unitDelta >= 0 ? 'text-sky-400' : 'text-rose-400'
@@ -949,8 +1146,15 @@ export default function GreeksHedgeView({
             )}
           </div>
           <div>
-            <div className="font-extrabold text-sm flex items-center gap-2">
+            <div className="font-extrabold text-sm flex items-center gap-2 flex-wrap">
               <span>{hedgeRecommendation.isNeutral ? 'Portfolio is Delta-Neutral' : 'Delta-Neutral Re-Hedge Advisor'}</span>
+              <span className={`px-2 py-0.5 text-[10px] rounded font-mono font-bold ${
+                hedgeRecommendation.instrument === 'SENSEX'
+                  ? 'bg-purple-500/30 text-purple-200 border border-purple-400/40'
+                  : 'bg-blue-500/30 text-blue-200 border border-blue-400/40'
+              }`}>
+                {hedgeRecommendation.instrument} • Lot Size: {hedgeRecommendation.lotSize}
+              </span>
               {!hedgeRecommendation.isNeutral && (
                 <span className="px-2 py-0.5 text-[10px] bg-indigo-500/30 text-indigo-300 rounded font-mono font-bold">
                   Recommended Action
@@ -968,13 +1172,16 @@ export default function GreeksHedgeView({
             <div className="px-3 py-1.5 bg-slate-900 border border-indigo-500/40 rounded-lg text-center">
               <span className="text-[10px] text-slate-400 block">Suggested Leg:</span>
               <span className="font-bold text-indigo-300">
-                {hedgeRecommendation.action} {hedgeRecommendation.strike} {hedgeRecommendation.optType}
+                {hedgeRecommendation.action} {hedgeRecommendation.instrument} {hedgeRecommendation.strike} {hedgeRecommendation.optType}
               </span>
             </div>
             <div className="px-3 py-1.5 bg-slate-900 border border-indigo-500/40 rounded-lg text-center">
-              <span className="text-[10px] text-slate-400 block">Quantity:</span>
+              <span className="text-[10px] text-slate-400 block">Quantity (Lot: {hedgeRecommendation.lotSize}):</span>
               <span className="font-bold text-white">
                 {hedgeRecommendation.lots} Lots ({hedgeRecommendation.qty} Qty)
+              </span>
+              <span className="text-[9px] text-slate-400 block">
+                ~{formatNumber(hedgeRecommendation.deltaPerLot, 1)} Δ/lot
               </span>
             </div>
             {onExecuteHedge && (
@@ -1076,7 +1283,10 @@ export default function GreeksHedgeView({
                       <td className={`py-2 px-3 text-right font-black ${
                         leg.signedQty < 0 ? 'text-rose-400' : 'text-emerald-400'
                       }`}>
-                        {leg.signedQty > 0 ? `+${leg.signedQty}` : leg.signedQty}
+                        <div>{leg.signedQty > 0 ? `+${leg.signedQty}` : leg.signedQty}</div>
+                        <div className="text-[9px] font-semibold text-slate-400">
+                          {leg.signedLots > 0 ? `+${leg.signedLots}` : leg.signedLots}L × {leg.lotSize}
+                        </div>
                       </td>
 
                       <td className="py-2 px-3 text-right text-slate-300">

@@ -139,6 +139,12 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
+echo.
+echo Creating custom-icon root shortcuts...
+set "OPTALGO_ROOT=%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = $env:OPTALGO_ROOT.TrimEnd('\'); $wsh = New-Object -ComObject WScript.Shell; $items = @( @{ Name='Start OptAlgoFlow.lnk'; Target='start_OptAlgoFlow.bat'; Icon='icons\optalgoflow_start.ico'; Desc='Launch OptAlgoFlow Trading Terminal' }, @{ Name='Update to Git.lnk'; Target='UPDATE_TO_GIT.bat'; Icon='icons\optalgoflow_git.ico'; Desc='One-Click Push Dashboard Updates to GitHub' }, @{ Name='Install OptAlgoFlow.lnk'; Target='INSTALL_OPTALGOFLOW.bat'; Icon='icons\optalgoflow_install.ico'; Desc='Install OptAlgoFlow Prerequisites & Shortcuts' } ); foreach ($it in $items) { $tp = Join-Path $root $it.Target; $ip = Join-Path $root $it.Icon; if (Test-Path -LiteralPath $tp) { $sc = $wsh.CreateShortcut((Join-Path $root $it.Name)); $sc.TargetPath = $tp; $sc.WorkingDirectory = $root; $sc.Description = $it.Desc; if (Test-Path -LiteralPath $ip) { $sc.IconLocation = ($ip + ',0') }; $sc.Save() } }" >nul 2>&1
+echo   [OK] Root shortcuts created with custom OptAlgoFlow icons.
+
 cls
 color 0a
 echo ======================================================================

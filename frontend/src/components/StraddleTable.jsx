@@ -13,6 +13,8 @@ export default function StraddleTable({
   positions = []
 }) {
   const isSensex = activeInstrument === 'SENSEX';
+  const lotSize = isSensex ? 20 : 65;
+  const orderQty = universalLots * lotSize;
   // Filter out any transient mismatched strikes from prior tab state
   const displayStrikes = Array.isArray(strikes)
     ? strikes.filter((row) => (isSensex ? row.strike > 50000 : row.strike < 50000))
@@ -287,14 +289,14 @@ export default function StraddleTable({
                       <button
                         onClick={() => onSingleOrder(row.ce_symbol, 'BUY', row.ce_ltp, row.strike, 'CE')}
                         className="px-2 py-0.5 text-xs font-bold rounded btn-buy shadow-xs cursor-pointer active:scale-95"
-                        title={`Buy CE @ Limit ₹${(row.ce_ltp * 1.15).toFixed(2)}`}
+                        title={`Buy ${universalLots}L (${orderQty} Qty) CE @ Limit ₹${(row.ce_ltp * 1.15).toFixed(2)}`}
                       >
                         B
                       </button>
                       <button
                         onClick={() => onSingleOrder(row.ce_symbol, 'SELL', row.ce_ltp, row.strike, 'CE')}
                         className="px-2 py-0.5 text-xs font-bold rounded btn-sell shadow-xs cursor-pointer active:scale-95 flex items-center justify-center gap-0.5"
-                        title={useHedge ? `Sell CE with Auto-Hedge (+${hedgeDistance} strikes OTM) @ Limit ₹${(row.ce_ltp * 0.85).toFixed(2)}` : `Sell CE @ Limit ₹${(row.ce_ltp * 0.85).toFixed(2)}`}
+                        title={useHedge ? `Sell ${universalLots}L (${orderQty} Qty) CE with Auto-Hedge (+${hedgeDistance} strikes OTM) @ Limit ₹${(row.ce_ltp * 0.85).toFixed(2)}` : `Sell ${universalLots}L (${orderQty} Qty) CE @ Limit ₹${(row.ce_ltp * 0.85).toFixed(2)}`}
                       >
                         {useHedge && <Shield className="w-2.5 h-2.5 text-emerald-200" />}
                         <span>S</span>
@@ -331,14 +333,14 @@ export default function StraddleTable({
                       <button
                         onClick={() => onSingleOrder(row.pe_symbol, 'BUY', row.pe_ltp, row.strike, 'PE')}
                         className="px-2 py-0.5 text-xs font-bold rounded btn-buy shadow-xs cursor-pointer active:scale-95"
-                        title={`Buy PE @ Limit ₹${(row.pe_ltp * 1.15).toFixed(2)}`}
+                        title={`Buy ${universalLots}L (${orderQty} Qty) PE @ Limit ₹${(row.pe_ltp * 1.15).toFixed(2)}`}
                       >
                         B
                       </button>
                       <button
                         onClick={() => onSingleOrder(row.pe_symbol, 'SELL', row.pe_ltp, row.strike, 'PE')}
                         className="px-2 py-0.5 text-xs font-bold rounded btn-sell shadow-xs cursor-pointer active:scale-95 flex items-center justify-center gap-0.5"
-                        title={useHedge ? `Sell PE with Auto-Hedge (-${hedgeDistance} strikes OTM) @ Limit ₹${(row.pe_ltp * 0.85).toFixed(2)}` : `Sell PE @ Limit ₹${(row.pe_ltp * 0.85).toFixed(2)}`}
+                        title={useHedge ? `Sell ${universalLots}L (${orderQty} Qty) PE with Auto-Hedge (-${hedgeDistance} strikes OTM) @ Limit ₹${(row.pe_ltp * 0.85).toFixed(2)}` : `Sell ${universalLots}L (${orderQty} Qty) PE @ Limit ₹${(row.pe_ltp * 0.85).toFixed(2)}`}
                       >
                         {useHedge && <Shield className="w-2.5 h-2.5 text-emerald-200" />}
                         <span>S</span>
@@ -454,7 +456,7 @@ export default function StraddleTable({
                       <button
                         onClick={() => onStraddleOrder(row, 'SELL')}
                         className="px-3 py-1 text-xs font-extrabold rounded-md btn-straddle-sell cursor-pointer active:scale-95 flex items-center gap-1"
-                        title={`1-Click SELL Straddle (${universalLots} Lots): Sells CE & PE simultaneously with MPO`}
+                        title={`1-Click SELL Straddle (${universalLots} Lots / ${orderQty} Qty): Sells CE & PE simultaneously with MPO`}
                       >
                         {useHedge && <Shield className="w-3 h-3 text-emerald-300" />}
                         <span>SELL STRADDLE</span>
@@ -462,7 +464,7 @@ export default function StraddleTable({
                       <button
                         onClick={() => onStraddleOrder(row, 'BUY')}
                         className="px-2 py-1 text-xs font-bold rounded-md bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer active:scale-95"
-                        title={`1-Click BUY Straddle (${universalLots} Lots)`}
+                        title={`1-Click BUY Straddle (${universalLots} Lots / ${orderQty} Qty)`}
                       >
                         B
                       </button>

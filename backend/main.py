@@ -765,19 +765,15 @@ async def get_all_strikes(range_count: int = Query(5, alias="range")):
 @app.post("/api/order")
 async def execute_order(req: OrderRequest):
     """Executes single leg order with Market Protection Order (MPO), Auto-Hedge and Auto-Slicing."""
+    inst = execution_engine.resolve_instrument(req.instrument, req.strike, req.symbol)
+    req.instrument = inst
     if req.use_hedge and req.action.upper() == "SELL" and not req.hedge_symbol:
-        inst = req.instrument.upper()
         step = option_chain_engine.strike_steps.get(inst, 100 if inst == "SENSEX" else 50)
         offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
         
-        opt_type = req.opt_type
-        if not opt_type:
-            opt_type = "CE" if "CE" in req.symbol.upper() else ("PE" if "PE" in req.symbol.upper() else "CE")
-            
-        strike = req.strike
-        if not strike:
-            m = re.search(r'(\d{4,5})', req.symbol)
-            strike = int(m.group(1)) if m else option_chain_engine.get_atm_strike(inst)
+        parsed_strike, parsed_opt = execution_engine._parse_strike_and_opt(req.symbol)
+        opt_type = req.opt_type or (parsed_opt if parsed_opt in ("CE", "PE") else "CE")
+        strike = req.strike or parsed_strike or option_chain_engine.get_atm_strike(inst)
             
         hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
         req.strike = strike
@@ -810,13 +806,15 @@ async def execute_straddle_order(req: StraddleOrderRequest):
     - If HEDGE active: buys hedge strikes first for broker margin benefit.
     - Concurrently sells CE and PE legs simultaneously with MPO and auto-slicing.
     """
+    inst = execution_engine.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
+    req.instrument = inst
     # If hedge is requested but hedge symbols not supplied, auto-compute hedge strikes
     if req.use_hedge and req.action.upper() == "SELL":
         offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
         ce_hedge_strike, pe_hedge_strike = option_chain_engine.get_hedge_strike(
-            req.instrument, req.strike, req.action, offset_strikes=offset
+            inst, req.strike, req.action, offset_strikes=offset
         )
-        chain = option_chain_engine.chain_cache.get(req.instrument.upper(), {})
+        chain = option_chain_engine.chain_cache.get(inst, {})
         
         if not req.hedge_ce_symbol:
             if ce_hedge_strike in chain:

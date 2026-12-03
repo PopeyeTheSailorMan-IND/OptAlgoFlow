@@ -198,17 +198,18 @@ class ExecutionEngine:
 
     def resolve_instrument(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> str:
         """
-        Determines whether the instrument is SENSEX or NIFTY based on strike, symbol or name.
+        Determines whether the instrument is SENSEX or NIFTY based on symbol, instrument name, or strike.
+        Symbol markers (SENSEX/BSE vs NIFTY) take priority so malformed strike heuristics never misclassify.
         SENSEX strikes are ~75,000-90,000; NIFTY strikes are ~20,000-30,000.
         """
+        sym = (symbol or "").upper()
+        if "SENSEX" in sym or "BSE:" in sym or "BSEFO" in sym:
+            return "SENSEX"
+        if "NIFTY" in sym or "NSE:" in sym or "NSEFO" in sym:
+            return "NIFTY"
         if strike and strike > 50000:
             return "SENSEX"
         if strike and 0 < strike < 50000:
-            return "NIFTY"
-        sym = (symbol or "").upper()
-        if "SENSEX" in sym or "BSE" in sym:
-            return "SENSEX"
-        if "NIFTY" in sym:
             return "NIFTY"
         inst = (instrument or "NIFTY").strip().upper()
         if "SENSEX" in inst or "BSE" in inst:
@@ -341,10 +342,16 @@ class ExecutionEngine:
         If HEDGE is active and action is SELL: fires hedge BUY and main SELL concurrently with zero wait!
         """
         instrument = self.resolve_instrument(req.instrument, req.strike, req.symbol)
+        req.instrument = instrument
         action = req.action.upper()
-        lot_size = self.get_lot_size(instrument)
-        # Guarantee quantity is a clean multiple of lot size (65 for NIFTY, 20 for SENSEX)
-        if req.qty % lot_size != 0:
+        lot_size = self.get_lot_size(instrument, req.strike, req.symbol)
+        # Strictly enforce lot-size multiple matching requested lots (65 for NIFTY, 20 for SENSEX)
+        if req.lots and req.lots > 0:
+            expected_qty = req.lots * lot_size
+            if req.qty != expected_qty:
+                print(f"[ExecutionEngine] ⚠️ Normalizing {instrument} qty from {req.qty} to {expected_qty} (lots={req.lots} × lot_size={lot_size})")
+                req.qty = expected_qty
+        elif req.qty % lot_size != 0:
             req.qty = max(lot_size, (req.qty // lot_size) * lot_size)
         ltp = max(0.5, req.current_ltp) if (req.current_ltp is not None and req.current_ltp > 0) else 5.0
         product_type = req.product_type or settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
@@ -377,11 +384,9 @@ class ExecutionEngine:
             hedge_ltp = req.hedge_ltp if (req.hedge_ltp is not None and req.hedge_ltp > 0) else 5.0
             step = 100 if instrument == "SENSEX" else 50
             offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
-            opt_type = req.opt_type or ("CE" if "CE" in req.symbol.upper() else "PE")
-            strike = req.strike
-            if not strike:
-                m = re.search(r'(\d{4,5})', req.symbol)
-                strike = int(m.group(1)) if m else (24100 if instrument == "NIFTY" else 84000)
+            parsed_strike, parsed_opt = self._parse_strike_and_opt(req.symbol)
+            opt_type = req.opt_type or (parsed_opt if parsed_opt in ("CE", "PE") else "CE")
+            strike = req.strike or parsed_strike or (24100 if instrument == "NIFTY" else 84000)
             hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
             
             # If hedge symbol wasn't resolved by caller, resolve it dynamically
@@ -477,11 +482,9 @@ class ExecutionEngine:
             }
 
         # Normal single order without hedge
-        norm_opt = req.opt_type or ("CE" if "CE" in req.symbol.upper() else "PE")
-        norm_strike = req.strike
-        if not norm_strike:
-            m = re.search(r'(\d{4,5})', req.symbol)
-            norm_strike = int(m.group(1)) if m else None
+        parsed_strike, parsed_opt = self._parse_strike_and_opt(req.symbol)
+        norm_opt = req.opt_type or (parsed_opt if parsed_opt in ("CE", "PE") else "PE")
+        norm_strike = req.strike or parsed_strike
 
         main_slices = await self._execute_single_leg(
             symbol=req.symbol,
@@ -512,12 +515,16 @@ class ExecutionEngine:
         - Immediately fires CE and PE SELL legs concurrently once hedges are verified placed.
         """
         instrument = self.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
+        req.instrument = instrument
         action = req.action.upper()
-        lot_size = self.get_lot_size(instrument)
-        total_qty = req.qty if (req.qty and req.qty > 0) else (req.lots * lot_size)
-        # Guarantee quantity is a clean multiple of lot size (65 for NIFTY, 20 for SENSEX)
-        if total_qty % lot_size != 0:
-            total_qty = max(lot_size, (total_qty // lot_size) * lot_size)
+        lot_size = self.get_lot_size(instrument, req.strike, req.ce_symbol or req.pe_symbol)
+        # Strictly compute quantity from lots × instrument lot_size (65 for NIFTY, 20 for SENSEX)
+        if req.lots and req.lots > 0:
+            total_qty = req.lots * lot_size
+        else:
+            total_qty = req.qty or lot_size
+            if total_qty % lot_size != 0:
+                total_qty = max(lot_size, (total_qty // lot_size) * lot_size)
         product_type = settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
         
         hedge_orders = []

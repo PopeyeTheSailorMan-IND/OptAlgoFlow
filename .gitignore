@@ -31,5 +31,6 @@ frontend/node_modules/
 # OS & Editor Files
 .DS_Store
 Thumbs.db
+*.lnk
 .vscode/
 .idea/

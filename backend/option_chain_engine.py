@@ -599,11 +599,17 @@ class OptionChainEngine:
     def get_market_overview(self, instrument: str) -> MarketOverview:
         inst = instrument.upper()
         with self._sync_lock:
+            if inst not in self.chain_cache or not self.chain_cache[inst]:
+                self._init_default_chains()
             spot = self.spot_prices.get(inst, 25819.25 if inst == "NIFTY" else 83938.28)
             atm = self.get_atm_strike(inst)
             metrics = dict(self.spot_metrics.get(inst, {}))
             expiry = self.selected_expiries.get(inst, "Current Weekly")
             last_saved = getattr(self, "last_saved_time", None)
+            atm_row = self.chain_cache.get(inst, {}).get(atm)
+            atm_straddle_ltp = round(atm_row.straddle_ltp, 2) if atm_row else None
+            atm_ce_ltp = round(atm_row.ce_ltp, 2) if atm_row else None
+            atm_pe_ltp = round(atm_row.pe_ltp, 2) if atm_row else None
 
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
         pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
@@ -620,6 +626,9 @@ class OptionChainEngine:
             spot_high=high,
             spot_low=low,
             atm_strike=atm,
+            atm_straddle_ltp=atm_straddle_ltp,
+            atm_ce_ltp=atm_ce_ltp,
+            atm_pe_ltp=atm_pe_ltp,
             expiry=expiry,
             available_expiries=["Current Weekly", "Next Weekly", "Monthly"],
             is_market_closed=is_closed,

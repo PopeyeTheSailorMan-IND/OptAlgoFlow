@@ -139,6 +139,9 @@ class MarketOverview(BaseModel):
     spot_high: float
     spot_low: float
     atm_strike: int
+    atm_straddle_ltp: Optional[float] = None
+    atm_ce_ltp: Optional[float] = None
+    atm_pe_ltp: Optional[float] = None
     expiry: str
     available_expiries: List[str] = []
     is_market_closed: bool = False

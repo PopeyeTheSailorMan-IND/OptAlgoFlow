@@ -88,11 +88,12 @@ export default function App() {
   const lastWsMsgAtRef = useRef(Date.now());
   const didMountPaperRef = useRef(false);
 
-  const showToast = (title, message, type = 'success') => {
-    setToast({ title, message, type, id: Date.now() });
+  const showToast = (title, message, type = 'success', durationMs = 4500) => {
+    const id = Date.now();
+    setToast({ title, message, type, id });
     setTimeout(() => {
-      setToast(null);
-    }, 4500);
+      setToast((prev) => (prev?.id === id ? null : prev));
+    }, durationMs);
   };
 
   // Continuous real-time Portfolio Greeks across all open positions
@@ -104,8 +105,68 @@ export default function App() {
     );
   }, [positions, niftyOverview?.spot_ltp, sensexOverview?.spot_ltp]);
 
+  // Critical Delta Breach Banner: show for 2s, hide for 30s, then repeat for 2s if still in RED
+  const [showCriticalBreachBanner, setShowCriticalBreachBanner] = useState(false);
+  const criticalHideTimerRef = useRef(null);
+  const criticalRepeatTimerRef = useRef(null);
+  const criticalCooldownUntilRef = useRef(0);
+  const isCriticalDelta = portfolioGreeks.tier === 'RED';
+
+  useEffect(() => {
+    const clearCriticalTimers = () => {
+      if (criticalHideTimerRef.current) {
+        clearTimeout(criticalHideTimerRef.current);
+        criticalHideTimerRef.current = null;
+      }
+      if (criticalRepeatTimerRef.current) {
+        clearTimeout(criticalRepeatTimerRef.current);
+        criticalRepeatTimerRef.current = null;
+      }
+    };
+
+    if (!isCriticalDelta) {
+      clearCriticalTimers();
+      setShowCriticalBreachBanner(false);
+      return;
+    }
+
+    let cancelled = false;
+    const triggerCriticalCycle = () => {
+      if (cancelled) return;
+      clearCriticalTimers();
+      setShowCriticalBreachBanner(true);
+      criticalCooldownUntilRef.current = Date.now() + 2000 + 30000;
+
+      criticalHideTimerRef.current = setTimeout(() => {
+        if (cancelled) return;
+        setShowCriticalBreachBanner(false);
+        criticalCooldownUntilRef.current = Date.now() + 30000;
+
+        criticalRepeatTimerRef.current = setTimeout(() => {
+          triggerCriticalCycle();
+        }, 30000);
+      }, 2000);
+    };
+
+    const remainingCooldown = criticalCooldownUntilRef.current - Date.now();
+    if (remainingCooldown <= 0) {
+      triggerCriticalCycle();
+    } else {
+      setShowCriticalBreachBanner(false);
+      criticalRepeatTimerRef.current = setTimeout(() => {
+        triggerCriticalCycle();
+      }, remainingCooldown);
+    }
+
+    return () => {
+      cancelled = true;
+      clearCriticalTimers();
+    };
+  }, [isCriticalDelta]);
+
   // Delta Drift & Breach Real-Time Audio / Visual / Desktop Notification Trigger
   const prevDeltaTierRef = useRef('BLUE');
+  const criticalToastCooldownUntilRef = useRef(0);
   useEffect(() => {
     const currentTier = portfolioGreeks.tier;
     const prevTier = prevDeltaTierRef.current;
@@ -126,17 +187,21 @@ export default function App() {
         );
         document.title = `⚠️ [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow Alert`;
       } else if (currentTier === 'RED') {
-        showToast(
-          '🚨 CRITICAL DELTA BREACH',
-          `Inaction range broken (${sign}${dVal.toFixed(1)} Δ)! Negative Gamma active. Immediate adjustment recommended.`,
-          'error'
-        );
-        playAlertChime(880, 'square', 0.25);
-        setTimeout(() => playAlertChime(880, 'square', 0.35), 250);
-        sendDesktopNotification(
-          '🚨 OptAlgoFlow: Critical Delta Breach',
-          `Critical Delta > ±300 (${sign}${dVal.toFixed(1)} Δ)! Immediate re-hedge recommended.`
-        );
+        if (Date.now() >= criticalToastCooldownUntilRef.current) {
+          criticalToastCooldownUntilRef.current = Date.now() + 30000;
+          showToast(
+            '🚨 CRITICAL DELTA BREACH',
+            `Inaction range broken (${sign}${dVal.toFixed(1)} Δ)! Negative Gamma active. Immediate adjustment recommended.`,
+            'error',
+            2000
+          );
+          playAlertChime(880, 'square', 0.25);
+          setTimeout(() => playAlertChime(880, 'square', 0.35), 250);
+          sendDesktopNotification(
+            '🚨 OptAlgoFlow: Critical Delta Breach',
+            `Critical Delta > ±300 (${sign}${dVal.toFixed(1)} Δ)! Immediate re-hedge recommended.`
+          );
+        }
         document.title = `🚨 CRITICAL [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow`;
       } else if (currentTier === 'BLUE' && prevTier !== 'BLUE') {
         showToast(
@@ -624,13 +689,27 @@ export default function App() {
     };
   }, []);
 
+  const resolveOrderInstrument = (symbol, strike, fallbackInst) => {
+    const upperSym = String(symbol || '').toUpperCase();
+    if (upperSym.includes('SENSEX') || upperSym.includes('BSE:')) return 'SENSEX';
+    if (upperSym.includes('NIFTY') || upperSym.includes('NSE:')) return 'NIFTY';
+    const numStrike = Number(strike);
+    if (numStrike > 50000) return 'SENSEX';
+    if (numStrike > 0 && numStrike < 50000) return 'NIFTY';
+    const fb = String(fallbackInst || activeInstrumentRef.current || 'NIFTY').toUpperCase();
+    return fb === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+  };
+
   // 3. Single Leg Order Execution
-  const handleSingleOrder = async (symbol, action, ltp, strike, optType) => {
+  const handleSingleOrder = async (symbol, action, ltp, strike, optType, lotsOverride = null, instrumentOverride = null) => {
     try {
-      const isSensex = activeInstrument === 'SENSEX' || (strike && Number(strike) > 50000) || (symbol && symbol.toUpperCase().includes('SENSEX'));
-      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const inst = instrumentOverride
+        ? (String(instrumentOverride).toUpperCase().includes('SENSEX') ? 'SENSEX' : 'NIFTY')
+        : resolveOrderInstrument(symbol, strike, activeInstrumentRef.current);
+      const isSensex = inst === 'SENSEX';
       const lotSize = isSensex ? 20 : 65;
-      const totalQty = universalLots * lotSize;
+      const orderLots = (typeof lotsOverride === 'number' && lotsOverride > 0) ? lotsOverride : universalLots;
+      const totalQty = orderLots * lotSize;
 
       // 0ms Instant Bottom-Center HUD Notification & Audio
       triggerOrderHud(
@@ -638,14 +717,15 @@ export default function App() {
         symbol || `${inst} ${strike} ${optType || ''}`,
         totalQty,
         ltp,
-        action.toUpperCase() === 'BUY' ? 'emerald' : 'rose'
+        action.toUpperCase() === 'BUY' ? 'emerald' : 'rose',
+        `${orderLots}L × ${lotSize}`
       );
 
       const payload = {
         symbol,
         action,
         qty: totalQty,
-        lots: universalLots,
+        lots: orderLots,
         current_ltp: ltp,
         instrument: inst,
         is_paper: isPaperMode,
@@ -653,7 +733,7 @@ export default function App() {
         use_hedge: useHedge,
         hedge_distance: hedgeDistance,
         strike: strike,
-        opt_type: optType || (symbol.toUpperCase().includes('CE') ? 'CE' : 'PE')
+        opt_type: optType || (symbol && symbol.toUpperCase().includes('CE') ? 'CE' : 'PE')
       };
 
       const res = await fetch(`${API_BASE}/api/order`, {
@@ -672,7 +752,7 @@ export default function App() {
           : '';
         showToast(
           `${modeTag}${action} ${symbol}${hedgeNotice ? ' (Hedged)' : ''}`,
-          `Executed ${universalLots} Lot(s) (${totalQty} Qty)${hedgeNotice} ${isPaperMode ? '(System Saved)' : 'via XTS'}. MPO Limit: ₹${mpoPrice?.toFixed(2)} | Slices: ${slicesCount}`,
+          `Executed ${orderLots} Lot(s) (${totalQty} Qty • ${lotSize}/L)${hedgeNotice} ${isPaperMode ? '(System Saved)' : 'via XTS'}. MPO Limit: ₹${mpoPrice?.toFixed(2)} | Slices: ${slicesCount}`,
           'success'
         );
         fetchPositions();
@@ -687,8 +767,8 @@ export default function App() {
   // 4. 1-Click Straddle Order Execution
   const handleStraddleOrder = async (row, action) => {
     try {
-      const isSensex = activeInstrument === 'SENSEX' || (row?.strike && Number(row.strike) > 50000) || (row?.ce_symbol && row.ce_symbol.toUpperCase().includes('SENSEX'));
-      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const inst = resolveOrderInstrument(row?.ce_symbol || row?.pe_symbol, row?.strike, activeInstrumentRef.current);
+      const isSensex = inst === 'SENSEX';
       const lotSize = isSensex ? 20 : 65;
       const totalQty = universalLots * lotSize;
       const combinedLtp = (Number(row?.ce_ltp) || 0) + (Number(row?.pe_ltp) || 0);
@@ -700,7 +780,7 @@ export default function App() {
         totalQty,
         combinedLtp,
         action.toUpperCase() === 'BUY' ? 'emerald' : 'rose',
-        `${universalLots} Lot(s)`
+        `${universalLots}L × ${lotSize}`
       );
 
       const payload = {
@@ -743,12 +823,11 @@ export default function App() {
   // 5. Exit Single Position (Supports partial lots: 25%, 50%, 100% or custom)
   const handleExitPosition = async (pos, exitLots) => {
     try {
-      const isSensex = (pos.strike && Number(pos.strike) > 50000) ||
-        (pos.symbol || '').toUpperCase().includes('SENSEX') ||
-        (pos.instrument || '').toUpperCase() === 'SENSEX';
-      const inst = isSensex ? 'SENSEX' : 'NIFTY';
+      const inst = resolveOrderInstrument(pos.symbol, pos.strike, pos.instrument);
+      const isSensex = inst === 'SENSEX';
       const lotSize = isSensex ? 20 : 65;
-      const lotsToExit = exitLots ? Math.min(Math.abs(pos.lots || 1), Math.max(1, parseInt(exitLots, 10) || 1)) : Math.abs(pos.lots || 1);
+      const posLots = Math.abs(pos.lots) || Math.max(1, Math.round(Math.abs(pos.qty || 0) / lotSize));
+      const lotsToExit = exitLots ? Math.min(posLots, Math.max(1, parseInt(exitLots, 10) || 1)) : posLots;
       const qtyToExit = lotsToExit * lotSize;
       const opposingAction = pos.action === 'BUY' ? 'SELL' : 'BUY';
       const safeLtp = Number(pos.ltp) || 0.5;
@@ -905,10 +984,10 @@ export default function App() {
   // 8. Roll / Shift Position (Move Closer / Move Away)
   const handleRollPosition = async (rollData) => {
     try {
-      const inst = rollData.instrument || ((rollData.symbol || '').toUpperCase().includes('SENSEX') ? 'SENSEX' : 'NIFTY');
+      const inst = resolveOrderInstrument(rollData.symbol, null, rollData.instrument);
       const lots = Math.max(1, parseInt(rollData.lots, 10) || 1);
       const lotSize = inst === 'SENSEX' ? 20 : 65;
-      const qty = parseInt(rollData.qty, 10) || (lots * lotSize);
+      const qty = lots * lotSize;
       const safeCurrentLtp = Number(rollData.current_ltp) || 0.5;
       const safeTargetLtp = Number(rollData.target_ltp) || 0.5;
 
@@ -1518,6 +1597,7 @@ export default function App() {
           <TickerBar
             niftyData={niftyOverview}
             sensexData={sensexOverview}
+            strikes={strikes}
             activeInstrument={activeInstrument}
             selectedExpiry={selectedExpiry}
             setSelectedExpiry={setSelectedExpiry}
@@ -1751,8 +1831,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Persistent Cross-Tab Delta Alert Banner (Shows when in Orange or Red zone on ANY other tab) */}
-        {activeTab !== 'greeks' && portfolioGreeks.tier !== 'BLUE' && (
+        {/* Cross-Tab Delta Alert Banner (ORANGE continuous; RED shows 2s every 30s) */}
+        {activeTab !== 'greeks' && (portfolioGreeks.tier === 'ORANGE' || (portfolioGreeks.tier === 'RED' && showCriticalBreachBanner)) && (
           <div
             onClick={() => setActiveTab('greeks')}
             className={`mx-4 my-2 p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all shadow-lg animate-in slide-in-from-top-2 ${
@@ -1848,7 +1928,11 @@ export default function App() {
             mtm={mtm}
             onRefreshPositions={fetchPositions}
             onExecuteHedge={(rec) => {
-              handleSingleOrder(null, rec.action, 0, rec.strike, rec.optType);
+              const chain = strikesCacheRef.current?.[rec.instrument] || [];
+              const match = chain.find((r) => r.strike === rec.strike);
+              const sym = rec.symbol || (match ? (rec.optType === 'CE' ? match.ce_symbol : match.pe_symbol) : `${rec.instrument} ${rec.strike} ${rec.optType}`);
+              const ltp = rec.ltp || (match ? (rec.optType === 'CE' ? match.ce_ltp : match.pe_ltp) : 0);
+              handleSingleOrder(sym, rec.action, ltp, rec.strike, rec.optType, rec.lots, rec.instrument);
             }}
           />
         )}
