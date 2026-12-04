@@ -4,7 +4,7 @@ import math
 import time
 import uuid
 import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any
 from datetime import datetime
 from pathlib import Path
 
@@ -46,6 +46,7 @@ class ExecutionEngine:
         self.global_sl_pct: int = 100
         self._fyers_positions_cache: List[PositionItem] = []
         self._fyers_positions_cached_at: float = 0.0
+        self._target_sl_in_flight: set = set()
         self._load_persisted_paper_state()
         self._load_persisted_live_targets_sl()
         self._load_persisted_global_targets_sl()
@@ -286,7 +287,7 @@ class ExecutionEngine:
         opt_type: Optional[str] = None,
         limit_price: Optional[float] = None
     ) -> List[Dict]:
-        """Executes a single leg with MPO (or explicit limit_price) and Auto-Slicing in exact lot-size multiples."""
+        """Executes a single leg with MPO (or explicit limit_price) and concurrent Auto-Slicing in exact lot-size multiples."""
         real_inst = self.resolve_instrument(instrument, strike, symbol)
         lot_size = self.get_lot_size(real_inst)
         if limit_price is not None and limit_price > 0:
@@ -295,11 +296,12 @@ class ExecutionEngine:
             order_limit = self.calculate_mpo_price(ltp, action)
         slices = self.slice_order_qty(real_inst, qty, strike, symbol)
         slice_count = len(slices)
-        execution_results = []
-        for slice_idx, slice_qty in enumerate(slices):
-            order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
-            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            if is_paper:
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+        if is_paper:
+            execution_results = []
+            for slice_idx, slice_qty in enumerate(slices):
+                order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
                 fill_px = order_limit if (limit_price is not None and limit_price > 0) else ltp
                 self._update_paper_position(
                     symbol=symbol,
@@ -326,22 +328,78 @@ class ExecutionEngine:
                     "message": f"Simulated {action} filled @ ₹{fill_px:.2f} (Limit: ₹{order_limit:.2f})"
                 }
                 self._log_paper_trade(result)
-            else:
-                result = await self._place_live_order(
-                    symbol=symbol,
-                    action=action,
-                    qty=slice_qty,
-                    limit_price=order_limit,
-                    product_type=product_type,
-                    order_id=order_id,
-                    instrument=real_inst,
-                    strike=strike,
-                    opt_type=opt_type
-                )
-                result["tag"] = tag
-            execution_results.append(result)
+                execution_results.append(result)
+                self.order_logs.insert(0, result)
+            return execution_results
+
+        # Live execution: fire ALL slices concurrently with ZERO sequential wait
+        async def _fire_slice(slice_idx: int, slice_qty: int) -> Dict:
+            oid = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+            res = await self._place_live_order(
+                symbol=symbol,
+                action=action,
+                qty=slice_qty,
+                limit_price=order_limit,
+                product_type=product_type,
+                order_id=oid,
+                instrument=real_inst,
+                strike=strike,
+                opt_type=opt_type
+            )
+            res["slice"] = f"{slice_idx + 1}/{slice_count}"
+            res["tag"] = tag
+            res["timestamp"] = timestamp
+            return res
+
+        if slice_count == 1:
+            execution_results = [await _fire_slice(0, slices[0])]
+        else:
+            raw_results = await asyncio.gather(
+                *[_fire_slice(idx, sq) for idx, sq in enumerate(slices)],
+                return_exceptions=True
+            )
+            execution_results = []
+            for idx, r in enumerate(raw_results):
+                if isinstance(r, dict):
+                    execution_results.append(r)
+                else:
+                    execution_results.append({
+                        "order_id": f"ORD-{uuid.uuid4().hex[:8].upper()}",
+                        "symbol": symbol,
+                        "action": action,
+                        "slice": f"{idx + 1}/{slice_count}",
+                        "qty": slices[idx],
+                        "status": "FAILED",
+                        "gateway": "XTS",
+                        "tag": tag,
+                        "timestamp": timestamp,
+                        "message": str(r),
+                    })
+
+        for result in execution_results:
             self.order_logs.insert(0, result)
         return execution_results
+
+    @staticmethod
+    def _resolve_hedge_ltp_fast(instrument: str, hedge_strike: int, opt_type: str, provided_ltp: Optional[float] = None) -> float:
+        """Resolves hedge LTP from in-memory chain/extra ticks in O(1) without network wait."""
+        if provided_ltp is not None and provided_ltp > 0:
+            return float(provided_ltp)
+        try:
+            from option_chain_engine import option_chain_engine
+            ltp = option_chain_engine.get_position_ltp(instrument, hedge_strike, opt_type)
+            if ltp and ltp > 0:
+                return float(ltp)
+            chain = option_chain_engine.chain_cache.get(instrument, {})
+            if chain:
+                nearest_stk = min(chain.keys(), key=lambda s: abs(s - hedge_strike))
+                row = chain[nearest_stk]
+                ref_ltp = float(row.ce_ltp if opt_type == "CE" else row.pe_ltp)
+                if ref_ltp > 0:
+                    return max(5.0, ref_ltp)
+        except Exception:
+            pass
+        return 15.0
 
     async def execute_order(self, req: OrderRequest) -> Dict:
         """
@@ -389,13 +447,13 @@ class ExecutionEngine:
         # 0. If HEDGE is active and action is SELL: execute BUY hedge FIRST and verify before firing SELL!
         if req.use_hedge and action == "SELL":
             hedge_sym = req.hedge_symbol
-            hedge_ltp = req.hedge_ltp if (req.hedge_ltp is not None and req.hedge_ltp > 0) else 5.0
             step = 100 if instrument == "SENSEX" else 50
             offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
             parsed_strike, parsed_opt = self._parse_strike_and_opt(req.symbol)
             opt_type = req.opt_type or (parsed_opt if parsed_opt in ("CE", "PE") else "CE")
             strike = req.strike or parsed_strike or (24100 if instrument == "NIFTY" else 84000)
             hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
+            hedge_ltp = self._resolve_hedge_ltp_fast(instrument, hedge_strike, opt_type, req.hedge_ltp)
             
             # If hedge symbol wasn't resolved by caller, resolve it dynamically
             if not hedge_sym:
@@ -480,13 +538,16 @@ class ExecutionEngine:
                 "total_qty": req.qty,
                 "slices": hedge_slices
             }
+            failed_main = [s for s in (main_slices or []) if s.get("status") in ("FAILED", "REJECTED")]
+            main_ok = bool(main_slices) and len(failed_main) == 0
             return {
-                "success": True,
+                "success": main_ok,
                 "symbol": req.symbol,
                 "action": action,
                 "total_qty": req.qty,
                 "slices": main_slices,
-                "hedge_order": hedge_res
+                "hedge_order": hedge_res,
+                "message": failed_main[0].get("message", "Main SELL order failed at broker") if failed_main else "Order executed"
             }
 
         # Normal single order without hedge
@@ -579,7 +640,7 @@ class ExecutionEngine:
             )
             if all_terminal or asyncio.get_event_loop().time() >= deadline:
                 break
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.05)
 
         tot_filled = 0
         tot_val = 0.0
@@ -639,14 +700,14 @@ class ExecutionEngine:
                 key = f"{instrument}_{ce_hedge_strike}_CE"
                 cat = instrument_master.catalog.get(key, [])
                 req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{instrument} {ce_hedge_strike} CE"
-                req.hedge_ce_ltp = 5.0
-                
+            req.hedge_ce_ltp = self._resolve_hedge_ltp_fast(instrument, ce_hedge_strike, "CE", req.hedge_ce_ltp)
+
             if not req.hedge_pe_symbol:
                 token, seg = instrument_master.resolve_token("", instrument, strike=pe_hedge_strike, opt_type="PE")
                 key = f"{instrument}_{pe_hedge_strike}_PE"
                 cat = instrument_master.catalog.get(key, [])
                 req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{instrument} {pe_hedge_strike} PE"
-                req.hedge_pe_ltp = 5.0
+            req.hedge_pe_ltp = self._resolve_hedge_ltp_fast(instrument, pe_hedge_strike, "PE", req.hedge_pe_ltp)
 
             hedge_coros = []
             hedge_syms = []
@@ -736,17 +797,31 @@ class ExecutionEngine:
                 strike=req.strike
             )
         ]
-        ce_slices, pe_slices = await asyncio.gather(*main_tasks)
+        ce_slices, pe_slices = await asyncio.gather(*main_tasks, return_exceptions=True)
+
+        def _eval_leg(slices_res, sym):
+            if isinstance(slices_res, list):
+                failed = [s for s in slices_res if s.get("status") in ("FAILED", "REJECTED")]
+                ok = bool(slices_res) and len(failed) == 0
+                err = failed[0].get("message", "Order rejected at broker") if failed else None
+                return ok, {"success": ok, "symbol": sym, "action": action, "slices": slices_res, "error": err}
+            return False, {"success": False, "symbol": sym, "action": action, "slices": [], "error": str(slices_res)}
+
+        ce_ok, ce_order = _eval_leg(ce_slices, req.ce_symbol)
+        pe_ok, pe_order = _eval_leg(pe_slices, req.pe_symbol)
+        overall_ok = ce_ok and pe_ok
+        errs = [o["error"] for o in (ce_order, pe_order) if not o["success"] and o.get("error")]
 
         return {
-            "success": True,
+            "success": overall_ok,
             "straddle_strike": req.strike,
             "action": action,
             "lots": req.lots,
             "qty": total_qty,
-            "ce_order": {"success": True, "symbol": req.ce_symbol, "action": action, "slices": ce_slices} if isinstance(ce_slices, list) else {"success": False, "error": str(ce_slices)},
-            "pe_order": {"success": True, "symbol": req.pe_symbol, "action": action, "slices": pe_slices} if isinstance(pe_slices, list) else {"success": False, "error": str(pe_slices)},
-            "hedge_orders": hedge_orders
+            "ce_order": ce_order,
+            "pe_order": pe_order,
+            "hedge_orders": hedge_orders,
+            "message": " | ".join(errs) if errs else "Straddle executed"
         }
 
     def _update_paper_position(
@@ -921,23 +996,21 @@ class ExecutionEngine:
                     if net_qty == 0:
                         continue
 
-                    # Accurate live LTP: strike & option type lookup from chain cache, then XTS LastTradedPrice
+                    # Accurate live LTP: O(1) lookup across active chain + extra OTM ticks, then XTS LastTradedPrice
                     current_ltp = 0.0
                     instrument = "SENSEX" if "SENSEX" in symbol or "BSE" in str(p.get("ExchangeSegment", "")) else "NIFTY"
                     stk, opt_type = self._parse_strike_and_opt(symbol)
 
-                    if stk:
-                        try:
-                            from option_chain_engine import option_chain_engine
-                            chain = option_chain_engine.chain_cache.get(instrument, {})
-                            row = chain.get(stk)
-                            if row:
-                                current_ltp = float(row.ce_ltp if opt_type == "CE" else row.pe_ltp)
-                        except Exception:
-                            pass
+                    try:
+                        from option_chain_engine import option_chain_engine
+                        resolved = option_chain_engine.get_position_ltp(instrument, stk, opt_type, symbol)
+                        if resolved is not None and resolved > 0:
+                            current_ltp = float(resolved)
+                    except Exception:
+                        pass
 
                     if current_ltp <= 0:
-                        current_ltp = float(p.get("LastTradedPrice") or p.get("LTP") or price_map.get(symbol, 0.0) or p.get("NetPrice") or 0.0)
+                        current_ltp = float(price_map.get(symbol, 0.0) or p.get("LastTradedPrice") or p.get("LTP") or p.get("NetPrice") or 0.0)
 
                     if current_ltp <= 0:
                         continue
@@ -949,32 +1022,38 @@ class ExecutionEngine:
                     pos_lots = abs(int(net_qty / lot_size))
 
                     # Live Target Check
-                    if tgt is not None and tgt > 0:
+                    tgt_key = f"{symbol}:TGT"
+                    if tgt is not None and tgt > 0 and tgt_key not in self._target_sl_in_flight:
                         if (is_short and current_ltp <= tgt) or (not is_short and current_ltp >= tgt):
+                            self._target_sl_in_flight.add(tgt_key)
                             print(f"[LIVE TARGET HIT] {symbol} hit target ₹{tgt} (LTP: ₹{current_ltp})! Auto squaring off.")
-                            rule["target"] = None
-                            rule["target_lots"] = None
-                            if not rule.get("sl"):
-                                self.live_targets_sl.pop(symbol, None)
-                            self._save_persisted_live_targets_sl()
-
-                            asyncio.create_task(telegram_notifier.send_message(
-                                f"🎯 <b>Target Hit on Live Position!</b>\n"
-                                f"Symbol: <b>{symbol}</b>\n"
-                                f"Target: <b>₹{tgt:.2f}</b> | LTP: <b>₹{current_ltp:.2f}</b>\n"
-                                f"Auto Squaring Off..."
-                            ))
                             opposing_action = "BUY" if is_short else "SELL"
                             exit_lots = tgt_lots if (tgt_lots and tgt_lots <= pos_lots) else pos_lots
                             exit_qty = exit_lots * lot_size
 
-                            async def _exec_live_target(req_order):
+                            async def _exec_live_target(req_order, sym_key=symbol, flight_key=tgt_key, tgt_val=tgt, ltp_val=current_ltp):
                                 try:
                                     print(f"[LIVE TARGET DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
                                     res = await self.execute_order(req_order)
                                     print(f"[LIVE TARGET RESULT] Success: {res.get('success')}, Details: {res}")
+                                    if res.get("success"):
+                                        r_ref = self.live_targets_sl.get(sym_key)
+                                        if r_ref:
+                                            r_ref["target"] = None
+                                            r_ref["target_lots"] = None
+                                            if not r_ref.get("sl"):
+                                                self.live_targets_sl.pop(sym_key, None)
+                                            self._save_persisted_live_targets_sl()
+                                        asyncio.create_task(telegram_notifier.send_message(
+                                            f"🎯 <b>Target Hit on Live Position!</b>\n"
+                                            f"Symbol: <b>{sym_key}</b>\n"
+                                            f"Target: <b>₹{tgt_val:.2f}</b> | LTP: <b>₹{ltp_val:.2f}</b>\n"
+                                            f"Auto Squared Off!"
+                                        ))
                                 except Exception as ex:
                                     print(f"[LIVE TARGET ERROR] Failed to dispatch order: {ex}")
+                                finally:
+                                    self._target_sl_in_flight.discard(flight_key)
 
                             asyncio.create_task(_exec_live_target(OrderRequest(
                                 symbol=symbol,
@@ -983,36 +1062,45 @@ class ExecutionEngine:
                                 lots=exit_lots,
                                 current_ltp=current_ltp,
                                 instrument=instrument,
-                                is_paper=False
+                                strike=stk,
+                                opt_type=opt_type if opt_type in ("CE", "PE") else None,
+                                is_paper=False,
+                                tag="LIVE_TARGET_EXIT"
                             )))
 
                     # Live Stop Loss Check
-                    if sl is not None and sl > 0:
+                    sl_key = f"{symbol}:SL"
+                    if sl is not None and sl > 0 and sl_key not in self._target_sl_in_flight:
                         if (is_short and current_ltp >= sl) or (not is_short and current_ltp <= sl):
+                            self._target_sl_in_flight.add(sl_key)
                             print(f"[LIVE SL HIT] {symbol} hit SL ₹{sl} (LTP: ₹{current_ltp})! Auto squaring off.")
-                            rule["sl"] = None
-                            rule["sl_lots"] = None
-                            if not rule.get("target"):
-                                self.live_targets_sl.pop(symbol, None)
-                            self._save_persisted_live_targets_sl()
-
-                            asyncio.create_task(telegram_notifier.send_message(
-                                f"🛑 <b>Stop Loss Hit on Live Position!</b>\n"
-                                f"Symbol: <b>{symbol}</b>\n"
-                                f"Stop Loss: <b>₹{sl:.2f}</b> | LTP: <b>₹{current_ltp:.2f}</b>\n"
-                                f"Auto Squaring Off..."
-                            ))
                             opposing_action = "BUY" if is_short else "SELL"
                             exit_lots = sl_lots if (sl_lots and sl_lots <= pos_lots) else pos_lots
                             exit_qty = exit_lots * lot_size
 
-                            async def _exec_live_sl(req_order):
+                            async def _exec_live_sl(req_order, sym_key=symbol, flight_key=sl_key, sl_val=sl, ltp_val=current_ltp):
                                 try:
                                     print(f"[LIVE SL DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
                                     res = await self.execute_order(req_order)
                                     print(f"[LIVE SL RESULT] Success: {res.get('success')}, Details: {res}")
+                                    if res.get("success"):
+                                        r_ref = self.live_targets_sl.get(sym_key)
+                                        if r_ref:
+                                            r_ref["sl"] = None
+                                            r_ref["sl_lots"] = None
+                                            if not r_ref.get("target"):
+                                                self.live_targets_sl.pop(sym_key, None)
+                                            self._save_persisted_live_targets_sl()
+                                        asyncio.create_task(telegram_notifier.send_message(
+                                            f"🛑 <b>Stop Loss Hit on Live Position!</b>\n"
+                                            f"Symbol: <b>{sym_key}</b>\n"
+                                            f"Stop Loss: <b>₹{sl_val:.2f}</b> | LTP: <b>₹{ltp_val:.2f}</b>\n"
+                                            f"Auto Squared Off!"
+                                        ))
                                 except Exception as ex:
                                     print(f"[LIVE SL ERROR] Failed to dispatch order: {ex}")
+                                finally:
+                                    self._target_sl_in_flight.discard(flight_key)
 
                             asyncio.create_task(_exec_live_sl(OrderRequest(
                                 symbol=symbol,
@@ -1021,7 +1109,10 @@ class ExecutionEngine:
                                 lots=exit_lots,
                                 current_ltp=current_ltp,
                                 instrument=instrument,
-                                is_paper=False
+                                strike=stk,
+                                opt_type=opt_type if opt_type in ("CE", "PE") else None,
+                                is_paper=False,
+                                tag="LIVE_SL_EXIT"
                             )))
 
     def get_positions(self, is_paper: bool = True) -> List[PositionItem]:
@@ -1153,17 +1244,13 @@ class ExecutionEngine:
     async def square_off_all(self, is_paper: bool = True, pct: int = 100) -> Dict:
         """
         Emergency / Auto square off open positions (full or partial based on pct: 25, 50, 75, 100):
-        Squares off SHORT legs first, then LONG hedges so broker margin never spikes.
+        Fires ALL SHORT legs concurrently first, then ALL LONG hedges concurrently with zero artificial wait.
         """
         positions = self.get_positions(is_paper)
         if not positions:
             return {"message": "No open positions to square off.", "count": 0}
 
-        # Close SHORT legs (qty < 0) before LONG hedges (qty > 0) for margin safety
-        sorted_positions = sorted(positions, key=lambda p: 0 if p.qty < 0 else 1)
-
-        results = []
-        for pos in sorted_positions:
+        def _build_req(pos: PositionItem) -> OrderRequest:
             opposing_action = "SELL" if pos.qty > 0 else "BUY"
             lot_size = self.get_lot_size(pos.instrument, symbol=pos.symbol)
             total_lots = abs(pos.lots)
@@ -1172,40 +1259,39 @@ class ExecutionEngine:
                 lots_to_close = min(lots_to_close, total_lots)
             else:
                 lots_to_close = total_lots
-            
-            qty_to_close = lots_to_close * lot_size
-
-            req = OrderRequest(
+            return OrderRequest(
                 symbol=pos.symbol,
                 action=opposing_action,
-                qty=qty_to_close,
+                qty=lots_to_close * lot_size,
                 lots=lots_to_close,
                 current_ltp=pos.ltp,
                 instrument=pos.instrument,
+                strike=pos.strike,
+                opt_type=pos.option_type if pos.option_type in ("CE", "PE") else None,
                 product_type=pos.product_type,
                 is_paper=is_paper,
                 tag=f"AUTO_BOOK_{pct}PCT" if pct < 100 else "PANIC_SQUARE_OFF"
             )
-            res = await self.execute_order(req)
-            results.append(res)
+
+        short_reqs = [_build_req(p) for p in positions if p.qty < 0]
+        long_reqs = [_build_req(p) for p in positions if p.qty >= 0]
+
+        results = []
+        if short_reqs:
+            results.extend(await asyncio.gather(*[self.execute_order(r) for r in short_reqs], return_exceptions=True))
+        if long_reqs:
+            results.extend(await asyncio.gather(*[self.execute_order(r) for r in long_reqs], return_exceptions=True))
 
         return {
             "message": f"Successfully squared off {pct}% across {len(positions)} positions.",
             "count": len(positions),
-            "details": results
-        }
-
-        return {
-            "message": f"Successfully squared off {len(positions)} positions.",
-            "count": len(positions),
-            "details": results
+            "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results]
         }
 
     async def square_off_strategy(self, strategy: str, is_paper: bool = True) -> Dict:
         """
         Strategy-specific square off:
-        Squares off only open positions matching the specified strategy_tag (e.g. RANGEFLOW, STRADDLE, MANUAL).
-        Leaves other strategies completely untouched.
+        Squares off only open positions matching the specified strategy_tag concurrently.
         """
         target_tag = strategy.upper()
         positions = self.get_positions(is_paper)
@@ -1217,27 +1303,35 @@ class ExecutionEngine:
                 "count": 0
             }
 
-        results = []
-        for pos in matching:
+        def _build_req(pos: PositionItem) -> OrderRequest:
             opposing_action = "SELL" if pos.qty > 0 else "BUY"
-            req = OrderRequest(
+            return OrderRequest(
                 symbol=pos.symbol,
                 action=opposing_action,
                 qty=abs(pos.qty),
                 lots=abs(pos.lots),
                 current_ltp=pos.ltp,
                 instrument=pos.instrument,
+                strike=pos.strike,
+                opt_type=pos.option_type if pos.option_type in ("CE", "PE") else None,
                 product_type=pos.product_type,
                 is_paper=is_paper,
                 tag=f"SQUARE_OFF_{target_tag}"
             )
-            res = await self.execute_order(req)
-            results.append(res)
+
+        short_reqs = [_build_req(p) for p in matching if p.qty < 0]
+        long_reqs = [_build_req(p) for p in matching if p.qty >= 0]
+        results = []
+        if short_reqs:
+            results.extend(await asyncio.gather(*[self.execute_order(r) for r in short_reqs], return_exceptions=True))
+        if long_reqs:
+            results.extend(await asyncio.gather(*[self.execute_order(r) for r in long_reqs], return_exceptions=True))
 
         return {
             "success": True,
             "message": f"Successfully squared off {len(matching)} {target_tag} position(s).",
-            "count": len(matching)
+            "count": len(matching),
+            "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results]
         }
 
     async def _place_live_order(
@@ -1531,9 +1625,15 @@ class ExecutionEngine:
                         try:
                             from nifty_martingale_engine import nifty_martingale_engine
                             for leg in (getattr(nifty_martingale_engine, "ce_leg", None), getattr(nifty_martingale_engine, "pe_leg", None)):
-                                if leg and leg.get("state") == "IN_TRADE" and symbol == leg.get("symbol"):
-                                    strat_tag = "MARTINGALE"
-                                    break
+                                if leg and leg.get("state") == "IN_TRADE":
+                                    if symbol == leg.get("symbol") or (
+                                        instrument == "NIFTY"
+                                        and strike is not None
+                                        and int(strike) == int(leg.get("strike") or 0)
+                                        and opt_type == leg.get("side")
+                                    ):
+                                        strat_tag = "MARTINGALE"
+                                        break
                         except Exception:
                             pass
                     if strat_tag == "MANUAL" and hasattr(self, "order_logs"):
@@ -1715,7 +1815,7 @@ class ExecutionEngine:
                 slices=close_slices,
                 fallback_ltp=close_ltp,
                 is_paper=False,
-                wait_seconds=3.5,
+                wait_seconds=1.5,
             )
             if int(close_fill.get("filled_qty", 0)) <= 0:
                 err_msg = f"Closing {close_action} {req.symbol} has not filled yet at XTS"
@@ -1726,10 +1826,8 @@ class ExecutionEngine:
                     "close_res": close_res,
                     "open_res": None,
                 }
-            # Brief pause so broker RMS margin cache settles cleanly before firing SELL
-            await asyncio.sleep(0.12)
 
-        # STEP 2: Fire OPENING leg (new SELL / BUY strike) now that margin is freed
+        # STEP 2: Fire OPENING leg (new SELL / BUY strike) immediately now that margin is freed
         print(f"[ExecutionEngine] 🔄 ROLL STEP 2: Opening {open_order.symbol} ({open_action} {roll_qty} qty @ ~₹{open_ltp:.2f})...")
         open_res = await self.execute_order(open_order)
         open_slices = open_res.get("slices", []) if isinstance(open_res, dict) else []
@@ -1748,7 +1846,7 @@ class ExecutionEngine:
                 slices=open_slices,
                 fallback_ltp=open_ltp,
                 is_paper=False,
-                wait_seconds=2.5,
+                wait_seconds=0.8,
             )
             if int(open_fill.get("filled_qty", 0)) <= 0 and not open_fill.get("open_order_ids"):
                 return {

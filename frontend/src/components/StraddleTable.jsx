@@ -4,6 +4,7 @@ import { Shield } from 'lucide-react';
 export default function StraddleTable({
   strikes,
   atmStrike,
+  strikeRange = 5,
   onSingleOrder,
   onStraddleOrder,
   universalLots,
@@ -14,11 +15,21 @@ export default function StraddleTable({
 }) {
   const isSensex = activeInstrument === 'SENSEX';
   const lotSize = isSensex ? 20 : 65;
+  const step = isSensex ? 100 : 50;
   const orderQty = universalLots * lotSize;
-  // Filter out any transient mismatched strikes from prior tab state
-  const displayStrikes = Array.isArray(strikes)
+  // Filter out transient mismatched strikes and enforce selected ATM +- strikeRange (default +-5)
+  const instStrikes = Array.isArray(strikes)
     ? strikes.filter((row) => (isSensex ? row.strike > 50000 : row.strike < 50000))
     : [];
+  const effectiveAtm =
+    atmStrike ||
+    instStrikes.find((row) => row.is_atm)?.strike ||
+    instStrikes[Math.floor(instStrikes.length / 2)]?.strike ||
+    0;
+  const displayStrikes =
+    effectiveAtm > 0 && strikeRange > 0
+      ? instStrikes.filter((row) => Math.abs(row.strike - effectiveAtm) <= strikeRange * step)
+      : instStrikes;
 
   const isLoading = displayStrikes.length === 0;
 

@@ -38,18 +38,44 @@ class XTSInteractiveClient:
         self._login_lock = asyncio.Lock()
         self._last_login_success_at: float = 0.0
         self._is_dealer_account: Optional[bool] = None
-        self._order_lock = asyncio.Lock()
-        self._last_order_time: float = 0.0
-        self._min_order_interval: float = 0.12  # Minimum 120ms spacing (~8 req/s max) to strictly prevent HTTP 429
         self._http_client: Optional[httpx.AsyncClient] = None
+        self._order_http_client: Optional[httpx.AsyncClient] = None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = httpx.AsyncClient(
-                timeout=4.0,
-                limits=httpx.Limits(max_keepalive_connections=15, max_connections=30)
+                timeout=httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0),
+                limits=httpx.Limits(max_keepalive_connections=15, max_connections=30, keepalive_expiry=10.0)
             )
         return self._http_client
+
+    def _get_order_client(self) -> httpx.AsyncClient:
+        if self._order_http_client is None or self._order_http_client.is_closed:
+            self._order_http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0),
+                limits=httpx.Limits(max_keepalive_connections=25, max_connections=50, keepalive_expiry=10.0)
+            )
+        return self._order_http_client
+
+    async def _reset_order_client(self) -> None:
+        old = self._order_http_client
+        self._order_http_client = None
+        if old is not None and not old.is_closed:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _safe_json(res: httpx.Response) -> Dict:
+        try:
+            data = res.json()
+            return data if isinstance(data, dict) else {"raw": data}
+        except Exception:
+            return {
+                "type": "error",
+                "description": f"HTTP {res.status_code}: {(res.text or '').strip()[:200] or 'Invalid JSON response'}"
+            }
 
     def _get_interactive_url(self, endpoint: str) -> str:
         endpoint = endpoint.lstrip("/")
@@ -102,9 +128,9 @@ class XTSInteractiveClient:
                             self._is_dealer_account = True
                         print(f"[XTS] Connected! UserID: {user_id}, ClientCodes: {client_codes}")
                         
-                        # Immediately fetch live balance & positions on login
-                        await self.get_balance(force=True)
-                        await self.get_positions(force=True)
+                        # Refresh balance & positions in background so login() returns immediately for instant orders
+                        asyncio.create_task(self.get_balance(force=True))
+                        asyncio.create_task(self.get_positions(force=True))
                         
                         return {
                             "success": True,
@@ -174,22 +200,33 @@ class XTSInteractiveClient:
         }
 
         try:
-            client = self._get_client()
-            
-            # Strict Rate Limiting / Queue Lock: Prevents HTTP 429 rate limit errors
-            async with self._order_lock:
-                now = time.time()
-                elapsed = now - self._last_order_time
-                if elapsed < self._min_order_interval:
-                    await asyncio.sleep(self._min_order_interval - elapsed)
-                
-                res = await client.post(url, json=payload, headers=self._get_headers())
-                self._last_order_time = time.time()
+            res = None
+            data: Dict = {}
+            for attempt in range(3):
+                client = self._get_order_client()
+                try:
+                    res = await client.post(url, json=payload, headers=self._get_headers())
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as net_err:
+                    # Stale keepalive socket or transient connect drop: reset pool and retry immediately (0ms wait)
+                    await self._reset_order_client()
+                    if attempt < 2:
+                        continue
+                    return {"success": False, "message": f"XTS connection error: {type(net_err).__name__}: {net_err}"}
 
-            data = res.json()
+                data = self._safe_json(res)
+                if res.status_code == 429 and attempt < 2:
+                    await asyncio.sleep(0.12 * (attempt + 1))
+                    continue
+                if self._is_token_error(res, data) and attempt < 2:
+                    login_res = await self.login()
+                    if login_res.get("success"):
+                        continue
+                break
+
             if data.get("type") == "success":
                 app_order_id = data.get("result", {}).get("AppOrderID")
                 self._last_positions_time = 0.0  # Immediately bust positions cache on order placement
+                self._last_orders_time = 0.0
                 
                 # Send instant Telegram Alert in background without blocking order execution
                 asyncio.create_task(telegram_notifier.send_message(
@@ -205,9 +242,10 @@ class XTSInteractiveClient:
                     "order_id": app_order_id,
                     "data": data
                 }
-            return {"success": False, "message": data.get("description", "Order placement failed")}
+            err_msg = data.get("description") or (f"HTTP {res.status_code}" if res is not None else "Order placement failed")
+            return {"success": False, "message": err_msg, "data": data}
         except Exception as e:
-            return {"success": False, "message": str(e)}
+            return {"success": False, "message": f"{type(e).__name__}: {e}" if str(e) == "" else str(e)}
 
     @staticmethod
     def parse_order_record(order: Dict) -> Dict:
@@ -349,23 +387,27 @@ class XTSInteractiveClient:
         url = self._get_interactive_url(f"orders?appOrderID={int(app_order_id)}&clientID={client_code}")
 
         try:
-            client = self._get_client()
-            async with self._order_lock:
-                now = time.time()
-                elapsed = now - self._last_order_time
-                if elapsed < self._min_order_interval:
-                    await asyncio.sleep(self._min_order_interval - elapsed)
-                res = await client.delete(url, headers=self._get_headers())
-                self._last_order_time = time.time()
+            res = None
+            data: Dict = {}
+            for attempt in range(3):
+                client = self._get_order_client()
+                try:
+                    res = await client.delete(url, headers=self._get_headers())
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as net_err:
+                    await self._reset_order_client()
+                    if attempt < 2:
+                        continue
+                    return {"success": False, "order_id": int(app_order_id), "message": f"{type(net_err).__name__}: {net_err}"}
 
-            data = res.json()
-            if self._is_token_error(res, data):
-                login_res = await self.login()
-                if login_res.get("success"):
-                    async with self._order_lock:
-                        res = await client.delete(url, headers=self._get_headers())
-                        self._last_order_time = time.time()
-                    data = res.json()
+                data = self._safe_json(res)
+                if res.status_code == 429 and attempt < 2:
+                    await asyncio.sleep(0.12 * (attempt + 1))
+                    continue
+                if self._is_token_error(res, data) and attempt < 2:
+                    login_res = await self.login()
+                    if login_res.get("success"):
+                        continue
+                break
 
             if data.get("type") == "success":
                 self._last_orders_time = 0.0
@@ -377,7 +419,7 @@ class XTSInteractiveClient:
                 "data": data,
             }
         except Exception as e:
-            return {"success": False, "order_id": int(app_order_id), "message": str(e)}
+            return {"success": False, "order_id": int(app_order_id), "message": f"{type(e).__name__}: {e}" if str(e) == "" else str(e)}
 
     async def get_positions(self, force: bool = False) -> List[Dict]:
         """

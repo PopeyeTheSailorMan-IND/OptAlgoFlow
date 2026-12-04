@@ -296,16 +296,17 @@ class FyersWebSocketManager:
         """
         while True:
             try:
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(1.5)
                 if not option_chain_engine.is_market_open():
                     continue
 
                 report = feed_monitor.get_health_report(market_open=True)
+                tick_age = report.get("seconds_since_last_tick")
 
                 # Full stall (>20s no WS tick during market hours): single-owner reconnect + REST sync
                 if report.get("is_stalled"):
                     if not self._reconnecting:
-                        elapsed = report.get("seconds_since_last_tick") or 0
+                        elapsed = tick_age or 0
                         feed_monitor.record_stall_event(
                             elapsed_seconds=elapsed,
                             action_taken="Auto-reconnect triggered (>20s stall) & REST sync fallback",
@@ -313,7 +314,7 @@ class FyersWebSocketManager:
                         self.trigger_reconnect()
 
                     now = time.time()
-                    if (now - self._last_quiet_sync_at) >= 3.0:
+                    if (now - self._last_quiet_sync_at) >= 2.0:
                         from fyers_client import fyers_client_wrapper
                         if fyers_client_wrapper.is_connected and (self._rest_sync_task is None or self._rest_sync_task.done()):
                             self._last_quiet_sync_at = now
@@ -321,10 +322,10 @@ class FyersWebSocketManager:
                                 asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
                             )
 
-                # Quiet feed (>5s no WS tick, <=20s): fast REST sync WITHOUT tearing down socket
-                elif report.get("is_quiet"):
+                # Quiet feed (>2.5s no WS tick, <=20s): fast REST sync WITHOUT tearing down socket
+                elif report.get("is_quiet") or (tick_age is not None and tick_age > 2.5):
                     now = time.time()
-                    if (now - self._last_quiet_sync_at) >= 3.0:
+                    if (now - self._last_quiet_sync_at) >= 2.0:
                         from fyers_client import fyers_client_wrapper
                         if fyers_client_wrapper.is_connected and (self._rest_sync_task is None or self._rest_sync_task.done()):
                             self._last_quiet_sync_at = now

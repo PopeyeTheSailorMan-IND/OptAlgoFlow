@@ -458,8 +458,13 @@ class SensexVwapBreakdownEngine:
             ce_p = 0.0
             pe_p = 0.0
             if chain_quotes and strike in chain_quotes:
-                ce_p = float(chain_quotes[strike].get("CE", 0.0) or 0.0)
-                pe_p = float(chain_quotes[strike].get("PE", 0.0) or 0.0)
+                item = chain_quotes[strike]
+                if hasattr(item, "ce_ltp"):
+                    ce_p = float(item.ce_ltp or 0.0)
+                    pe_p = float(item.pe_ltp or 0.0)
+                elif isinstance(item, dict):
+                    ce_p = float(item.get("CE", item.get("ce_ltp", 0.0)) or 0.0)
+                    pe_p = float(item.get("PE", item.get("pe_ltp", 0.0)) or 0.0)
             elif strike in chain:
                 ce_p = float(chain[strike].ce_ltp or 0.0)
                 pe_p = float(chain[strike].pe_ltp or 0.0)

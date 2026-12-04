@@ -52,10 +52,26 @@ export default function App() {
   const strikeRangeRef = useRef(5);
   const activeInstrumentRef = useRef(defaultInst);
   const strikesCacheRef = useRef({ NIFTY: [], SENSEX: [] });
+  const overviewsRef = useRef({ NIFTY: null, SENSEX: null });
   const isPaperModeRef = useRef(false);
   strikeRangeRef.current = strikeRange;
   activeInstrumentRef.current = activeInstrument;
   isPaperModeRef.current = isPaperMode;
+
+  const filterStrikesByRange = (list, inst, range, overviewOverride = null) => {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const r = Number(range) || 5;
+    const step = inst === 'SENSEX' ? 100 : 50;
+    const ov = overviewOverride || overviewsRef.current[inst];
+    const atm =
+      ov?.atm_strike ||
+      list.find((row) => row.is_atm)?.strike ||
+      list[Math.floor(list.length / 2)]?.strike;
+    if (!atm) return list;
+    const minS = atm - r * step;
+    const maxS = atm + r * step;
+    return list.filter((row) => row.strike >= minS && row.strike <= maxS);
+  };
 
   const [strikes, setStrikes] = useState([]);
   const [niftyOverview, setNiftyOverview] = useState(null);
@@ -282,11 +298,13 @@ export default function App() {
       const res = await fetch(`${API_BASE}/api/strikes/${inst}?range=${range}`);
       const data = await res.json();
       if (Array.isArray(data)) {
-        // Cache strikes for this instrument
-        strikesCacheRef.current[inst] = data;
+        // Keep wider cache intact for PositionDrawer & Strike Pickers
+        if (data.length >= (strikesCacheRef.current[inst]?.length || 0)) {
+          strikesCacheRef.current[inst] = data;
+        }
         // Race condition guard: ignore stale responses from prior poll cycles
         if (range === strikeRangeRef.current && inst === activeInstrumentRef.current) {
-          setStrikes(data);
+          setStrikes(filterStrikesByRange(data, inst, range));
         }
       }
     } catch (e) {
@@ -298,21 +316,17 @@ export default function App() {
   const fetchAllStrikes = async (rangeOverride) => {
     const range = rangeOverride !== undefined ? rangeOverride : strikeRangeRef.current;
     const cacheRange = Math.max(20, range);
+    const shouldExpand = range > 10 ? 'true' : 'false';
     try {
-      const res = await fetch(`${API_BASE}/api/strikes-all?range=${cacheRange}`);
+      const res = await fetch(`${API_BASE}/api/strikes-all?range=${cacheRange}&expand=${shouldExpand}`);
       if (res.ok) {
         const data = await res.json();
         if (data && data.NIFTY && data.SENSEX) {
           strikesCacheRef.current = { NIFTY: data.NIFTY, SENSEX: data.SENSEX };
           const inst = activeInstrumentRef.current;
           const fullList = data[inst] || [];
-          const overview = inst === 'NIFTY' ? niftyOverview : sensexOverview;
-          const atm = overview?.atm_strike;
-          const step = inst === 'NIFTY' ? 50 : 100;
-          const activeList = atm
-            ? fullList.filter((r) => r.strike >= atm - range * step && r.strike <= atm + range * step)
-            : fullList;
-          if (Array.isArray(activeList) && activeList.length > 0) {
+          const activeList = filterStrikesByRange(fullList, inst, range);
+          if (Array.isArray(activeList) && activeList.length > 0 && range === strikeRangeRef.current) {
             setStrikes(activeList);
           }
           return;
@@ -329,6 +343,14 @@ export default function App() {
     const parsed = parseInt(newVal, 10) || 5;
     strikeRangeRef.current = parsed;
     setStrikeRange(parsed);
+    const inst = activeInstrumentRef.current;
+    const cached = strikesCacheRef.current[inst];
+    if (Array.isArray(cached) && cached.length > 0) {
+      const immediate = filterStrikesByRange(cached, inst, parsed);
+      if (immediate.length > 0) {
+        setStrikes(immediate);
+      }
+    }
     fetchAllStrikes(parsed);
   };
 
@@ -337,10 +359,10 @@ export default function App() {
     activeInstrumentRef.current = newInst;
     setActiveInstrument(newInst);
 
-    // 1. INSTANT ZERO-LATENCY SWITCH from in-memory cache
+    // 1. INSTANT ZERO-LATENCY SWITCH from in-memory cache (strictly filtered to active strikeRange)
     const cached = strikesCacheRef.current[newInst];
     if (cached && cached.length > 0) {
-      setStrikes(cached);
+      setStrikes(filterStrikesByRange(cached, newInst, strikeRangeRef.current));
     }
 
     // 2. Refresh strikes in background
@@ -353,8 +375,16 @@ export default function App() {
         fetch(`${API_BASE}/api/overview/NIFTY`),
         fetch(`${API_BASE}/api/overview/SENSEX`)
       ]);
-      if (nRes.ok) setNiftyOverview(await nRes.json());
-      if (sRes.ok) setSensexOverview(await sRes.json());
+      if (nRes.ok) {
+        const nData = await nRes.json();
+        overviewsRef.current.NIFTY = nData;
+        setNiftyOverview(nData);
+      }
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        overviewsRef.current.SENSEX = sData;
+        setSensexOverview(sData);
+      }
       return nRes.ok && sRes.ok;
     } catch (e) {
       console.error('Error fetching overview:', e);
@@ -531,8 +561,14 @@ export default function App() {
         }
       }
 
-      if (msg.nifty) setNiftyOverview(msg.nifty);
-      if (msg.sensex) setSensexOverview(msg.sensex);
+      if (msg.nifty) {
+        overviewsRef.current.NIFTY = msg.nifty;
+        setNiftyOverview(msg.nifty);
+      }
+      if (msg.sensex) {
+        overviewsRef.current.SENSEX = msg.sensex;
+        setSensexOverview(msg.sensex);
+      }
       if (msg.margin) setMarginData(msg.margin);
       if (msg.mtm_live) setLiveMtm(msg.mtm_live);
       if (msg.mtm_paper) setPaperMtm(msg.mtm_paper);
@@ -562,22 +598,24 @@ export default function App() {
       }
 
       if (msg.nifty_strikes && msg.sensex_strikes) {
-        // Keep full wide strike cache (ATM +- 20+) for PositionDrawer Move Closer/Away & Strike Pickers
-        strikesCacheRef.current = { NIFTY: msg.nifty_strikes, SENSEX: msg.sensex_strikes };
-
-        const currentRange = strikeRangeRef.current;
-        const filterRange = (list, overview) => {
-          if (!overview || !overview.atm_strike) return list;
-          const atm = overview.atm_strike;
-          const step = overview.instrument === 'NIFTY' ? 50 : 100;
-          const minS = atm - (currentRange * step);
-          const maxS = atm + (currentRange * step);
-          return list.filter(r => r.strike >= minS && r.strike <= maxS);
+        // Merge incoming ATM +- 10+ live ticks into existing wide strike cache (ATM +- 20)
+        const mergeWide = (prevWide, incoming) => {
+          if (!Array.isArray(prevWide) || prevWide.length <= incoming.length) return incoming;
+          const byStrike = new Map();
+          prevWide.forEach((r) => byStrike.set(r.strike, r));
+          incoming.forEach((r) => byStrike.set(r.strike, r));
+          return Array.from(byStrike.values()).sort((a, b) => a.strike - b.strike);
+        };
+        strikesCacheRef.current = {
+          NIFTY: mergeWide(strikesCacheRef.current?.NIFTY, msg.nifty_strikes),
+          SENSEX: mergeWide(strikesCacheRef.current?.SENSEX, msg.sensex_strikes)
         };
 
-        const activeList = activeInstrumentRef.current === 'NIFTY'
-          ? filterRange(msg.nifty_strikes, msg.nifty)
-          : filterRange(msg.sensex_strikes, msg.sensex);
+        const currentRange = strikeRangeRef.current;
+        const activeInst = activeInstrumentRef.current;
+        const activeList = activeInst === 'NIFTY'
+          ? filterStrikesByRange(msg.nifty_strikes, 'NIFTY', currentRange, msg.nifty)
+          : filterStrikesByRange(msg.sensex_strikes, 'SENSEX', currentRange, msg.sensex);
         if (activeList && activeList.length > 0) {
           setStrikes(activeList);
         }
@@ -768,7 +806,9 @@ export default function App() {
         );
         fetchPositions();
       } else {
-        showToast('Order Failed', data.message || 'Broker rejected order', 'error');
+        const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Broker rejected order';
+        showToast('Order Failed', errDetail, 'error');
+        fetchPositions();
       }
     } catch (e) {
       showToast('Order Failed', e.message, 'error');
@@ -824,6 +864,10 @@ export default function App() {
           `Simultaneously executed CE & PE legs (${universalLots} Lots / ${totalQty} Qty)${hedgeMsg} ${isPaperMode ? '(System Saved)' : 'via XTS'}.`,
           'success'
         );
+        fetchPositions();
+      } else {
+        const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Straddle order failed at broker';
+        showToast('Straddle Order Failed', errDetail, 'error', 6500);
         fetchPositions();
       }
     } catch (e) {
@@ -1415,6 +1459,7 @@ export default function App() {
           PAUSE_PE: 'PE Leg Paused'
         };
         showToast('NIFTY Martingale Buy', labelMap[mode] || `Mode set to ${mode}`, 'success');
+        fetchPositions();
       }
     } catch (err) {
       console.error('Failed to switch Martingale mode:', err);
@@ -1858,6 +1903,7 @@ export default function App() {
           <StraddleTable
             strikes={strikes}
             atmStrike={atmStrike}
+            strikeRange={strikeRange}
             onSingleOrder={handleSingleOrder}
             onStraddleOrder={handleStraddleOrder}
             universalLots={universalLots}
@@ -1903,6 +1949,7 @@ export default function App() {
           <NiftyMartingaleView
             martingaleData={niftyMartingaleData}
             niftyStrikes={strikesCacheRef.current?.NIFTY || []}
+            niftyOverview={niftyOverview}
             isPaperMode={isPaperMode}
             onUpdateConfig={handleUpdateMartingaleConfig}
             onSetMode={handleSetMartingaleMode}

@@ -27,6 +27,11 @@ export default function Header({
   onOpenDiagnostics
 }) {
   const [now, setNow] = useState(() => Date.now());
+  const [lotsText, setLotsText] = useState(String(universalLots || 1));
+
+  useEffect(() => {
+    setLotsText(String(universalLots || 1));
+  }, [universalLots]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -184,8 +189,21 @@ export default function Header({
               type="number"
               min="1"
               max="500"
-              value={universalLots}
-              onChange={(e) => setUniversalLots(Math.max(1, parseInt(e.target.value) || 1))}
+              value={lotsText}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setLotsText(raw);
+                const parsed = parseInt(raw, 10);
+                if (Number.isFinite(parsed) && parsed >= 1) {
+                  setUniversalLots(Math.min(500, parsed));
+                }
+              }}
+              onBlur={() => {
+                const parsed = parseInt(lotsText, 10);
+                const safe = Number.isFinite(parsed) && parsed >= 1 ? Math.min(500, parsed) : 1;
+                setUniversalLots(safe);
+                setLotsText(String(safe));
+              }}
               className="w-12 text-center text-xs font-bold text-slate-900 bg-transparent focus:outline-none"
             />
             <div className="flex flex-col -my-0.5">

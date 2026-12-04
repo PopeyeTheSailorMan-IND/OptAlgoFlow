@@ -21,6 +21,7 @@ import {
 export default function NiftyMartingaleView({
   martingaleData,
   niftyStrikes = [],
+  niftyOverview = null,
   isPaperMode,
   onUpdateConfig,
   onSetMode,
@@ -35,7 +36,8 @@ export default function NiftyMartingaleView({
   const lockedAtm = md.locked_atm_strike;
   const entrySpot = md.entry_spot;
   const lockedAt = md.locked_at_time;
-  const currentSpot = md.current_spot || 0;
+  const currentSpot = niftyOverview?.spot_ltp || md.current_spot || 0;
+  const liveAtm = niftyOverview?.atm_strike || lockedAtm || (currentSpot ? Math.round(currentSpot / 50) * 50 : 0);
 
   const ceLeg = md.ce_leg || {};
   const peLeg = md.pe_leg || {};
@@ -181,6 +183,22 @@ export default function NiftyMartingaleView({
     const netPnl = leg.pnl || 0;
     const pendingOrders = (leg.pending_orders || []).filter(
       (p) => p.status === 'OPEN' || p.status === 'PARTIAL'
+    );
+    const pendingSellOrder =
+      leg.pending_sell_order &&
+      (leg.pending_sell_order.status === 'OPEN' || leg.pending_sell_order.status === 'PARTIAL')
+        ? leg.pending_sell_order
+        : null;
+    const activeStrike = Number(leg.custom_strike || leg.strike || lockedAtm || liveAtm || 0);
+    const matchedRow = activeStrike
+      ? niftyStrikes.find((r) => Number(r.strike) === activeStrike)
+      : null;
+    const matchedLtp = matchedRow ? Number(isCE ? matchedRow.ce_ltp : matchedRow.pe_ltp) : 0;
+    const liveLegLtp = matchedLtp > 0 ? matchedLtp : Number(leg.current_ltp || 0);
+    const quickStrikes = (
+      liveAtm > 0
+        ? niftyStrikes.filter((r) => Math.abs(Number(r.strike) - liveAtm) <= 5 * 50)
+        : niftyStrikes.slice(0, 11)
     );
 
     return (
@@ -367,6 +385,56 @@ export default function NiftyMartingaleView({
               )}
             </div>
           </div>
+
+          {/* Live Ticking Strike Rates Strip (ATM +- 5) */}
+          {quickStrikes.length > 0 && (
+            <div className="w-full pt-2 mt-1 border-t border-slate-200/70">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  Live {side} Rates (Click Strike to Select)
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  Spot: ₹{Number(currentSpot || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-1.5">
+                {quickStrikes.map((row) => {
+                  const sNum = Number(row.strike);
+                  const rowLtp = Number(isCE ? row.ce_ltp : row.pe_ltp) || 0;
+                  const isSelected = activeStrike === sNum;
+                  const isRowAtm = liveAtm === sNum || row.is_atm;
+                  return (
+                    <button
+                      key={sNum}
+                      type="button"
+                      disabled={isTrade}
+                      onClick={() => handleStrikeChange(side, String(sNum))}
+                      title={isTrade ? 'Exit open trade before changing strike' : `Select NIFTY ${sNum} ${side}`}
+                      className={`px-2 py-1.5 rounded-xl border text-left transition-all font-mono disabled:opacity-60 disabled:cursor-not-allowed ${
+                        isSelected
+                          ? isCE
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-purple-600 text-white border-purple-600 shadow-xs'
+                          : isRowAtm
+                          ? 'bg-amber-50/90 hover:bg-amber-100 text-slate-900 border-amber-300'
+                          : 'bg-white hover:bg-slate-100 text-slate-800 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-bold">
+                        <span>{sNum}</span>
+                        {isRowAtm && (
+                          <span className={isSelected ? 'text-amber-200' : 'text-amber-700'}>ATM</span>
+                        )}
+                      </div>
+                      <div className={`text-xs font-black tabular-nums ${isSelected ? 'text-white' : isCE ? 'text-blue-700' : 'text-purple-700'}`}>
+                        ₹{rowLtp.toFixed(2)}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Pricing & Target Grid */}
@@ -385,8 +453,8 @@ export default function NiftyMartingaleView({
 
           <div className="bg-white/85 backdrop-blur-md p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
             <span className="text-slate-500 block text-[10px] uppercase tracking-wide font-bold">Current LTP</span>
-            <span className="text-base font-mono font-black text-indigo-700 mt-0.5 block">
-              {leg.current_ltp ? `₹${Number(leg.current_ltp).toFixed(2)}` : '—'}
+            <span className="text-base font-mono font-black text-indigo-700 mt-0.5 block tabular-nums">
+              {liveLegLtp > 0 ? `₹${liveLegLtp.toFixed(2)}` : '—'}
             </span>
             <span className="text-[10px] text-slate-500 block mt-0.5">
               {leg.weighted_avg_price ? `Avg: ₹${Number(leg.weighted_avg_price).toFixed(2)}` : 'No open lots'}
@@ -464,6 +532,34 @@ export default function NiftyMartingaleView({
           </div>
         )}
 
+        {/* Pre-Placed Resting Target SELL LIMIT Order */}
+        {pendingSellOrder && (
+          <div className="mt-3 p-3 rounded-2xl bg-emerald-50/90 border border-emerald-200 text-xs space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-emerald-900 uppercase text-[10px] tracking-wider flex items-center gap-1">
+                <Target className="w-3 h-3 text-emerald-600" />
+                Armed Target SELL LIMIT Order ({isPaperMode ? 'Paper Sim' : 'Live XTS'})
+              </span>
+              <span className="text-[10px] text-emerald-700 font-semibold">
+                Cancel &amp; replace on level fill
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <div className="px-2.5 py-1.5 rounded-xl bg-white border border-emerald-200 font-mono text-[11px] text-slate-800 shadow-2xs">
+                <span className="font-black text-emerald-700">L{pendingSellOrder.level} TGT</span>:{' '}
+                {Number(pendingSellOrder.qty || 0) - Number(pendingSellOrder.filled_qty || 0)} qty (
+                {pendingSellOrder.lots}L) @{' '}
+                <span className="font-bold">₹{Number(pendingSellOrder.limit_price).toFixed(2)}</span>
+                {pendingSellOrder.slices?.length > 1 && (
+                  <span className="ml-1 text-[10px] text-amber-700 font-bold">
+                    [{pendingSellOrder.slices.map((s) => s.qty).join('+')}]
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Pre-Placed XTS Resting BUY LIMIT Orders */}
         {pendingOrders.length > 0 && (
           <div className="mt-3 p-3 rounded-2xl bg-sky-50/90 border border-sky-200 text-xs space-y-1.5">
@@ -531,7 +627,7 @@ export default function NiftyMartingaleView({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5 font-medium">
-              09:20 ATM Lock · 2-Level Pre-Placed XTS BUY LIMITs · Auto-Slice &gt; 1,000 Qty · T+4 / T-6 Re-Entry
+              09:20 ATM Lock · 2-Level Pre-Placed BUY LIMITs &amp; Auto-Updating Target SELL LIMIT · Auto-Slice &gt; 1,000 Qty · T+4 / T-6 Re-Entry
             </p>
           </div>
         </div>
@@ -981,7 +1077,7 @@ export default function NiftyMartingaleView({
                 <li><strong>09:20 ATM Lock:</strong> Lock ATM CE &amp; PE strikes at 09:20 AM and trade only those two strikes all day.</li>
                 <li><strong>Side Control:</strong> Trade CE Only, PE Only, or Both CE &amp; PE simultaneously.</li>
                 <li><strong>Ladder &amp; Targets:</strong> L1 (1L) targets +₹2. L2 (1L), L3 (2L), L4 (4L), L5 (8L), L6 (16L) trigger every -₹5 drop and target Last Actual Fill + ₹6 for the whole position.</li>
-                <li><strong>Pre-Placed BUY LIMITs &amp; Auto-Slicing:</strong> Keeps 2 upcoming levels armed on XTS, slices any order &gt; 1,000 qty into ≤ 975 qty chunks, and cancels pending limits automatically on exit.</li>
+                <li><strong>Pre-Placed BUY &amp; SELL LIMITs &amp; Auto-Slicing:</strong> Keeps 2 upcoming BUY levels armed on XTS AND keeps a resting Target SELL LIMIT order for the open qty (cancelling the previous SELL LIMIT and placing an updated one on every level fill), auto-slicing any order &gt; 1,000 qty into ≤ 975 qty chunks.</li>
                 <li><strong>Hard Stop Loss:</strong> L6 Fill − ₹5.00. Exits all 32 lots and halts that leg until manually restarted.</li>
                 <li><strong>Re-Entry (Option A):</strong> After booking Target at Actual Exit Price <code>T</code>, wait flat until <code>LTP ≥ T + 4</code> or <code>LTP ≤ T - 6</code>, then start fresh L1.</li>
                 <li><strong>Time Rules:</strong> No new L1 entries after <strong>15:00</strong> (open trades keep averaging until 15:15). Mandatory square-off of all open positions &amp; pending orders at <strong>15:15</strong>.</li>
@@ -997,6 +1093,56 @@ export default function NiftyMartingaleView({
               </button>
             </div>
           </div>
+
+          {/* Live Ticking Strike Rates Strip (ATM +- 5) */}
+          {quickStrikes.length > 0 && (
+            <div className="w-full pt-2 mt-1 border-t border-slate-200/70">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  Live {side} Rates (Click Strike to Select)
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  Spot: ₹{Number(currentSpot || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-1.5">
+                {quickStrikes.map((row) => {
+                  const sNum = Number(row.strike);
+                  const rowLtp = Number(isCE ? row.ce_ltp : row.pe_ltp) || 0;
+                  const isSelected = activeStrike === sNum;
+                  const isRowAtm = liveAtm === sNum || row.is_atm;
+                  return (
+                    <button
+                      key={sNum}
+                      type="button"
+                      disabled={isTrade}
+                      onClick={() => handleStrikeChange(side, String(sNum))}
+                      title={isTrade ? 'Exit open trade before changing strike' : `Select NIFTY ${sNum} ${side}`}
+                      className={`px-2 py-1.5 rounded-xl border text-left transition-all font-mono disabled:opacity-60 disabled:cursor-not-allowed ${
+                        isSelected
+                          ? isCE
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-purple-600 text-white border-purple-600 shadow-xs'
+                          : isRowAtm
+                          ? 'bg-amber-50/90 hover:bg-amber-100 text-slate-900 border-amber-300'
+                          : 'bg-white hover:bg-slate-100 text-slate-800 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-bold">
+                        <span>{sNum}</span>
+                        {isRowAtm && (
+                          <span className={isSelected ? 'text-amber-200' : 'text-amber-700'}>ATM</span>
+                        )}
+                      </div>
+                      <div className={`text-xs font-black tabular-nums ${isSelected ? 'text-white' : isCE ? 'text-blue-700' : 'text-purple-700'}`}>
+                        ₹{rowLtp.toFixed(2)}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

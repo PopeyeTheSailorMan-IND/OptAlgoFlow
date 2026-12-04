@@ -380,26 +380,46 @@ async def background_tick_stream():
             option_chain_engine.simulate_tick_drift("NIFTY", fyers_connected=(fyers_client_wrapper.is_connected or ws_streaming))
             option_chain_engine.simulate_tick_drift("SENSEX", fyers_connected=(fyers_client_wrapper.is_connected or ws_streaming))
             
-            # Feed SENSEX Spot into RangeFlow & VWAP Breakdown Engines
+            # Feed SENSEX Spot into RangeFlow & VWAP Breakdown Engines (isolated so one strategy never stalls ticks)
             sensex_spot = option_chain_engine.spot_prices.get("SENSEX")
             if sensex_spot:
                 if not rangeflow_engine.is_simulation:
-                    await rangeflow_engine.on_spot_tick(sensex_spot)
-                sensex_chain = option_chain_engine.chain_cache.get("SENSEX", {})
-                await sensex_vwap_engine.on_market_tick(sensex_spot, sensex_chain)
+                    try:
+                        await rangeflow_engine.on_spot_tick(sensex_spot)
+                    except Exception as e:
+                        if (now - last_err_log_at) >= 5.0:
+                            last_err_log_at = now
+                            print(f"[Stream] RangeFlow tick error: {e}")
+                try:
+                    sensex_chain = option_chain_engine.chain_cache.get("SENSEX", {})
+                    await sensex_vwap_engine.on_market_tick(sensex_spot, sensex_chain)
+                except Exception as e:
+                    if (now - last_err_log_at) >= 5.0:
+                        last_err_log_at = now
+                        print(f"[Stream] SensexVWAP tick error: {e}")
             
             # Feed Spot into Supertrend Apex Shield Engine
-            apex_inst = supertrend_apex_engine.instrument
-            apex_spot = option_chain_engine.spot_prices.get(apex_inst)
-            if apex_spot:
-                apex_chain = option_chain_engine.chain_cache.get(apex_inst, {})
-                await supertrend_apex_engine.on_market_tick(apex_spot, apex_chain)
+            try:
+                apex_inst = supertrend_apex_engine.instrument
+                apex_spot = option_chain_engine.spot_prices.get(apex_inst)
+                if apex_spot:
+                    apex_chain = option_chain_engine.chain_cache.get(apex_inst, {})
+                    await supertrend_apex_engine.on_market_tick(apex_spot, apex_chain)
+            except Exception as e:
+                if (now - last_err_log_at) >= 5.0:
+                    last_err_log_at = now
+                    print(f"[Stream] SupertrendApex tick error: {e}")
             
             # Feed Spot & Chain into NIFTY Martingale Ladder Engine
-            nifty_spot = option_chain_engine.spot_prices.get("NIFTY")
-            if nifty_spot:
-                nifty_chain = option_chain_engine.chain_cache.get("NIFTY", {})
-                await nifty_martingale_engine.on_market_tick(nifty_spot, nifty_chain)
+            try:
+                nifty_spot = option_chain_engine.spot_prices.get("NIFTY")
+                if nifty_spot:
+                    nifty_chain = option_chain_engine.chain_cache.get("NIFTY", {})
+                    await nifty_martingale_engine.on_market_tick(nifty_spot, nifty_chain)
+            except Exception as e:
+                if (now - last_err_log_at) >= 5.0:
+                    last_err_log_at = now
+                    print(f"[Stream] NiftyMartingale tick error: {e}")
             
             # Build current price map for position updates (active chain + extra OTM position/hedge ticks)
             price_map = dict(option_chain_engine.extra_symbol_ltps)
@@ -497,7 +517,7 @@ async def background_tick_stream():
             cur_seq = option_chain_engine.get_tick_seq()
             should_push_ui = (
                 ws_queues
-                and (now - last_ui_push_at) >= 0.16
+                and (now - last_ui_push_at) >= 0.12
                 and (cur_seq != last_ui_tick_seq or (now - last_ui_push_at) >= 1.5)
             )
             if should_push_ui:
@@ -506,8 +526,8 @@ async def background_tick_stream():
                 nifty_overview = option_chain_engine.get_market_overview("NIFTY").dict()
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
-                # Stream wide strike range (ATM +- 20 minimum so PositionDrawer & Strike Pickers always have rich live data)
-                stream_range = max(20, option_chain_engine.active_strike_range)
+                # Stream active strike range (default ATM +- 10, matching fast smooth cadence)
+                stream_range = max(10, option_chain_engine.active_strike_range)
                 nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range)]
                 sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range)]
 
@@ -565,8 +585,8 @@ async def background_tick_stream():
                     payload_dict["sensex_vwap"] = sensex_vwap_engine.get_status()
                 if include_strategy_full or apex_active:
                     payload_dict["supertrend_apex"] = supertrend_apex_engine.get_status()
-                if include_strategy_full or mart_active:
-                    payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
+                # Always stream NIFTY Martingale rates live so strike picker & LTP cards update tick-by-tick even in Standby
+                payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
 
                 payload = json.dumps(payload_dict)
                 _latest_ws_payload = payload
@@ -588,10 +608,10 @@ async def background_tick_stream():
                 last_err_log_at = err_now
                 print(f"[Stream] background_tick_stream error: {e}")
 
-        # Coalesce rapid tick bursts (~10-12 Hz ceiling) while waking immediately on quiet ticks or 1.5s heartbeat
+        # Coalesce rapid tick bursts (~8-10 Hz smooth cadence) while waking immediately on quiet ticks or 1.5s heartbeat
         elapsed = time.time() - loop_started_at
-        if elapsed < 0.085:
-            await asyncio.sleep(0.085 - elapsed)
+        if elapsed < 0.045:
+            await asyncio.sleep(0.045 - elapsed)
         try:
             await asyncio.wait_for(tick_event.wait(), timeout=1.5)
         except asyncio.TimeoutError:
@@ -753,10 +773,11 @@ async def get_strikes(instrument: str, range_count: int = Query(5, alias="range"
     return strikes
 
 @app.get("/api/strikes-all")
-async def get_all_strikes(range_count: int = Query(5, alias="range")):
-    """Returns strikes for both NIFTY and SENSEX simultaneously, expanding FYERS fetch & WS on demand."""
-    if option_chain_engine.set_requested_strike_range(range_count) and fyers_client_wrapper.is_connected:
-        await asyncio.to_thread(_sync_chain_and_ws)
+async def get_all_strikes(range_count: int = Query(5, alias="range"), expand: bool = Query(True)):
+    """Returns strikes for both NIFTY and SENSEX simultaneously, expanding FYERS WS on demand when expand=True."""
+    if expand:
+        if option_chain_engine.set_requested_strike_range(range_count) and fyers_client_wrapper.is_connected:
+            await asyncio.to_thread(_sync_chain_and_ws)
     return {
         "NIFTY": option_chain_engine.get_strikes("NIFTY", strike_range=range_count),
         "SENSEX": option_chain_engine.get_strikes("SENSEX", strike_range=range_count)
@@ -793,7 +814,7 @@ async def execute_order(req: OrderRequest):
             key = f"{inst}_{hedge_strike}_{opt_type}"
             cat = instrument_master.catalog.get(key, [])
             req.hedge_symbol = cat[0]["tsym"] if cat else f"{inst} {hedge_strike} {opt_type}"
-            req.hedge_ltp = 5.0
+            req.hedge_ltp = execution_engine._resolve_hedge_ltp_fast(inst, hedge_strike, opt_type, None)
 
     result = await execution_engine.execute_order(req)
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
@@ -825,7 +846,7 @@ async def execute_straddle_order(req: StraddleOrderRequest):
                 key = f"{req.instrument.upper()}_{ce_hedge_strike}_CE"
                 cat = instrument_master.catalog.get(key, [])
                 req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {ce_hedge_strike} CE"
-                req.hedge_ce_ltp = 5.0
+                req.hedge_ce_ltp = execution_engine._resolve_hedge_ltp_fast(inst, ce_hedge_strike, "CE", None)
                 
         if not req.hedge_pe_symbol:
             if pe_hedge_strike in chain:
@@ -836,7 +857,7 @@ async def execute_straddle_order(req: StraddleOrderRequest):
                 key = f"{req.instrument.upper()}_{pe_hedge_strike}_PE"
                 cat = instrument_master.catalog.get(key, [])
                 req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {pe_hedge_strike} PE"
-                req.hedge_pe_ltp = 5.0
+                req.hedge_pe_ltp = execution_engine._resolve_hedge_ltp_fast(inst, pe_hedge_strike, "PE", None)
 
     result = await execution_engine.execute_straddle_order(req)
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
@@ -1136,8 +1157,12 @@ async def get_nifty_martingale_status():
 async def update_nifty_martingale_config(payload: Dict[str, Any]):
     """Updates NIFTY MARTINGALE BUY configuration (is_paper, custom strikes, active/side flags)."""
     updated = nifty_martingale_engine.update_config(payload)
-    if ("ce_custom_strike" in payload or "pe_custom_strike" in payload) and fyers_ws_manager.is_running:
-        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    if ("ce_custom_strike" in payload or "pe_custom_strike" in payload):
+        locked_syms = nifty_martingale_engine.get_locked_fyers_symbols()
+        if locked_syms and fyers_client_wrapper.is_connected:
+            asyncio.create_task(asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, locked_syms))
+        if fyers_ws_manager.is_running:
+            asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return {"success": True, "data": updated}
 
 @app.post("/api/nifty-martingale/mode")
@@ -1145,6 +1170,11 @@ async def set_nifty_martingale_mode(payload: Dict[str, Any]):
     """Switches active side trading mode (CE_ONLY, PE_ONLY, BOTH, START_CE, PAUSE_CE, START_PE, PAUSE_PE)."""
     mode = str(payload.get("mode", "BOTH"))
     updated = await nifty_martingale_engine.set_trade_mode(mode)
+    locked_syms = nifty_martingale_engine.get_locked_fyers_symbols()
+    if locked_syms and fyers_client_wrapper.is_connected:
+        asyncio.create_task(asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, locked_syms))
+    if fyers_ws_manager.is_running:
+        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return {"success": True, "data": updated}
 
 @app.post("/api/nifty-martingale/simulation-action")

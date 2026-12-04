@@ -172,7 +172,8 @@ class OptionChainEngine:
         event = self._tick_event
         if loop is not None and event is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(event.set)
+                if not event.is_set():
+                    loop.call_soon_threadsafe(event.set)
             except Exception:
                 pass
 
@@ -393,7 +394,8 @@ class OptionChainEngine:
                         strikes_data.setdefault(int(sp), {})[op_type] = item
 
                 with self._sync_lock:
-                    if rest_spot_ltp is not None and self._last_ws_spot_at.get(inst, 0.0) <= sync_started_at:
+                    ws_fresh_cutoff = sync_started_at - 5.0
+                    if rest_spot_ltp is not None and self._last_ws_spot_at.get(inst, 0.0) <= ws_fresh_cutoff:
                         self.spot_prices[inst] = rest_spot_ltp
                         if rest_spot_metrics is not None:
                             self.spot_metrics[inst] = rest_spot_metrics
@@ -411,25 +413,25 @@ class OptionChainEngine:
                         old_row = old_chain.get(strike)
 
                         ce_ltp = float(ce_leg.get("ltp", 0.0))
-                        ce_ch = float(ce_leg.get("ltpch", 0.0))
+                        ce_ch = float(ce_leg.get("ltp_ch", ce_leg.get("ltpch", 0.0)))
                         ce_prev = round(ce_ltp - ce_ch, 2) if ce_ch != 0 else ce_ltp
                         ce_symbol = ce_leg.get("symbol", f"NSE:{inst}{strike}CE")
                         ce_vol = int(ce_leg.get("volume", 0))
                         ce_oi = int(ce_leg.get("oi", 0))
 
                         pe_ltp = float(pe_leg.get("ltp", 0.0))
-                        pe_ch = float(pe_leg.get("ltpch", 0.0))
+                        pe_ch = float(pe_leg.get("ltp_ch", pe_leg.get("ltpch", 0.0)))
                         pe_prev = round(pe_ltp - pe_ch, 2) if pe_ch != 0 else pe_ltp
                         pe_symbol = pe_leg.get("symbol", f"NSE:{inst}{strike}PE")
                         pe_vol = int(pe_leg.get("volume", 0))
                         pe_oi = int(pe_leg.get("oi", 0))
 
-                        # Preserve fresher live WebSocket ticks that arrived while REST request was in flight
-                        if old_row and self._last_ws_tick_at.get(ce_symbol, 0.0) > sync_started_at and old_row.ce_ltp > 0:
+                        # Preserve fresher live WebSocket ticks (including ticks within 5s before REST snapshot)
+                        if old_row and self._last_ws_tick_at.get(ce_symbol, 0.0) > ws_fresh_cutoff and old_row.ce_ltp > 0:
                             ce_ltp = old_row.ce_ltp
                             ce_vol = max(ce_vol, old_row.ce_volume)
                             ce_oi = old_row.ce_oi or ce_oi
-                        if old_row and self._last_ws_tick_at.get(pe_symbol, 0.0) > sync_started_at and old_row.pe_ltp > 0:
+                        if old_row and self._last_ws_tick_at.get(pe_symbol, 0.0) > ws_fresh_cutoff and old_row.pe_ltp > 0:
                             pe_ltp = old_row.pe_ltp
                             pe_vol = max(pe_vol, old_row.pe_volume)
                             pe_oi = old_row.pe_oi or pe_oi

@@ -7,10 +7,11 @@ echo          OptAlgoFlow - Institutional Option Selling Terminal
 echo ======================================================================
 echo.
 
-:: 1. Clear any stale process on port 8000
+:: 1. Clear any stale process on port 8000 and orphaned uvicorn workers
 for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr ":8000" ^| findstr "LISTENING"') do (
     taskkill /f /pid %%a >nul 2>&1
 )
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*uvicorn*main:app*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 :: 2. Launch FastAPI Engine in background with ZERO extra windows
 echo Starting High-Speed Engine (Port 8000)...
