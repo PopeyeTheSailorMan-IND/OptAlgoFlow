@@ -107,6 +107,7 @@ class NiftyMartingaleBuyEngine:
             "side": side,
             "enabled": False,
             "state": "IDLE",  # IDLE, IN_TRADE, WAITING_REENTRY, STOPPED_OUT
+            "custom_strike": None,
             "strike": None,
             "symbol": "",
             "fyers_symbol": "",
@@ -290,13 +291,14 @@ class NiftyMartingaleBuyEngine:
 
         for side in ("CE", "PE"):
             leg = self._get_leg(side)
-            sym, tok, fs = self.resolve_contract_symbol(atm, side)
-            leg["strike"] = atm
+            target_strike = int(leg["custom_strike"]) if leg.get("custom_strike") else atm
+            sym, tok, fs = self.resolve_contract_symbol(target_strike, side)
+            leg["strike"] = target_strike
             leg["symbol"] = sym
             leg["token"] = tok
             leg["fyers_symbol"] = fs
 
-        self.last_status_message = f"🔒 09:20 ATM Strike Locked at {atm} (CE & PE) | Spot: {spot:,.2f}"
+        self.last_status_message = f"🔒 09:20 ATM Strike Locked at {atm} (Custom strikes preserved) | Spot: {spot:,.2f}"
         print(f"[NiftyMartingaleBuy] {self.last_status_message}")
         self._save_persisted_state()
         return True
@@ -990,8 +992,14 @@ class NiftyMartingaleBuyEngine:
         self.current_spot = spot
         now_time = datetime.now(IST).strftime("%H:%M:%S")
 
-        # 1. Pre-09:20 Gate
+        # 1. Pre-09:20 Gate (still keep custom-selected strike LTPs updated for preview)
         if now_time < self.entry_time:
+            for side in ("CE", "PE"):
+                leg = self._get_leg(side)
+                if leg.get("custom_strike"):
+                    _, preview_ltp = self.get_option_quote(int(leg["custom_strike"]), side, option_chain)
+                    if preview_ltp > 0:
+                        leg["current_ltp"] = preview_ltp
             if self.state != "WAITING_FOR_0920":
                 self.state = "WAITING_FOR_0920"
                 self.last_status_message = f"⏳ Waiting for 09:20:00 AM ATM strike lock. Spot: {spot:,.1f}"
@@ -1036,9 +1044,13 @@ class NiftyMartingaleBuyEngine:
         for side in ("CE", "PE"):
             async with self._leg_locks[side]:
                 leg = self._get_leg(side)
-                strike = leg.get("strike") or self.locked_atm_strike
+                strike = leg.get("custom_strike") or leg.get("strike") or self.locked_atm_strike
                 if not strike:
                     continue
+                strike = int(strike)
+                if leg.get("strike") != strike and leg.get("state") != "IN_TRADE":
+                    leg["strike"] = strike
+                    leg["token"] = 0  # Force symbol/token resolution for newly assigned strike
 
                 if not leg.get("token") or not leg.get("fyers_symbol"):
                     sym, tok, fs = self.resolve_contract_symbol(strike, side)
@@ -1117,8 +1129,63 @@ class NiftyMartingaleBuyEngine:
         if dd > self.day_max_drawdown:
             self.day_max_drawdown = dd
 
+    def _apply_custom_strike(self, side: str, strike_val: Any) -> None:
+        """Sets or clears a custom strike for CE or PE when not currently in an open trade."""
+        leg = self._get_leg(side)
+        if leg.get("state") == "IN_TRADE":
+            leg["last_error"] = f"Cannot change {side} strike while IN_TRADE. Exit {side} leg first."
+            return
+
+        parsed_strike: Optional[int] = None
+        if strike_val not in (None, "", 0, "0", "AUTO", "auto"):
+            try:
+                parsed_strike = int(strike_val)
+            except (TypeError, ValueError):
+                parsed_strike = None
+
+        if parsed_strike and parsed_strike > 0:
+            leg["custom_strike"] = parsed_strike
+            leg["strike"] = parsed_strike
+            sym, tok, fs = self.resolve_contract_symbol(parsed_strike, side)
+            leg["symbol"] = sym
+            leg["token"] = tok
+            leg["fyers_symbol"] = fs
+            _, ltp = self.get_option_quote(parsed_strike, side)
+            leg["current_ltp"] = ltp if ltp > 0 else 0.0
+            if leg.get("state") == "WAITING_REENTRY":
+                leg["state"] = "IDLE"
+                leg["reentry_ref_price"] = 0.0
+                leg["reentry_upper_price"] = 0.0
+                leg["reentry_lower_price"] = 0.0
+            leg["last_error"] = None
+            self.last_status_message = f"🎯 {side} Strike selected: NIFTY {parsed_strike} {side}"
+        else:
+            leg["custom_strike"] = None
+            if self.locked_atm_strike:
+                atm = int(self.locked_atm_strike)
+                leg["strike"] = atm
+                sym, tok, fs = self.resolve_contract_symbol(atm, side)
+                leg["symbol"] = sym
+                leg["token"] = tok
+                leg["fyers_symbol"] = fs
+                _, ltp = self.get_option_quote(atm, side)
+                leg["current_ltp"] = ltp if ltp > 0 else 0.0
+            else:
+                leg["strike"] = None
+                leg["symbol"] = ""
+                leg["token"] = 0
+                leg["fyers_symbol"] = ""
+                leg["current_ltp"] = 0.0
+            if leg.get("state") == "WAITING_REENTRY":
+                leg["state"] = "IDLE"
+                leg["reentry_ref_price"] = 0.0
+                leg["reentry_upper_price"] = 0.0
+                leg["reentry_lower_price"] = 0.0
+            leg["last_error"] = None
+            self.last_status_message = f"🔄 {side} Strike set to Auto (09:20 ATM)."
+
     def update_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Updates paper mode or active/side state safely."""
+        """Updates paper mode, custom strikes, or active/side state safely."""
         if "is_paper" in payload:
             self.is_paper = bool(payload["is_paper"])
         if "is_active" in payload:
@@ -1134,6 +1201,10 @@ class NiftyMartingaleBuyEngine:
             self.pe_leg["enabled"] = bool(payload["pe_enabled"])
             if self.pe_leg["enabled"] and self.pe_leg["state"] == "STOPPED_OUT":
                 self.pe_leg["state"] = "IDLE"
+        if "ce_custom_strike" in payload:
+            self._apply_custom_strike("CE", payload.get("ce_custom_strike"))
+        if "pe_custom_strike" in payload:
+            self._apply_custom_strike("PE", payload.get("pe_custom_strike"))
 
         self.config_updated_at = datetime.now(IST).isoformat()
         self._save_persisted_state()

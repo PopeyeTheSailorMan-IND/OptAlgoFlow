@@ -11,6 +11,7 @@ from pathlib import Path
 from config import settings, BASE_DIR
 from models import OrderRequest, StraddleOrderRequest, PositionItem, RollPositionRequest, TargetSLRequest
 from instrument_master import instrument_master
+from telegram_notifier import telegram_notifier
 
 def round_to_tick(price: float, tick_size: float = 0.05) -> float:
     """Rounds price to nearest valid exchange tick size."""
@@ -506,13 +507,16 @@ class ExecutionEngine:
             opt_type=norm_opt,
             limit_price=req.limit_price
         )
+        failed_slices = [s for s in (main_slices or []) if s.get("status") in ("FAILED", "REJECTED")]
+        order_ok = bool(main_slices) and len(failed_slices) == 0
         return {
-            "success": True,
+            "success": order_ok,
             "symbol": req.symbol,
             "action": action,
             "total_qty": req.qty,
             "slices": main_slices,
-            "hedge_order": None
+            "hedge_order": None,
+            "message": failed_slices[0].get("message", "Order failed at broker") if failed_slices else "Order executed"
         }
 
     async def resolve_order_fills(
@@ -1628,64 +1632,137 @@ class ExecutionEngine:
 
     async def roll_position(self, req: RollPositionRequest) -> Dict:
         """
-        Adjusts/Rolls a position:
-        1. Identifies the BUY leg and the SELL leg.
-        2. ALWAYS FIRES THE BUY LEG FIRST so margin benefit is guaranteed!
-        3. STRICT GATE: If the BUY leg fails, the SELL leg is ABORTED immediately.
-        4. Closes the specified lots of the current symbol and opens target symbol.
+        Adjusts/Rolls a position safely (Move Closer / Move Away):
+        1. Resolves real live LTPs for both current and target strikes (never relying on rough UI estimates).
+        2. Executes the CLOSING leg FIRST (e.g., BUY back existing SHORT to free margin BEFORE firing new SELL).
+        3. STRICT GATE: Verifies the closing leg actually succeeded & filled at broker before firing the new leg!
+        4. Verifies the opening leg succeeded and returns exact broker failure reasons if rejected.
         """
+        from option_chain_engine import option_chain_engine
+
         instrument = self.resolve_instrument(req.instrument, symbol=req.symbol)
         lot_size = self.get_lot_size(instrument, symbol=req.symbol)
         roll_qty = req.lots * lot_size
-        
-        # Closing action is opposing
+
+        close_strike, close_opt = self._parse_strike_and_opt(req.symbol)
+        open_strike, open_opt = self._parse_strike_and_opt(req.target_symbol)
+
+        # Resolve accurate live market LTPs so MPO limit prices never miss the market
+        close_ltp = option_chain_engine.get_position_ltp(instrument, close_strike, close_opt, req.symbol)
+        if not close_ltp or close_ltp <= 0:
+            close_ltp = max(0.5, float(req.current_ltp or 0.5))
+
+        open_ltp = option_chain_engine.get_position_ltp(instrument, open_strike, open_opt, req.target_symbol)
+        if (not open_ltp or open_ltp <= 0) and not req.is_paper and self.fyers_client:
+            try:
+                fyers_sym = option_chain_engine.resolve_fyers_symbol_for_position(
+                    instrument, open_strike, open_opt, req.target_symbol
+                )
+                if fyers_sym:
+                    await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, self.fyers_client, [fyers_sym])
+                    open_ltp = option_chain_engine.get_position_ltp(instrument, open_strike, open_opt, fyers_sym)
+            except Exception as e:
+                print(f"[ExecutionEngine] Roll live quote lookup warning: {e}")
+        if not open_ltp or open_ltp <= 0:
+            open_ltp = max(0.5, float(req.target_ltp or 0.5))
+
+        # Closing action opposes existing position; opening action matches existing direction
         close_action = "BUY" if req.action.upper() == "SELL" else "SELL"
         open_action = req.action.upper()
-        
+
         close_order = OrderRequest(
             symbol=req.symbol,
             action=close_action,
             qty=roll_qty,
             lots=req.lots,
-            current_ltp=req.current_ltp,
+            current_ltp=close_ltp,
             instrument=instrument,
-            is_paper=req.is_paper
+            strike=close_strike,
+            opt_type=close_opt if close_opt in ("CE", "PE") else None,
+            is_paper=req.is_paper,
+            tag=f"ROLL_CLOSE_{req.symbol}",
         )
-        
+
         open_order = OrderRequest(
             symbol=req.target_symbol,
             action=open_action,
             qty=roll_qty,
             lots=req.lots,
-            current_ltp=req.target_ltp,
+            current_ltp=open_ltp,
             instrument=instrument,
-            is_paper=req.is_paper
+            strike=open_strike,
+            opt_type=open_opt if open_opt in ("CE", "PE") else None,
+            is_paper=req.is_paper,
+            tag=f"ROLL_OPEN_{req.target_symbol}",
         )
 
-        # ULTRA-FAST CONCURRENT EXECUTION:
-        # BUY leg is prioritized in dispatch for RMS margin benefit, and SELL leg is dispatched concurrently without blocking wait!
-        print(f"[ExecutionEngine] ⚡ ULTRA-FAST ROLL: Concurrently firing close ({close_order.symbol} {close_order.action}) and open ({open_order.symbol} {open_order.action})...")
-        buy_order = close_order if close_action == "BUY" else open_order
-        sell_order = close_order if close_action == "SELL" else open_order
-        
-        buy_task = self.execute_order(buy_order)
-        sell_task = self.execute_order(sell_order)
-        
-        buy_res, sell_res = await asyncio.gather(buy_task, sell_task, return_exceptions=True)
-        
-        if isinstance(buy_res, Exception):
-            buy_res = {"success": False, "message": str(buy_res)}
-        if isinstance(sell_res, Exception):
-            sell_res = {"success": False, "message": str(sell_res)}
-        
-        close_res = buy_res if close_action == "BUY" else sell_res
-        open_res = sell_res if close_action == "BUY" else buy_res
-        
+        # STEP 1: Execute CLOSING leg FIRST (e.g., BUY back short) and confirm broker fill so margin is released
+        print(f"[ExecutionEngine] 🔄 ROLL STEP 1: Closing {close_order.symbol} ({close_action} {roll_qty} qty @ ~₹{close_ltp:.2f})...")
+        close_res = await self.execute_order(close_order)
+        close_slices = close_res.get("slices", []) if isinstance(close_res, dict) else []
+        if not close_res.get("success") or not close_slices:
+            err_msg = close_res.get("message", "Closing leg failed at broker") if isinstance(close_res, dict) else "Closing leg failed"
+            print(f"[ExecutionEngine] ❌ ROLL ABORTED on Step 1 ({close_action}): {err_msg}")
+            return {
+                "success": False,
+                "message": f"Roll aborted: {close_action} {req.symbol} failed ({err_msg}). New {open_action} order was NOT fired.",
+                "close_res": close_res,
+                "open_res": None,
+            }
+
+        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
+            close_fill = await self.resolve_order_fills(
+                slices=close_slices,
+                fallback_ltp=close_ltp,
+                is_paper=False,
+                wait_seconds=3.5,
+            )
+            if int(close_fill.get("filled_qty", 0)) <= 0:
+                err_msg = f"Closing {close_action} {req.symbol} has not filled yet at XTS"
+                print(f"[ExecutionEngine] ❌ ROLL ABORTED: {err_msg}")
+                return {
+                    "success": False,
+                    "message": f"{err_msg}. New {open_action} {req.target_symbol} was NOT fired to protect margin.",
+                    "close_res": close_res,
+                    "open_res": None,
+                }
+            # Brief pause so broker RMS margin cache settles cleanly before firing SELL
+            await asyncio.sleep(0.12)
+
+        # STEP 2: Fire OPENING leg (new SELL / BUY strike) now that margin is freed
+        print(f"[ExecutionEngine] 🔄 ROLL STEP 2: Opening {open_order.symbol} ({open_action} {roll_qty} qty @ ~₹{open_ltp:.2f})...")
+        open_res = await self.execute_order(open_order)
+        open_slices = open_res.get("slices", []) if isinstance(open_res, dict) else []
+        if not open_res.get("success") or not open_slices:
+            err_msg = open_res.get("message", "New strike order rejected by broker") if isinstance(open_res, dict) else "New strike order failed"
+            print(f"[ExecutionEngine] ❌ ROLL STEP 2 FAILED ({open_action} {req.target_symbol}): {err_msg}")
+            return {
+                "success": False,
+                "message": f"Closed {req.symbol}, BUT new {open_action} {req.target_symbol} failed: {err_msg}",
+                "close_res": close_res,
+                "open_res": open_res,
+            }
+
+        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
+            open_fill = await self.resolve_order_fills(
+                slices=open_slices,
+                fallback_ltp=open_ltp,
+                is_paper=False,
+                wait_seconds=2.5,
+            )
+            if int(open_fill.get("filled_qty", 0)) <= 0 and not open_fill.get("open_order_ids"):
+                return {
+                    "success": False,
+                    "message": f"Closed {req.symbol}, BUT new {open_action} {req.target_symbol} did not fill / was rejected at XTS.",
+                    "close_res": close_res,
+                    "open_res": open_res,
+                }
+
         # Telegram notification (non-blocking)
         asyncio.create_task(telegram_notifier.send_message(
             f"🔄 <b>Position Rolled / Shifted</b>\n"
-            f"From: <code>{req.symbol}</code> ({close_action} @ ₹{req.current_ltp:.2f})\n"
-            f"To: <b>{req.target_symbol}</b> ({open_action} @ ₹{req.target_ltp:.2f})\n"
+            f"From: <code>{req.symbol}</code> ({close_action} @ ₹{close_ltp:.2f})\n"
+            f"To: <b>{req.target_symbol}</b> ({open_action} @ ₹{open_ltp:.2f})\n"
             f"Lots: <b>{req.lots}</b> ({roll_qty} Qty) | Mode: {'PAPER' if req.is_paper else 'LIVE'}"
         ))
 
@@ -1694,9 +1771,9 @@ class ExecutionEngine:
             self.xts_client._last_positions_time = 0.0
             asyncio.create_task(self.xts_client.get_positions(force=True))
             asyncio.create_task(self.xts_client.get_balance(force=True))
-        
+
         return {
-            "success": sell_res.get("success", False),
+            "success": True,
             "message": f"Successfully rolled {req.lots} lots from {req.symbol} to {req.target_symbol}",
             "close_res": close_res,
             "open_res": open_res

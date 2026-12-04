@@ -20,11 +20,14 @@ import {
 
 export default function NiftyMartingaleView({
   martingaleData,
+  niftyStrikes = [],
   isPaperMode,
+  onUpdateConfig,
   onSetMode,
   onSimulationAction,
   onExitLeg,
-  onStopAndSquareOff
+  onStopAndSquareOff,
+  showToast
 }) {
   const md = martingaleData || {};
   const isActive = md.is_active || false;
@@ -50,6 +53,24 @@ export default function NiftyMartingaleView({
 
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showSimPanel, setShowSimPanel] = useState(false);
+  const [ceStrikeInput, setCeStrikeInput] = useState('');
+  const [peStrikeInput, setPeStrikeInput] = useState('');
+
+  const handleStrikeChange = (side, rawVal) => {
+    const key = side === 'CE' ? 'ce_custom_strike' : 'pe_custom_strike';
+    if (!rawVal || rawVal === 'AUTO') {
+      onUpdateConfig?.({ [key]: null });
+      showToast?.(`${side} Strike Updated`, `${side} set to Auto (09:20 ATM).`, 'info');
+      return;
+    }
+    const parsed = parseInt(rawVal, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed % 50 !== 0) {
+      showToast?.('Invalid Strike', 'Enter a valid NIFTY strike in multiples of 50 (e.g., 25500).', 'error');
+      return;
+    }
+    onUpdateConfig?.({ [key]: parsed });
+    showToast?.(`${side} Strike Locked`, `Selected NIFTY ${parsed} ${side} for trading.`, 'success');
+  };
 
   const renderLadderBars = (leg) => {
     const lvl = leg.current_level || 0;
@@ -256,6 +277,95 @@ export default function NiftyMartingaleView({
                 Start {side}
               </button>
             )}
+          </div>
+        </div>
+
+        {/* Custom Strike Selector Row (Pick any specific strike or Auto 09:20 ATM) */}
+        <div className="mt-3 p-2.5 rounded-2xl bg-slate-50/90 border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-bold text-slate-600 uppercase text-[10px] tracking-wider shrink-0">
+              Trade Strike:
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider shrink-0 ${
+                leg.custom_strike
+                  ? isCE
+                    ? 'bg-blue-100 text-blue-800 border border-blue-200'
+                    : 'bg-purple-100 text-purple-800 border border-purple-200'
+                  : 'bg-slate-200/80 text-slate-700'
+              }`}
+            >
+              {leg.custom_strike ? 'Custom' : '09:20 ATM'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
+            <select
+              value={leg.custom_strike ? String(leg.custom_strike) : ''}
+              disabled={isTrade}
+              onChange={(e) => handleStrikeChange(side, e.target.value)}
+              title={isTrade ? 'Exit open position before changing strike' : `Choose ${side} strike or Auto (09:20 ATM)`}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-800 font-mono text-xs font-bold focus:outline-none focus:ring-2 focus:ring-indigo-400 disabled:opacity-50 disabled:cursor-not-allowed max-w-[230px]"
+            >
+              <option value="">
+                Auto (09:20 ATM{lockedAtm ? ` · ${lockedAtm}` : ''})
+              </option>
+              {leg.custom_strike && !niftyStrikes.some((s) => Number(s.strike) === Number(leg.custom_strike)) && (
+                <option value={String(leg.custom_strike)}>
+                  {leg.custom_strike} {side} (Selected)
+                </option>
+              )}
+              {niftyStrikes.map((row) => {
+                const ltpVal = isCE ? row.ce_ltp : row.pe_ltp;
+                return (
+                  <option key={row.strike} value={String(row.strike)}>
+                    {row.strike} {side}
+                    {row.is_atm ? ' (ATM)' : ''} — ₹{Number(ltpVal || 0).toFixed(2)}
+                  </option>
+                );
+              })}
+            </select>
+
+            <div className="flex items-center gap-1">
+              <input
+                type="number"
+                step="50"
+                placeholder="Strike"
+                disabled={isTrade}
+                value={isCE ? ceStrikeInput : peStrikeInput}
+                onChange={(e) => (isCE ? setCeStrikeInput(e.target.value) : setPeStrikeInput(e.target.value))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const val = isCE ? ceStrikeInput : peStrikeInput;
+                    handleStrikeChange(side, val);
+                  }
+                }}
+                className="w-24 px-2 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-xs font-bold focus:outline-none focus:ring-2 focus:ring-indigo-400 disabled:opacity-50"
+              />
+              <button
+                type="button"
+                disabled={isTrade}
+                onClick={() => handleStrikeChange(side, isCE ? ceStrikeInput : peStrikeInput)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                title="Apply custom 50-pt NIFTY strike"
+              >
+                Set
+              </button>
+              {leg.custom_strike && !isTrade && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isCE) setCeStrikeInput('');
+                    else setPeStrikeInput('');
+                    handleStrikeChange(side, null);
+                  }}
+                  className="px-2 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-bold transition-all"
+                  title="Revert to Auto (09:20 ATM)"
+                >
+                  Auto
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

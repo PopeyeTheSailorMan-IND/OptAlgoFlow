@@ -297,13 +297,21 @@ export default function App() {
   // Pre-fetch both NIFTY and SENSEX strikes simultaneously for instant tab switching
   const fetchAllStrikes = async (rangeOverride) => {
     const range = rangeOverride !== undefined ? rangeOverride : strikeRangeRef.current;
+    const cacheRange = Math.max(20, range);
     try {
-      const res = await fetch(`${API_BASE}/api/strikes-all?range=${range}`);
+      const res = await fetch(`${API_BASE}/api/strikes-all?range=${cacheRange}`);
       if (res.ok) {
         const data = await res.json();
         if (data && data.NIFTY && data.SENSEX) {
           strikesCacheRef.current = { NIFTY: data.NIFTY, SENSEX: data.SENSEX };
-          const activeList = data[activeInstrumentRef.current];
+          const inst = activeInstrumentRef.current;
+          const fullList = data[inst] || [];
+          const overview = inst === 'NIFTY' ? niftyOverview : sensexOverview;
+          const atm = overview?.atm_strike;
+          const step = inst === 'NIFTY' ? 50 : 100;
+          const activeList = atm
+            ? fullList.filter((r) => r.strike >= atm - range * step && r.strike <= atm + range * step)
+            : fullList;
           if (Array.isArray(activeList) && activeList.length > 0) {
             setStrikes(activeList);
           }
@@ -554,6 +562,9 @@ export default function App() {
       }
 
       if (msg.nifty_strikes && msg.sensex_strikes) {
+        // Keep full wide strike cache (ATM +- 20+) for PositionDrawer Move Closer/Away & Strike Pickers
+        strikesCacheRef.current = { NIFTY: msg.nifty_strikes, SENSEX: msg.sensex_strikes };
+
         const currentRange = strikeRangeRef.current;
         const filterRange = (list, overview) => {
           if (!overview || !overview.atm_strike) return list;
@@ -564,11 +575,9 @@ export default function App() {
           return list.filter(r => r.strike >= minS && r.strike <= maxS);
         };
 
-        const nList = filterRange(msg.nifty_strikes, msg.nifty);
-        const sList = filterRange(msg.sensex_strikes, msg.sensex);
-        strikesCacheRef.current = { NIFTY: nList, SENSEX: sList };
-
-        const activeList = activeInstrumentRef.current === 'NIFTY' ? nList : sList;
+        const activeList = activeInstrumentRef.current === 'NIFTY'
+          ? filterRange(msg.nifty_strikes, msg.nifty)
+          : filterRange(msg.sensex_strikes, msg.sensex);
         if (activeList && activeList.length > 0) {
           setStrikes(activeList);
         }
@@ -1003,52 +1012,6 @@ export default function App() {
         `Shift ${lots} Lot(s)`
       );
 
-      // 1. Instant 0ms Optimistic UI Transition: update positions locally with zero lag!
-      setPositions((prev) => {
-        const existing = prev.find(p => p.symbol === rollData.symbol);
-        if (!existing) return prev;
-        const currentLots = Math.abs(existing.lots);
-        const remainingLots = currentLots - lots;
-        
-        let nextPositions = [];
-        if (remainingLots > 0) {
-          nextPositions = prev.map(p => p.symbol === rollData.symbol ? {
-            ...p,
-            lots: existing.qty > 0 ? remainingLots : -remainingLots,
-            qty: existing.qty > 0 ? (remainingLots * lotSize) : -(remainingLots * lotSize)
-          } : p);
-        } else {
-          nextPositions = prev.filter(p => p.symbol !== rollData.symbol);
-        }
-
-        const targetExisting = nextPositions.find(p => p.symbol === rollData.target_symbol);
-        const isShort = (rollData.action || '').toUpperCase() === 'SELL';
-        if (targetExisting) {
-          return nextPositions.map(p => p.symbol === rollData.target_symbol ? {
-            ...p,
-            lots: targetExisting.qty > 0 ? (Math.abs(targetExisting.lots) + lots) : -(Math.abs(targetExisting.lots) + lots),
-            qty: targetExisting.qty > 0 ? (Math.abs(targetExisting.qty) + qty) : -(Math.abs(targetExisting.qty) + qty)
-          } : p);
-        } else {
-          return [
-            ...nextPositions,
-            {
-              id: rollData.target_symbol,
-              symbol: rollData.target_symbol,
-              instrument: inst,
-              action: rollData.action || (isShort ? 'SELL' : 'BUY'),
-              lots: isShort ? -lots : lots,
-              qty: isShort ? -qty : qty,
-              avg_price: safeTargetLtp,
-              ltp: safeTargetLtp,
-              pnl: 0,
-              pnl_pct: 0,
-              is_paper: isPaperMode
-            }
-          ];
-        }
-      });
-
       const payload = {
         symbol: rollData.symbol,
         target_symbol: rollData.target_symbol,
@@ -1060,7 +1023,7 @@ export default function App() {
         instrument: inst,
         is_paper: isPaperMode
       };
-      console.log('[handleRollPosition] Dispatching ultra-fast roll payload:', payload);
+      console.log('[handleRollPosition] Dispatching sequential verified roll payload:', payload);
 
       const res = await fetch(`${API_BASE}/api/roll-position`, {
         method: 'POST',
@@ -1068,17 +1031,16 @@ export default function App() {
         body: JSON.stringify(payload)
       });
       const data = await res.json();
+      await fetchPositions();
       if (data.success) {
         showToast(
           'Position Rolled / Shifted',
           `Shifted ${lots} Lots from ${rollData.symbol} to ${rollData.target_symbol}`,
           'success'
         );
-        fetchPositions();
       } else {
         const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Error rolling position';
         showToast('Roll Failed', errDetail, 'error');
-        fetchPositions();
       }
     } catch (e) {
       console.error('[handleRollPosition] Error:', e);
@@ -1940,6 +1902,7 @@ export default function App() {
         ) : activeTab === 'martingale' ? (
           <NiftyMartingaleView
             martingaleData={niftyMartingaleData}
+            niftyStrikes={strikesCacheRef.current?.NIFTY || []}
             isPaperMode={isPaperMode}
             onUpdateConfig={handleUpdateMartingaleConfig}
             onSetMode={handleSetMartingaleMode}

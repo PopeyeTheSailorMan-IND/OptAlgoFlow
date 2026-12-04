@@ -506,8 +506,8 @@ async def background_tick_stream():
                 nifty_overview = option_chain_engine.get_market_overview("NIFTY").dict()
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
-                # Stream active strike range (default ATM +- 10, expands dynamically when user picks wider range)
-                stream_range = max(10, option_chain_engine.active_strike_range)
+                # Stream wide strike range (ATM +- 20 minimum so PositionDrawer & Strike Pickers always have rich live data)
+                stream_range = max(20, option_chain_engine.active_strike_range)
                 nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range)]
                 sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range)]
 
@@ -1134,8 +1134,10 @@ async def get_nifty_martingale_status():
 
 @app.post("/api/nifty-martingale/config")
 async def update_nifty_martingale_config(payload: Dict[str, Any]):
-    """Updates NIFTY MARTINGALE BUY configuration (is_paper, active/side flags)."""
+    """Updates NIFTY MARTINGALE BUY configuration (is_paper, custom strikes, active/side flags)."""
     updated = nifty_martingale_engine.update_config(payload)
+    if ("ce_custom_strike" in payload or "pe_custom_strike" in payload) and fyers_ws_manager.is_running:
+        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return {"success": True, "data": updated}
 
 @app.post("/api/nifty-martingale/mode")

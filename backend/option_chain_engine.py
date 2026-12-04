@@ -354,7 +354,7 @@ class OptionChainEngine:
             return False
 
         f = fyers_client_wrapper.fyers
-        req_strikecount = max(10, min(35, int(strikecount or self.active_strike_range or 10)))
+        req_strikecount = max(20, min(35, int(strikecount or self.active_strike_range or 20)))
 
         def _sync_instrument(inst: str) -> bool:
             try:

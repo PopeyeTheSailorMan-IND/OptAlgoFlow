@@ -177,53 +177,73 @@ export default function PositionDrawer({
       }
     }
 
-    const closerStrikes = [];
-    const awayStrikes = [];
+    // Build comprehensive strike map including:
+    // 1. All cached option chain strikes (ATM +- 20+)
+    // 2. All strikes currently present in positions table for this instrument & option type
+    // 3. Contiguous +-20 steps around current strike & ATM so no strike is ever skipped
+    const byStrike = new Map();
+    const posStrikeSet = new Set();
 
-    // Match from cache if available
-    cacheList.forEach((r) => {
-      if (r.strike === strike) return;
-      const ltp = optType === 'CE' ? r.ce_ltp : r.pe_ltp;
-      const targetSymbol = optType === 'CE' ? r.ce_symbol : r.pe_symbol;
-      const item = { strike: r.strike, ltp, symbol: targetSymbol, optType };
-
-      if (optType === 'PE') {
-        // Put: Move Closer = higher strike (towards ATM / spot)
-        if (r.strike > strike) {
-          closerStrikes.push(item);
-        } else {
-          awayStrikes.push(item);
-        }
-      } else {
-        // Call: Move Closer = lower strike (down towards ATM / spot)
-        if (r.strike < strike) {
-          closerStrikes.push(item);
-        } else {
-          awayStrikes.push(item);
-        }
-      }
+    positions.forEach((p) => {
+      const pInst = p.instrument || (String(p.symbol || '').toUpperCase().includes('SENSEX') ? 'SENSEX' : 'NIFTY');
+      const pOpt = (p.option_type || (String(p.symbol || '').toUpperCase().includes('CE') ? 'CE' : 'PE')).toUpperCase();
+      if (pInst !== inst || pOpt !== optType) return;
+      const pStrike = parsePositionStrike(p);
+      if (!pStrike) return;
+      posStrikeSet.add(pStrike);
+      if (pStrike === strike) return;
+      byStrike.set(pStrike, {
+        strike: pStrike,
+        ltp: Number(p.ltp) || 0.5,
+        symbol: p.symbol,
+        optType,
+        inPos: true
+      });
     });
 
-    // If cache doesn't have sufficient strikes, generate realistic adjacent strike options
-    if (closerStrikes.length === 0) {
-      const offsets = optType === 'PE' ? [1, 2, 3, 5, 8] : [-1, -2, -3, -5, -8];
-      offsets.forEach((off) => {
-        const s = strike + off * step;
-        const estLtp = Math.max(1.5, Math.round((pos.ltp * (1 + off * 0.25)) * 100) / 100);
-        const sym = `${fyersPrefix}${s}${optType}`;
-        closerStrikes.push({ strike: s, ltp: estLtp, symbol: sym, optType });
+    cacheList.forEach((r) => {
+      if (!r.strike || r.strike === strike) return;
+      const ltp = optType === 'CE' ? r.ce_ltp : r.pe_ltp;
+      const targetSymbol = optType === 'CE' ? r.ce_symbol : r.pe_symbol;
+      byStrike.set(r.strike, {
+        strike: r.strike,
+        ltp,
+        symbol: targetSymbol,
+        optType,
+        inPos: posStrikeSet.has(r.strike)
+      });
+    });
+
+    const minBound = Math.min(atm, strike) - 15 * step;
+    const maxBound = Math.max(atm, strike) + 15 * step;
+    for (let s = minBound; s <= maxBound; s += step) {
+      if (s <= 0 || s === strike || byStrike.has(s)) continue;
+      const stepsDiff = (s - strike) / step;
+      const isCloserDir = optType === 'PE' ? s > strike : s < strike;
+      const estLtp = isCloserDir
+        ? Math.max(1.0, Math.round((Number(pos.ltp || 20) * (1 + Math.abs(stepsDiff) * 0.15)) * 100) / 100)
+        : Math.max(0.5, Math.round((Number(pos.ltp || 20) * Math.max(0.1, 1 - Math.abs(stepsDiff) * 0.10)) * 100) / 100);
+      byStrike.set(s, {
+        strike: s,
+        ltp: estLtp,
+        symbol: `${fyersPrefix}${s}${optType}`,
+        optType,
+        inPos: posStrikeSet.has(s),
+        isEst: true
       });
     }
 
-    if (awayStrikes.length === 0) {
-      const offsets = optType === 'PE' ? [-1, -2, -3, -5, -8] : [1, 2, 3, 5, 8];
-      offsets.forEach((off) => {
-        const s = strike + off * step;
-        const estLtp = Math.max(1.0, Math.round((pos.ltp * (1 - Math.abs(off) * 0.18)) * 100) / 100);
-        const sym = `${fyersPrefix}${s}${optType}`;
-        awayStrikes.push({ strike: s, ltp: estLtp, symbol: sym, optType });
-      });
-    }
+    const closerStrikes = [];
+    const awayStrikes = [];
+    byStrike.forEach((item) => {
+      if (optType === 'PE') {
+        if (item.strike > strike) closerStrikes.push(item);
+        else awayStrikes.push(item);
+      } else {
+        if (item.strike < strike) closerStrikes.push(item);
+        else awayStrikes.push(item);
+      }
+    });
 
     // Sort: closest to current strike first
     closerStrikes.sort((a, b) => Math.abs(a.strike - strike) - Math.abs(b.strike - strike));
@@ -913,7 +933,7 @@ export default function PositionDrawer({
                           >
                             {closerStrikes.map((c) => (
                               <option key={c.symbol} value={c.symbol}>
-                                {c.strike.toLocaleString('en-IN')} {c.optType} (₹{formatCurrency(c.ltp)})
+                                {c.strike.toLocaleString('en-IN')} {c.optType} ({c.isEst ? '~' : ''}₹{formatCurrency(c.ltp)}){c.inPos ? ' ★' : ''}
                               </option>
                             ))}
                           </select>
@@ -940,7 +960,7 @@ export default function PositionDrawer({
                           >
                             {awayStrikes.map((c) => (
                               <option key={c.symbol} value={c.symbol}>
-                                {c.strike.toLocaleString('en-IN')} {c.optType} (₹{formatCurrency(c.ltp)})
+                                {c.strike.toLocaleString('en-IN')} {c.optType} ({c.isEst ? '~' : ''}₹{formatCurrency(c.ltp)}){c.inPos ? ' ★' : ''}
                               </option>
                             ))}
                           </select>
