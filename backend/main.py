@@ -457,6 +457,8 @@ async def background_tick_stream():
 
             positions_live = [p.dict() for p in live_pos_objs]
             positions_paper = [p.dict() for p in paper_pos_objs]
+            booked_positions_live = execution_engine.get_booked_positions(is_paper=False)
+            booked_positions_paper = execution_engine.get_booked_positions(is_paper=True)
 
             # Global Total MTM Target & Stop-Loss Auto-Book Watchdog (isolated per Live vs Paper mode)
             # Single authoritative executor: squares off immediately with zero confirmation prompt when hit!
@@ -552,6 +554,8 @@ async def background_tick_stream():
                     "sensex_strikes": sensex_strikes,
                     "positions_live": positions_live,
                     "positions_paper": positions_paper,
+                    "booked_positions_live": booked_positions_live,
+                    "booked_positions_paper": booked_positions_paper,
                     "mtm_live": mtm_live,
                     "mtm_paper": mtm_paper,
                     "mtm_snapshot": mtm_snapshot,
@@ -870,6 +874,12 @@ async def get_positions(is_paper: bool = False):
             await xts_client.get_positions(force=False)
     positions = execution_engine.get_positions(is_paper=is_paper)
     return positions
+
+@app.get("/api/booked-positions")
+async def get_booked_positions(is_paper: bool = False):
+    if not is_paper and xts_client.is_connected:
+        await xts_client.get_positions(force=False)
+    return execution_engine.get_booked_positions(is_paper=is_paper)
 
 @app.get("/api/mtm")
 async def get_mtm(is_paper: bool = False):

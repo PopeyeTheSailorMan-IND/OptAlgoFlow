@@ -77,6 +77,7 @@ export default function App() {
   const [niftyOverview, setNiftyOverview] = useState(null);
   const [sensexOverview, setSensexOverview] = useState(null);
   const [positions, setPositions] = useState([]);
+  const [bookedPositions, setBookedPositions] = useState([]);
   const [liveMtm, setLiveMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 2740220.28 });
   const [paperMtm, setPaperMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 1000000.0 });
   const mtm = isPaperMode ? paperMtm : liveMtm;
@@ -394,9 +395,19 @@ export default function App() {
 
   const fetchPositions = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/positions?is_paper=${isPaperModeRef.current}`);
-      const data = await res.json();
-      setPositions(data);
+      const mode = isPaperModeRef.current;
+      const [posRes, bookedRes] = await Promise.all([
+        fetch(`${API_BASE}/api/positions?is_paper=${mode}`),
+        fetch(`${API_BASE}/api/booked-positions?is_paper=${mode}`)
+      ]);
+      if (posRes.ok) {
+        const data = await posRes.json();
+        setPositions(Array.isArray(data) ? data : []);
+      }
+      if (bookedRes.ok) {
+        const bookedData = await bookedRes.json();
+        setBookedPositions(Array.isArray(bookedData) ? bookedData : []);
+      }
     } catch (e) {
       console.error('Error fetching positions:', e);
     }
@@ -593,8 +604,10 @@ export default function App() {
 
       if (isPaperModeRef.current) {
         if (msg.positions_paper) setPositions(msg.positions_paper);
+        if (msg.booked_positions_paper) setBookedPositions(msg.booked_positions_paper);
       } else {
         if (msg.positions_live) setPositions(msg.positions_live);
+        if (msg.booked_positions_live) setBookedPositions(msg.booked_positions_live);
       }
 
       if (msg.nifty_strikes && msg.sensex_strikes) {
@@ -904,7 +917,11 @@ export default function App() {
         lots: lotsToExit,
         current_ltp: safeLtp,
         instrument: inst,
-        is_paper: isPaperMode
+        strike: pos.strike || undefined,
+        opt_type: pos.option_type === 'CE' || pos.option_type === 'PE' ? pos.option_type : undefined,
+        product_type: pos.product_type || undefined,
+        is_paper: isPaperModeRef.current,
+        tag: 'EXIT_POSITION'
       };
       console.log('[handleExitPosition] Dispatching exit payload:', payload);
       const res = await fetch(`${API_BASE}/api/order`, {
@@ -913,13 +930,14 @@ export default function App() {
         body: JSON.stringify(payload)
       });
       const data = await res.json();
-      if (data.success) {
-        const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
-        showToast('Position Squared Off', `${modeTag}Exited ${lotsToExit} Lot(s) (${qtyToExit} Qty) of ${pos.symbol} @ ₹${safeLtp.toFixed(2)} ${isPaperMode ? '(System Saved)' : 'via XTS'}`);
-        fetchPositions();
+      if (res.ok && data.success) {
+        const modeTag = isPaperModeRef.current ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+        showToast('Position Squared Off', `${modeTag}Exited ${lotsToExit} Lot(s) (${qtyToExit} Qty) of ${pos.symbol} @ ₹${safeLtp.toFixed(2)} ${isPaperModeRef.current ? '(System Saved)' : 'via XTS'}`);
+        await Promise.all([fetchPositions(), fetchMtm()]);
       } else {
         const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Error exiting position';
         showToast('Exit Failed', errDetail, 'error');
+        fetchPositions();
       }
     } catch (e) {
       console.error('[handleExitPosition] Error:', e);
@@ -929,18 +947,52 @@ export default function App() {
 
   // 6. Panic Square Off All (Manual with confirmation)
   const handleSquareOffAll = async () => {
-    if (!window.confirm(`Are you sure you want to PANIC SQUARE-OFF ALL ${isPaperMode ? 'PAPER' : 'LIVE'} positions immediately?`)) {
+    const paperMode = isPaperModeRef.current;
+    if (!window.confirm(`Are you sure you want to PANIC SQUARE-OFF ALL ${paperMode ? 'PAPER' : 'LIVE'} positions immediately?`)) {
       return;
     }
     triggerOrderHud('PANIC SQUARE OFF', 'ALL POSITIONS', 0, 0, 'rose', 'Panic Exit All Orders');
     try {
-      const res = await fetch(`${API_BASE}/api/square-off-all?is_paper=${isPaperMode}`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/api/square-off-all?is_paper=${paperMode}`, { method: 'POST' });
       const data = await res.json();
-      const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
-      showToast(`${modeTag}PANIC SQUARE OFF EXECUTED`, data.message, 'warning');
-      fetchPositions();
+      const modeTag = paperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      if (res.ok && data.success !== false) {
+        showToast(`${modeTag}PANIC SQUARE OFF EXECUTED`, data.message, 'warning');
+      } else {
+        showToast(`${modeTag}SQUARE OFF FAILED`, data.message || 'Broker rejected square-off order', 'error', 6500);
+      }
+      await Promise.all([fetchPositions(), fetchMtm()]);
     } catch (e) {
       showToast('Square Off Failed', e.message, 'error');
+    }
+  };
+
+  // 6-instant. Instant 1-Click Partial / Full Portfolio Book (25%, 50%, 100%) beside TOTAL NET MTM — zero confirmation
+  const handleBookPct = async (pct = 100) => {
+    const paperMode = isPaperModeRef.current;
+    const bookPct = Math.max(1, Math.min(100, parseInt(pct, 10) || 100));
+    triggerOrderHud(
+      `BOOK ${bookPct}%`,
+      'ALL POSITIONS',
+      0,
+      0,
+      bookPct === 100 ? 'rose' : 'amber',
+      `Instant ${bookPct}% Exit`
+    );
+    try {
+      const res = await fetch(`${API_BASE}/api/square-off-all?is_paper=${paperMode}&pct=${bookPct}`, { method: 'POST' });
+      const data = await res.json();
+      const modeTag = paperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      if (res.ok && data.success) {
+        showToast(`${modeTag}${bookPct}% POSITION BOOKED`, data.message, 'success');
+      } else {
+        showToast(`${modeTag}BOOK ${bookPct}% FAILED`, data.message || 'Could not book positions at broker', 'error', 6500);
+      }
+      await Promise.all([fetchPositions(), fetchMtm()]);
+      return data;
+    } catch (e) {
+      showToast(`Book ${bookPct}% Error`, e.message, 'error');
+      return { success: false, message: e.message };
     }
   };
 
@@ -1981,9 +2033,11 @@ export default function App() {
       {/* Docked Collapsible Net Positions Drawer */}
       <PositionDrawer
         positions={positions}
+        bookedPositions={bookedPositions}
         mtm={mtm}
         onExitPosition={handleExitPosition}
         onSquareOffAll={handleSquareOffAll}
+        onQuickBook={handleBookPct}
         onSquareOffStrategy={handleSquareOffStrategy}
         isPaperMode={isPaperMode}
         strikesCache={strikesCacheRef.current}

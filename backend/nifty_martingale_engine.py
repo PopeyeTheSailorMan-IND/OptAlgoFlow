@@ -33,8 +33,9 @@ class NiftyMartingaleBuyEngine:
        (up to L6) AND keeps a resting Target SELL LIMIT order armed for the total open qty at
        dynamic_target_price, cancelling the previous SELL LIMIT and placing a new one whenever
        fills update qty/target (auto-sliced whenever qty > 1000, max 975 qty per slice).
-    6. Hard SL: L6_Fill - 5.0 (active once L6 fills). Cancels pending orders, exits all qty,
-       and halts that leg until manually restarted by the user.
+    6. Max Loss Cap (₹7,000 per Side): Whenever any open leg position reaches an unrealized loss
+       of ₹7,000 or more (counted fresh from each new L1, excluding any earlier gains), cancels
+       pending BUY & SELL orders, exits the entire leg position, and immediately restarts from L1.
     7. Re-Entry Rule: After any target exit at Actual Exit Price T, stay flat until
        LTP >= T + 4.0 OR LTP <= T - 6.0, then start fresh L1.
     8. Timing: 09:20:00 Lock & Start | 15:00:00 No new L1 entries (open trades keep averaging)
@@ -56,6 +57,7 @@ class NiftyMartingaleBuyEngine:
         self.l1_target_pts: float = 2.0
         self.avg_target_pts: float = 6.0
         self.hard_sl_offset: float = 5.0
+        self.max_loss_per_leg: float = 7000.0
         self.reentry_upper_pts: float = 4.0
         self.reentry_lower_pts: float = 6.0
         self.preplace_levels_ahead: int = 2
@@ -354,11 +356,12 @@ class NiftyMartingaleBuyEngine:
         target_offset = self.l1_target_pts if curr_lvl == 1 else self.avg_target_pts
         leg["dynamic_target_price"] = round_to_tick(last_fill + target_offset, 0.05)
 
+        raw_sl = exact_avg - (self.max_loss_per_leg / raw_open_qty) if raw_open_qty > 1e-9 else 0.0
+        leg["sl_price"] = round_to_tick(raw_sl, 0.05) if raw_sl > 0.05 else 0.0
+
         if curr_lvl >= self.depth_cap:
-            leg["sl_price"] = max(0.05, round_to_tick(last_fill - self.hard_sl_offset, 0.05))
             leg["next_trigger_price"] = leg["sl_price"]
         else:
-            leg["sl_price"] = 0.0
             leg["next_trigger_price"] = max(0.05, round_to_tick(last_fill - self.step_pts, 0.05))
 
     def _deduct_open_qty(self, leg: Dict[str, Any], sold_qty: int) -> None:
@@ -414,7 +417,7 @@ class NiftyMartingaleBuyEngine:
             f"Avg: ₹{leg['weighted_avg_price']:.2f} | Target: ₹{leg['dynamic_target_price']:.2f}"
         )
         if leg["sl_price"] > 0:
-            msg += f" | Hard SL: ₹{leg['sl_price']:.2f}"
+            msg += f" | MaxLoss(-₹{self.max_loss_per_leg:,.0f}) @ ₹{leg['sl_price']:.2f}"
         self.last_status_message = msg
         print(f"[NiftyMartingaleBuy] 📈 {msg}")
 
@@ -1344,6 +1347,9 @@ class NiftyMartingaleBuyEngine:
                                     self.stop_losses_hit += 1
                                     leg["state"] = "STOPPED_OUT"
                                     leg["enabled"] = False
+                                elif reason == "MAX_LOSS_CAP":
+                                    self.stop_losses_hit += 1
+                                    leg["state"] = "IDLE"
                                 else:
                                     leg["state"] = "IDLE"
                                     leg["enabled"] = False
@@ -1514,6 +1520,18 @@ class NiftyMartingaleBuyEngine:
                 self.last_status_message = (
                     f"🛑 {side} HARD SL HIT @ ₹{actual_exit_price:.2f} (PnL: -₹{abs(total_cycle_pnl):,.2f}). "
                     f"{side} halted until manually restarted."
+                )
+                print(f"[NiftyMartingaleBuy] {self.last_status_message}")
+
+            elif reason == "MAX_LOSS_CAP":
+                self.stop_losses_hit += 1
+                leg["state"] = "IDLE"
+                leg["reentry_ref_price"] = 0.0
+                leg["reentry_upper_price"] = 0.0
+                leg["reentry_lower_price"] = 0.0
+                self.last_status_message = (
+                    f"🛑 {side} MAX LOSS CAP (-₹{self.max_loss_per_leg:,.0f}) @ ₹{actual_exit_price:.2f} "
+                    f"(PnL: -₹{abs(total_cycle_pnl):,.2f}). Booked leg & restarting L1."
                 )
                 print(f"[NiftyMartingaleBuy] {self.last_status_message}")
 
@@ -1697,6 +1715,66 @@ class NiftyMartingaleBuyEngine:
         self._maintain_tasks[side] = asyncio.create_task(_runner())
         return True
 
+    async def _maybe_restart_l1_after_max_loss(
+        self, side: str, fallback_ltp: float, bypass_cutoff: bool = False
+    ) -> None:
+        """Starts a fresh L1 entry immediately after booking a MAX_LOSS_CAP exit, if active and permitted."""
+        leg = self._get_leg(side)
+        if not self.is_active or not leg.get("enabled") or leg.get("state") != "IDLE":
+            return
+
+        now_time = datetime.now(IST).strftime("%H:%M:%S")
+        if not bypass_cutoff and (now_time >= self.no_new_entry_time or now_time >= self.eod_exit_time):
+            self.last_status_message = (
+                f"🛑 {side} MAX LOSS CAP (-₹{self.max_loss_per_leg:,.0f}) booked. "
+                f"Past {self.no_new_entry_time} cutoff — staying flat."
+            )
+            self._save_persisted_state()
+            return
+
+        re_ltp = 0.0
+        if not bypass_cutoff and not self.is_paper:
+            strike = leg.get("custom_strike") or leg.get("strike") or self.locked_atm_strike
+            if strike:
+                _, live_ltp = self.get_option_quote(int(strike), side)
+                if live_ltp > 0:
+                    re_ltp = float(live_ltp)
+            if re_ltp <= 0 and leg.get("fyers_symbol"):
+                fb_ltp = option_chain_engine.get_ltp_for_symbol(leg["fyers_symbol"])
+                if fb_ltp and fb_ltp > 0:
+                    re_ltp = float(fb_ltp)
+        if re_ltp <= 0:
+            re_ltp = float(fallback_ltp or leg.get("current_ltp") or 0.0)
+
+        if re_ltp > 0:
+            print(
+                f"[NiftyMartingaleBuy] 🔄 {side} Restarting fresh L1 after -₹{self.max_loss_per_leg:,.0f} cap "
+                f"@ LTP ₹{re_ltp:.2f}"
+            )
+            await self._execute_l1_entry(side, re_ltp)
+
+    def _schedule_max_loss_restart_task(self, side: str, exit_ltp: float) -> bool:
+        """Books the full leg on -₹7,000 Max Loss Cap and immediately restarts fresh L1."""
+        if self._exit_in_flight.get(side):
+            return False
+        existing = self._side_tasks.get(side)
+        if existing is not None and not existing.done():
+            return False
+
+        self._exit_in_flight[side] = True
+
+        async def _runner():
+            try:
+                async with self._leg_locks[side]:
+                    await self._close_leg_unlocked(side, "MAX_LOSS_CAP", exit_ltp)
+                    await self._maybe_restart_l1_after_max_loss(side, exit_ltp)
+            except Exception as exc:
+                self._exit_in_flight[side] = False
+                print(f"[NiftyMartingaleBuy] {side} max-loss restart task error: {exc}")
+
+        self._side_tasks[side] = asyncio.create_task(_runner())
+        return True
+
     def _schedule_exit_task(self, side: str, reason: str, exit_ltp: float) -> bool:
         """Fires Target/SL exit IMMEDIATELY even if a background poll/maintain task is in flight."""
         if self._exit_in_flight.get(side):
@@ -1849,15 +1927,22 @@ class NiftyMartingaleBuyEngine:
                                 self._schedule_exit_task(side, "TARGET_PROFIT", ltp)
                             continue
 
-                    # 2. Hard Stop Loss Check (Only active at L6: LTP <= L6_Fill - 5)
-                    sl_px = float(leg.get("sl_price") or 0.0)
-                    if int(leg.get("current_level", 0)) >= self.depth_cap and sl_px > 0 and ltp <= sl_px:
-                        print(f"[NiftyMartingaleBuy] 🛑 {side} HARD SL HIT: LTP ₹{ltp:.2f} <= SL ₹{sl_px:.2f}")
+                    # 2. Max Loss Cap Check (-₹7,000 on current open leg position ONLY, ignoring earlier gains)
+                    open_qty = int(leg.get("total_qty") or 0)
+                    exact_avg = float(leg.get("exact_avg_price") or leg.get("weighted_avg_price") or 0.0)
+                    open_pnl = (ltp - exact_avg) * open_qty if (open_qty > 0 and exact_avg > 0) else 0.0
+                    if open_qty > 0 and exact_avg > 0 and open_pnl <= -self.max_loss_per_leg:
+                        print(
+                            f"[NiftyMartingaleBuy] 🛑 {side} MAX LOSS CAP HIT (₹{open_pnl:,.2f} <= -₹{self.max_loss_per_leg:,.0f}) "
+                            f"@ LTP ₹{ltp:.2f} | Avg ₹{exact_avg:.2f} | Qty {open_qty}. Booking whole leg & restarting L1."
+                        )
                         if self.is_paper:
                             async with self._leg_locks[side]:
-                                await self._close_leg_unlocked(side, "SL_HIT", ltp)
+                                if leg["state"] == "IN_TRADE" and int(leg.get("total_qty") or 0) > 0:
+                                    await self._close_leg_unlocked(side, "MAX_LOSS_CAP", ltp)
+                                    await self._maybe_restart_l1_after_max_loss(side, ltp)
                         else:
-                            self._schedule_exit_task(side, "SL_HIT", ltp)
+                            self._schedule_max_loss_restart_task(side, ltp)
                         continue
 
                 if self._exit_in_flight.get(side) or self._leg_locks[side].locked():
@@ -2071,13 +2156,18 @@ class NiftyMartingaleBuyEngine:
                     leg["enabled"] = True
                     await self._execute_l1_entry(side, lower)
 
-        elif action in ("simulate_ce_hard_sl", "simulate_pe_hard_sl"):
+        elif action in ("simulate_ce_max_loss", "simulate_pe_max_loss", "simulate_ce_hard_sl", "simulate_pe_hard_sl"):
             side = "CE" if "ce" in action else "PE"
             async with self._leg_locks[side]:
                 leg = self._get_leg(side)
-                if leg["state"] == "IN_TRADE" and leg["current_level"] == self.depth_cap:
-                    sl_px = float(leg["sl_price"])
-                    await self._close_leg_unlocked(side, "SL_HIT", sl_px)
+                tot_qty = int(leg.get("total_qty") or 0)
+                if leg["state"] == "IN_TRADE" and tot_qty > 0:
+                    exact_avg = float(leg.get("exact_avg_price") or leg.get("weighted_avg_price") or 0.0)
+                    raw_cap_px = exact_avg - (self.max_loss_per_leg / tot_qty)
+                    cap_px = round_to_tick(raw_cap_px, 0.05) if raw_cap_px > 0.05 else 0.05
+                    leg["current_ltp"] = cap_px
+                    await self._close_leg_unlocked(side, "MAX_LOSS_CAP", cap_px)
+                    await self._maybe_restart_l1_after_max_loss(side, cap_px, bypass_cutoff=True)
 
         elif action == "trigger_eod_squareoff":
             for s in ("CE", "PE"):
@@ -2137,6 +2227,7 @@ class NiftyMartingaleBuyEngine:
             "l1_target_pts": self.l1_target_pts,
             "avg_target_pts": self.avg_target_pts,
             "hard_sl_offset": self.hard_sl_offset,
+            "max_loss_per_leg": self.max_loss_per_leg,
             "reentry_upper_pts": self.reentry_upper_pts,
             "reentry_lower_pts": self.reentry_lower_pts,
             "preplace_levels_ahead": self.preplace_levels_ahead,

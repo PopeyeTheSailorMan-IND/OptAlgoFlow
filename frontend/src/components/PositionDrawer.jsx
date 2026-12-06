@@ -34,9 +34,11 @@ const parsePositionStrike = (pos) => {
 
 export default function PositionDrawer({
   positions = [],
+  bookedPositions = [],
   mtm,
   onExitPosition,
   onSquareOffAll,
+  onQuickBook,
   onSquareOffStrategy,
   isPaperMode,
   strikesCache = { NIFTY: [], SENSEX: [] },
@@ -55,6 +57,7 @@ export default function PositionDrawer({
 }) {
   const [isOpen, setIsOpen] = useState(false); // Default hidden on open; user clicks to open
   const [selectedStrategy, setSelectedStrategy] = useState('ALL'); // 'ALL' | 'RANGEFLOW' | 'STRADDLE' | 'MANUAL'
+  const [bookingPct, setBookingPct] = useState(null);
   const [showPaperMarginModal, setShowPaperMarginModal] = useState(false);
   const [customPaperMargin, setCustomPaperMargin] = useState('1000000');
   const [showTargetModal, setShowTargetModal] = useState(false);
@@ -94,6 +97,16 @@ export default function PositionDrawer({
     });
   };
 
+  const handleQuickBook = async (pct) => {
+    if (!onQuickBook || positions.length === 0 || bookingPct !== null) return;
+    setBookingPct(pct);
+    try {
+      await onQuickBook(pct);
+    } finally {
+      setBookingPct(null);
+    }
+  };
+
   const totalPnl = mtm?.total_pnl || 0;
   const isPnlPositive = totalPnl >= 0;
 
@@ -119,6 +132,23 @@ export default function PositionDrawer({
     const tag = (p.strategy_tag || 'MANUAL').toUpperCase();
     return tag === selectedStrategy;
   });
+
+  const filteredBookedPositions = React.useMemo(() => {
+    const list = bookedPositions.filter((b) => {
+      if (selectedStrategy === 'ALL') return true;
+      const tag = (b.strategy_tag || 'MANUAL').toUpperCase();
+      return tag === selectedStrategy;
+    });
+    return [...list].sort((a, b) => {
+      // Closed positions sorted by most realized P&L magnitude / strike descending
+      if ((a.status === 'PARTIAL') !== (b.status === 'PARTIAL')) {
+        return a.status === 'PARTIAL' ? -1 : 1;
+      }
+      return parsePositionStrike(b) - parsePositionStrike(a);
+    });
+  }, [bookedPositions, selectedStrategy]);
+
+  const totalBookedRealized = filteredBookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0);
 
   const strategyPnl = filteredPositions.reduce((acc, p) => acc + (p.pnl || 0), 0);
 
@@ -402,6 +432,33 @@ export default function PositionDrawer({
             {isMtmHidden ? <EyeOff className="w-3.5 h-3.5 text-slate-600" /> : <Eye className="w-3.5 h-3.5 text-slate-500" />}
           </button>
 
+          {/* Instant 1-Click Partial / Full Booking Buttons (25%, 50%, 100%) beside Total Net MTM */}
+          <div className="flex items-center gap-1 bg-slate-100/90 border border-slate-200 rounded-lg px-1.5 py-0.5 whitespace-nowrap shadow-2xs">
+            <span className="text-[10px] font-extrabold text-slate-500 uppercase tracking-tight">Book:</span>
+            {[25, 50, 100].map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                disabled={positions.length === 0 || bookingPct !== null}
+                onClick={() => handleQuickBook(pct)}
+                className={`px-1.5 py-0.5 text-[10px] font-extrabold rounded transition-all cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  pct === 100
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-2xs'
+                    : pct === 50
+                    ? 'bg-amber-500 hover:bg-amber-600 text-white shadow-2xs'
+                    : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+                }`}
+                title={
+                  positions.length === 0
+                    ? 'No open positions to book'
+                    : `Instantly book ${pct}% of all open positions (no confirmation)`
+                }
+              >
+                {bookingPct === pct ? '...' : `${pct}%`}
+              </button>
+            ))}
+          </div>
+
           {/* Target Button Beside Total MTM */}
           <div className="flex items-center whitespace-nowrap">
             {globalTarget !== null && globalTarget !== undefined ? (
@@ -530,7 +587,10 @@ export default function PositionDrawer({
             <div className="flex items-center gap-1.5">
               <div className="px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs bg-slate-900 text-white">
                 <Layers className="w-3.5 h-3.5" />
-                <span>Net Positions ({positions.length})</span>
+                <span>
+                  Net Positions ({positions.length})
+                  {bookedPositions.length > 0 ? ` · ${bookedPositions.length} Booked` : ''}
+                </span>
               </div>
               <button
                 type="button"
@@ -580,7 +640,7 @@ export default function PositionDrawer({
             </div>
           </div>
 
-          {positions.length === 0 ? (
+          {positions.length === 0 && filteredBookedPositions.length === 0 ? (
             <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
               <AlertCircle className="w-6 h-6 text-slate-300" />
               <span className="font-semibold text-slate-600">No active positions currently open.</span>
@@ -589,6 +649,7 @@ export default function PositionDrawer({
           ) : (
             <div>
               {/* Strategy Isolation & Filter Ribbon */}
+              {positions.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-100/90 rounded-lg border border-slate-200 mb-2 text-xs">
                 <div className="flex items-center gap-1 font-semibold">
                   <span className="text-slate-500 mr-1">Filter Strategy:</span>
@@ -702,8 +763,10 @@ export default function PositionDrawer({
                   </div>
                 )}
               </div>
+              )}
 
               <table className="w-full text-center border-collapse text-xs">
+              {positions.length > 0 && (
               <thead>
                 <tr className="border-b border-slate-200 text-slate-600 font-bold bg-slate-100/80 text-[11px] uppercase tracking-wider whitespace-nowrap">
                   {/* 1. Symbol */}
@@ -742,6 +805,7 @@ export default function PositionDrawer({
                   </th>
                 </tr>
               </thead>
+              )}
               <tbody className="divide-y divide-slate-100">
                 {sortedPositions.map((pos, idx) => {
                   const isShort = pos.action === 'SELL' || pos.qty < 0;
@@ -1151,6 +1215,126 @@ export default function PositionDrawer({
                   </React.Fragment>
                   );
                 })}
+
+                {/* Booked / Realized Positions Section at Bottom of Net Position Table */}
+                {filteredBookedPositions.length > 0 && (
+                  <>
+                    <tr className="bg-slate-200/80 border-y border-slate-300 text-slate-800 font-extrabold select-none">
+                      <td colSpan="11" className="py-1.5 px-3 text-left">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black tracking-wider uppercase bg-slate-800 text-white shadow-2xs">
+                              <Check className="w-3 h-3 text-emerald-400" />
+                              <span>BOOKED POSITIONS ({filteredBookedPositions.length})</span>
+                            </span>
+                            <span className="text-[10px] text-slate-600 font-semibold">
+                              Closed / Partially Booked Today
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-bold text-slate-700">
+                            Booked Realized P&amp;L:{' '}
+                            <b className={`tabular-nums ${totalBookedRealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {isMtmHidden ? '••••••' : `${totalBookedRealized >= 0 ? '+' : '-'}₹${formatCurrency(totalBookedRealized)}`}
+                            </b>
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                    <tr className="bg-slate-100/90 border-b border-slate-200 text-slate-500 font-bold text-[10px] uppercase tracking-wider whitespace-nowrap">
+                      <th className="py-1.5 px-3 text-left">Booked Symbol</th>
+                      <th className="py-1.5 px-2">Booked Qty</th>
+                      <th className="py-1.5 px-2">Buy Avg</th>
+                      <th className="py-1.5 px-2">Sell Avg</th>
+                      <th className="py-1.5 px-3">Realized P&amp;L</th>
+                      <th colSpan="6" className="py-1.5 px-3 text-left">Status &amp; Details</th>
+                    </tr>
+                    {filteredBookedPositions.map((bp) => {
+                      const bOpt = (bp.option_type || (bp.symbol?.toUpperCase().includes('CE') ? 'CE' : 'PE')).toUpperCase();
+                      const bStrike = parsePositionStrike(bp);
+                      const bPos = (bp.realized_pnl || 0) >= 0;
+                      const isPartial = bp.status === 'PARTIAL';
+                      return (
+                        <tr key={bp.id || `booked_${bp.symbol}`} className="bg-slate-50/70 hover:bg-slate-100/80 transition-colors text-slate-700">
+                          <td className="py-2 px-3 text-left font-bold tabular-nums whitespace-nowrap">
+                            <div className="flex flex-col gap-0.5">
+                              <div className="flex items-center gap-1.5 flex-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-black tracking-wider ${
+                                    bOpt === 'CE' ? 'bg-blue-500/85 text-white' : 'bg-rose-500/85 text-white'
+                                  }`}
+                                >
+                                  {bOpt}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                                    isPartial
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : 'bg-slate-200 text-slate-700 border border-slate-300'
+                                  }`}
+                                >
+                                  {isPartial ? 'PARTIAL' : 'BOOKED'}
+                                </span>
+                                <span className="font-extrabold text-slate-800 text-xs">
+                                  {bStrike ? bStrike.toLocaleString('en-IN') : ''} {bOpt}
+                                </span>
+                                {bp.strategy_tag && bp.strategy_tag !== 'MANUAL' && (
+                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold bg-slate-200 text-slate-700">
+                                    {bp.strategy_tag}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-slate-400 font-medium pl-0.5 font-mono">
+                                {bp.symbol}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 tabular-nums font-bold text-slate-700">
+                            {Number(bp.booked_qty || 0).toLocaleString('en-IN')}
+                            <span className="text-[10px] ml-1 font-semibold text-slate-500">
+                              ({bp.booked_lots || 1}L)
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 tabular-nums font-semibold text-emerald-700">
+                            ₹{formatCurrency(bp.buy_avg)}
+                          </td>
+                          <td className="py-2 px-2 tabular-nums font-semibold text-rose-700">
+                            ₹{formatCurrency(bp.sell_avg)}
+                          </td>
+                          <td
+                            className={`py-2 px-3 tabular-nums font-extrabold text-sm whitespace-nowrap ${
+                              bPos ? 'text-emerald-700' : 'text-rose-700'
+                            }`}
+                          >
+                            {isMtmHidden ? '••••••' : `${bPos ? '+' : '-'}₹${formatCurrency(bp.realized_pnl)}`}
+                          </td>
+                          <td colSpan="6" className="py-2 px-3 text-left whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2 text-[11px]">
+                              <span
+                                className={`px-2 py-0.5 rounded-full font-bold border ${
+                                  isPartial
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                }`}
+                              >
+                                {isPartial ? 'Partially Booked' : '100% Closed'}
+                              </span>
+                              {bp.side && bp.side !== 'BOOKED' && (
+                                <span className="text-slate-500 font-semibold">
+                                  ({bp.side === 'SELL' ? 'Short Covered' : 'Long Exited'})
+                                </span>
+                              )}
+                              {bp.ltp > 0 && (
+                                <span className="text-slate-500 font-mono">
+                                  LTP: ₹{formatCurrency(bp.ltp)}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </>
+                )}
               </tbody>
               <tfoot className="bg-slate-50/95 font-bold border-t-2 border-slate-300 text-xs shadow-inner">
                 <tr>
