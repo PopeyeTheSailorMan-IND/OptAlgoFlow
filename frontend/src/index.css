@@ -6,6 +6,12 @@
 
 :root {
   --font-inter: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --dashboard-scale: 1;
+  --straddle-scale: 1;
+  --positions-scale: 1;
+  --header-ticker-scale: 1;
+  --strategy-scale: 1;
+  --section-scale: 1;
 }
 
 * {
@@ -14,7 +20,7 @@
 }
 
 html {
-  font-size: 19px; /* Global bump +1pt for enhanced clarity and readability */
+  font-size: calc(19px * var(--dashboard-scale, 1)); /* Base 19px scaled by full-dashboard font setting */
 }
 
 html, body, #root, button, input, select, textarea, table, td, th, span, div, p {
@@ -26,7 +32,7 @@ body {
   color: #1e293b;
   min-height: 100vh;
   overflow-x: hidden;
-  font-size: 16px; /* Increased from 15px to 16px (+1pt) */
+  font-size: calc(16px * var(--dashboard-scale, 1));
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -167,4 +173,94 @@ body {
 
 .tick-blink-down {
   animation: tickFlashDown 0.6s ease-out forwards;
+}
+
+/* =====================================================================
+   Configurable Dashboard & Per-Section Font Scaling
+   ===================================================================== */
+.font-scope-straddle {
+  --section-scale: var(--straddle-scale, 1);
+}
+.font-scope-positions {
+  --section-scale: var(--positions-scale, 1);
+}
+.font-scope-header-ticker {
+  --section-scale: var(--header-ticker-scale, 1);
+}
+.font-scope-strategy {
+  --section-scale: var(--strategy-scale, 1);
+}
+
+/* Fixed-px Tailwind arbitrary font sizes scale everywhere (global + section) */
+.text-\[8px\] {
+  font-size: calc(8px * var(--dashboard-scale, 1) * var(--section-scale, 1));
+  line-height: 1.25;
+}
+.text-\[9px\] {
+  font-size: calc(9px * var(--dashboard-scale, 1) * var(--section-scale, 1));
+  line-height: 1.25;
+}
+.text-\[10px\] {
+  font-size: calc(10px * var(--dashboard-scale, 1) * var(--section-scale, 1));
+  line-height: 1.3;
+}
+.text-\[11px\] {
+  font-size: calc(11px * var(--dashboard-scale, 1) * var(--section-scale, 1));
+  line-height: 1.35;
+}
+
+/* Scoped rem-based Tailwind text sizes multiply by section scale on top of html dashboard scale */
+.font-scope .text-xs {
+  font-size: calc(0.75rem * var(--section-scale, 1));
+  line-height: calc(1rem * var(--section-scale, 1));
+}
+.font-scope .text-sm {
+  font-size: calc(0.875rem * var(--section-scale, 1));
+  line-height: calc(1.25rem * var(--section-scale, 1));
+}
+.font-scope .text-base {
+  font-size: calc(1rem * var(--section-scale, 1));
+  line-height: calc(1.5rem * var(--section-scale, 1));
+}
+.font-scope .text-lg {
+  font-size: calc(1.125rem * var(--section-scale, 1));
+  line-height: calc(1.75rem * var(--section-scale, 1));
+}
+.font-scope .text-xl {
+  font-size: calc(1.25rem * var(--section-scale, 1));
+  line-height: calc(1.75rem * var(--section-scale, 1));
+}
+.font-scope .text-2xl {
+  font-size: calc(1.5rem * var(--section-scale, 1));
+  line-height: calc(2rem * var(--section-scale, 1));
+}
+
+@media (min-width: 640px) {
+  .font-scope .sm\:text-sm {
+    font-size: calc(0.875rem * var(--section-scale, 1));
+    line-height: calc(1.25rem * var(--section-scale, 1));
+  }
+  .font-scope .sm\:text-base {
+    font-size: calc(1rem * var(--section-scale, 1));
+    line-height: calc(1.5rem * var(--section-scale, 1));
+  }
+  .font-scope .sm\:text-xl {
+    font-size: calc(1.25rem * var(--section-scale, 1));
+    line-height: calc(1.75rem * var(--section-scale, 1));
+  }
+  .font-scope .sm\:text-2xl {
+    font-size: calc(1.5rem * var(--section-scale, 1));
+    line-height: calc(2rem * var(--section-scale, 1));
+  }
+}
+
+@media (min-width: 768px) {
+  .font-scope .md\:text-sm {
+    font-size: calc(0.875rem * var(--section-scale, 1));
+    line-height: calc(1.25rem * var(--section-scale, 1));
+  }
+  .font-scope .md\:text-2xl {
+    font-size: calc(1.5rem * var(--section-scale, 1));
+    line-height: calc(2rem * var(--section-scale, 1));
+  }
 }

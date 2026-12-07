@@ -20,6 +20,21 @@ const WS_URL = typeof window !== 'undefined' && window.location.port !== '3000'
   ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/stream`
   : 'ws://127.0.0.1:8000/ws/stream';
 
+const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
+const DEFAULT_FONT_SETTINGS = {
+  dashboardScale: 100,
+  straddleScale: 100,
+  positionsScale: 100,
+  headerTickerScale: 100,
+  strategyScale: 100
+};
+
+const clampFontScale = (val, min = 85, max = 150) => {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 100;
+  return Math.min(max, Math.max(min, Math.round(num)));
+};
+
 // Monday, Tuesday, Friday -> OPEN NIFTY by default
 // Wednesday & Thursday -> OPEN SENSEX by default
 const getDefaultInstrument = () => {
@@ -85,6 +100,48 @@ export default function App() {
   const [xtsConnected, setXtsConnected] = useState(true);
   const [marginData, setMarginData] = useState({ net_margin_available: 2740220.28, margin_utilized: 7259779.72 });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [fontSettings, setFontSettings] = useState(() => {
+    try {
+      const raw = localStorage.getItem(FONT_SETTINGS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          dashboardScale: clampFontScale(parsed?.dashboardScale, 85, 140),
+          straddleScale: clampFontScale(parsed?.straddleScale, 85, 150),
+          positionsScale: clampFontScale(parsed?.positionsScale, 85, 150),
+          headerTickerScale: clampFontScale(parsed?.headerTickerScale, 85, 140),
+          strategyScale: clampFontScale(parsed?.strategyScale, 85, 140)
+        };
+      }
+    } catch {}
+    return DEFAULT_FONT_SETTINGS;
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--dashboard-scale', String((fontSettings.dashboardScale || 100) / 100));
+    root.style.setProperty('--straddle-scale', String((fontSettings.straddleScale || 100) / 100));
+    root.style.setProperty('--positions-scale', String((fontSettings.positionsScale || 100) / 100));
+    root.style.setProperty('--header-ticker-scale', String((fontSettings.headerTickerScale || 100) / 100));
+    root.style.setProperty('--strategy-scale', String((fontSettings.strategyScale || 100) / 100));
+    try {
+      localStorage.setItem(FONT_SETTINGS_STORAGE_KEY, JSON.stringify(fontSettings));
+    } catch {}
+  }, [fontSettings]);
+
+  const handleUpdateFontSettings = (patch) => {
+    setFontSettings((prev) => ({
+      dashboardScale: clampFontScale(patch.dashboardScale ?? prev.dashboardScale, 85, 140),
+      straddleScale: clampFontScale(patch.straddleScale ?? prev.straddleScale, 85, 150),
+      positionsScale: clampFontScale(patch.positionsScale ?? prev.positionsScale, 85, 150),
+      headerTickerScale: clampFontScale(patch.headerTickerScale ?? prev.headerTickerScale, 85, 140),
+      strategyScale: clampFontScale(patch.strategyScale ?? prev.strategyScale, 85, 140)
+    }));
+  };
+
+  const handleResetFontSettings = () => {
+    setFontSettings({ ...DEFAULT_FONT_SETTINGS });
+  };
   const [isMtmChartOpen, setIsMtmChartOpen] = useState(false);
   const [isPayoffOpen, setIsPayoffOpen] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
@@ -1652,10 +1709,11 @@ export default function App() {
   const atmStrike = currentOverview?.atm_strike || 0;
 
   return (
-    <div className="min-h-screen flex flex-col justify-between pb-14">
+    <div className="min-h-screen flex flex-col justify-between pb-16">
       {/* Top Navigation & Sticky Spot Overview (Persists on Scroll) */}
       <div>
         <div className="sticky top-0 z-40 bg-slate-50/95 backdrop-blur-md shadow-xs pb-1">
+          <div className="font-scope font-scope-header-ticker">
           <Header
             activeInstrument={activeInstrument}
             setActiveInstrument={handleInstrumentChange}
@@ -1692,6 +1750,7 @@ export default function App() {
             onOpenMtmChart={() => setIsMtmChartOpen(true)}
             feedHealth={feedHealth}
           />
+          </div>
 
           {/* Strategy Navigation Tabs */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between mx-4 my-2 gap-2">
@@ -1952,114 +2011,128 @@ export default function App() {
 
         {/* Main Option Chain & Straddle Matrix OR RangeFlow View OR VWAP Breakdown View */}
         {activeTab === 'straddle' ? (
-          <StraddleTable
-            strikes={strikes}
-            atmStrike={atmStrike}
-            spotLtp={currentOverview?.spot_ltp}
-            expiry={currentOverview?.expiry}
-            strikeRange={strikeRange}
-            onSingleOrder={handleSingleOrder}
-            onStraddleOrder={handleStraddleOrder}
-            universalLots={universalLots}
-            activeInstrument={activeInstrument}
-            useHedge={useHedge}
-            hedgeDistance={hedgeDistance}
-            positions={positions}
-          />
+          <div className="font-scope font-scope-straddle">
+            <StraddleTable
+              strikes={strikes}
+              atmStrike={atmStrike}
+              spotLtp={currentOverview?.spot_ltp}
+              expiry={currentOverview?.expiry}
+              strikeRange={strikeRange}
+              onSingleOrder={handleSingleOrder}
+              onStraddleOrder={handleStraddleOrder}
+              universalLots={universalLots}
+              activeInstrument={activeInstrument}
+              useHedge={useHedge}
+              hedgeDistance={hedgeDistance}
+              positions={positions}
+            />
+          </div>
         ) : activeTab === 'rangeflow' ? (
-          <RangeFlowView
-            rangeflowData={rangeflowData}
-            isPaperMode={isPaperMode}
-            onUpdateConfig={handleUpdateRangeflowConfig}
-            onSimulationAction={handleSimulationAction}
-            onExitTrade={handleExitRangeflowTrade}
-            onStopAndSquareOff={handleStopAndSquareOffRangeflow}
-            showToast={showToast}
-          />
+          <div className="font-scope font-scope-strategy">
+            <RangeFlowView
+              rangeflowData={rangeflowData}
+              isPaperMode={isPaperMode}
+              onUpdateConfig={handleUpdateRangeflowConfig}
+              onSimulationAction={handleSimulationAction}
+              onExitTrade={handleExitRangeflowTrade}
+              onStopAndSquareOff={handleStopAndSquareOffRangeflow}
+              showToast={showToast}
+            />
+          </div>
         ) : activeTab === 'vwap' ? (
-          <VwapBreakdownView
-            vwapData={vwapData}
-            isPaperMode={isPaperMode}
-            apiBase={API_BASE}
-            onUpdateConfig={handleUpdateVwapConfig}
-            onSimulationAction={handleVwapSimulationAction}
-            onExitTrade={handleExitVwapTrade}
-            onStopAndSquareOff={handleStopAndSquareOffVwap}
-            onSyncVwap={handleSyncVwap}
-            onResetVwap={handleResetVwapDay}
-            showToast={showToast}
-          />
+          <div className="font-scope font-scope-strategy">
+            <VwapBreakdownView
+              vwapData={vwapData}
+              isPaperMode={isPaperMode}
+              apiBase={API_BASE}
+              onUpdateConfig={handleUpdateVwapConfig}
+              onSimulationAction={handleVwapSimulationAction}
+              onExitTrade={handleExitVwapTrade}
+              onStopAndSquareOff={handleStopAndSquareOffVwap}
+              onSyncVwap={handleSyncVwap}
+              onResetVwap={handleResetVwapDay}
+              showToast={showToast}
+            />
+          </div>
         ) : activeTab === 'apex' ? (
-          <SupertrendApexView
-            apexData={supertrendApexData}
-            isPaperMode={isPaperMode}
-            onUpdateConfig={handleUpdateApexConfig}
-            onSimulationAction={handleApexSimulationAction}
-            onExitTrade={handleExitApexTrade}
-            onStopAndSquareOff={handleStopAndSquareOffApex}
-            showToast={showToast}
-          />
+          <div className="font-scope font-scope-strategy">
+            <SupertrendApexView
+              apexData={supertrendApexData}
+              isPaperMode={isPaperMode}
+              onUpdateConfig={handleUpdateApexConfig}
+              onSimulationAction={handleApexSimulationAction}
+              onExitTrade={handleExitApexTrade}
+              onStopAndSquareOff={handleStopAndSquareOffApex}
+              showToast={showToast}
+            />
+          </div>
         ) : activeTab === 'martingale' ? (
-          <NiftyMartingaleView
-            martingaleData={niftyMartingaleData}
-            niftyStrikes={strikesCacheRef.current?.NIFTY || []}
-            niftyOverview={niftyOverview}
-            isPaperMode={isPaperMode}
-            onUpdateConfig={handleUpdateMartingaleConfig}
-            onSetMode={handleSetMartingaleMode}
-            onSimulationAction={handleMartingaleSimulationAction}
-            onExitLeg={handleExitMartingaleLeg}
-            onStopAndSquareOff={handleStopAndSquareOffMartingale}
-            showToast={showToast}
-          />
+          <div className="font-scope font-scope-strategy">
+            <NiftyMartingaleView
+              martingaleData={niftyMartingaleData}
+              niftyStrikes={strikesCacheRef.current?.NIFTY || []}
+              niftyOverview={niftyOverview}
+              isPaperMode={isPaperMode}
+              onUpdateConfig={handleUpdateMartingaleConfig}
+              onSetMode={handleSetMartingaleMode}
+              onSimulationAction={handleMartingaleSimulationAction}
+              onExitLeg={handleExitMartingaleLeg}
+              onStopAndSquareOff={handleStopAndSquareOffMartingale}
+              showToast={showToast}
+            />
+          </div>
         ) : (
-          <GreeksHedgeView
-            positions={positions}
-            niftyOverview={niftyOverview}
-            sensexOverview={sensexOverview}
-            strikesCache={strikesCacheRef.current}
-            isPaperMode={isPaperMode}
-            mtm={mtm}
-            onRefreshPositions={fetchPositions}
-            onExecuteHedge={(rec) => {
-              const chain = strikesCacheRef.current?.[rec.instrument] || [];
-              const match = chain.find((r) => r.strike === rec.strike);
-              const sym = rec.symbol || (match ? (rec.optType === 'CE' ? match.ce_symbol : match.pe_symbol) : `${rec.instrument} ${rec.strike} ${rec.optType}`);
-              const ltp = rec.ltp || (match ? (rec.optType === 'CE' ? match.ce_ltp : match.pe_ltp) : 0);
-              handleSingleOrder(sym, rec.action, ltp, rec.strike, rec.optType, rec.lots, rec.instrument);
-            }}
-          />
+          <div className="font-scope font-scope-strategy">
+            <GreeksHedgeView
+              positions={positions}
+              niftyOverview={niftyOverview}
+              sensexOverview={sensexOverview}
+              strikesCache={strikesCacheRef.current}
+              isPaperMode={isPaperMode}
+              mtm={mtm}
+              onRefreshPositions={fetchPositions}
+              onExecuteHedge={(rec) => {
+                const chain = strikesCacheRef.current?.[rec.instrument] || [];
+                const match = chain.find((r) => r.strike === rec.strike);
+                const sym = rec.symbol || (match ? (rec.optType === 'CE' ? match.ce_symbol : match.pe_symbol) : `${rec.instrument} ${rec.strike} ${rec.optType}`);
+                const ltp = rec.ltp || (match ? (rec.optType === 'CE' ? match.ce_ltp : match.pe_ltp) : 0);
+                handleSingleOrder(sym, rec.action, ltp, rec.strike, rec.optType, rec.lots, rec.instrument);
+              }}
+            />
+          </div>
         )}
       </div>
 
       {/* Docked Collapsible Net Positions Drawer */}
-      <PositionDrawer
-        positions={positions}
-        bookedPositions={bookedPositions}
-        mtm={mtm}
-        onExitPosition={handleExitPosition}
-        onSquareOffAll={handleSquareOffAll}
-        onQuickBook={handleBookPct}
-        onSquareOffStrategy={handleSquareOffStrategy}
-        isPaperMode={isPaperMode}
-        strikesCache={strikesCacheRef.current}
-        niftyOverview={niftyOverview}
-        sensexOverview={sensexOverview}
-        onRollPosition={handleRollPosition}
-        onSetTargetSL={handleSetTargetSL}
-        onUpdatePaperMargin={handleUpdatePaperMargin}
-        globalTarget={globalTargetMtm}
-        globalSL={globalSlMtm}
-        globalTargetPct={globalTargetPct}
-        globalSlPct={globalSlPct}
-        onSetGlobalTargetSL={handleSetGlobalTargetSL}
-        onOpenMtmChart={() => setIsMtmChartOpen(true)}
-        onOpenPayoff={() => setIsPayoffOpen(true)}
-      />
+      <div className="font-scope font-scope-positions">
+        <PositionDrawer
+          positions={positions}
+          bookedPositions={bookedPositions}
+          mtm={mtm}
+          onExitPosition={handleExitPosition}
+          onSquareOffAll={handleSquareOffAll}
+          onQuickBook={handleBookPct}
+          onSquareOffStrategy={handleSquareOffStrategy}
+          isPaperMode={isPaperMode}
+          strikesCache={strikesCacheRef.current}
+          niftyOverview={niftyOverview}
+          sensexOverview={sensexOverview}
+          onRollPosition={handleRollPosition}
+          onSetTargetSL={handleSetTargetSL}
+          onUpdatePaperMargin={handleUpdatePaperMargin}
+          globalTarget={globalTargetMtm}
+          globalSL={globalSlMtm}
+          globalTargetPct={globalTargetPct}
+          globalSlPct={globalSlPct}
+          onSetGlobalTargetSL={handleSetGlobalTargetSL}
+          onOpenMtmChart={() => setIsMtmChartOpen(true)}
+          onOpenPayoff={() => setIsPayoffOpen(true)}
+        />
+      </div>
 
       {/* Full-Screen Payoff Graph & Breakeven Analytics Overlay */}
       {isPayoffOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col overflow-hidden font-scope font-scope-strategy">
           <PayoffAnalyzer
             positions={positions}
             realizedPnl={mtm?.realized_pnl || 0}
@@ -2091,6 +2164,10 @@ export default function App() {
         onSaveCredentials={handleSaveCredentials}
         onConnectFyers={handleConnectFyers}
         fyersConnected={fyersConnected}
+        xtsConnected={xtsConnected}
+        fontSettings={fontSettings}
+        onUpdateFontSettings={handleUpdateFontSettings}
+        onResetFontSettings={handleResetFontSettings}
       />
 
       {/* Live Feed & Pre-Market Diagnostics Dashboard Modal */}

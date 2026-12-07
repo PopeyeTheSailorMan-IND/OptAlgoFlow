@@ -65,11 +65,11 @@ export default function Header({
     return { elapsedText: `${hrs}h ${mins % 60}m ago`, diffSec: diff, receivedAtText: timeStr };
   }, [lastTickTime, now]);
   return (
-    <header className="glass-panel border-b border-slate-200/80 px-4 py-2">
-      <div className="flex items-center justify-between gap-4">
+    <header className="glass-panel border-b border-slate-200/80 px-3 py-2">
+      <div className="flex items-center justify-between gap-2 flex-nowrap overflow-x-auto">
 
         {/* Left: Brand with Watch & Instrument Selector */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 shrink-0">
           <div className="flex flex-col">
             <div className="flex items-center gap-2">
               <img
@@ -177,7 +177,7 @@ export default function Header({
         </div>
 
         {/* Center: Controls (Universal Lot, Hedge, Range, Paper Mode) */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
 
           {/* Universal Lot Input Box */}
           <div
@@ -311,13 +311,13 @@ export default function Header({
           </div>
         </div>
 
-        {/* Right: Panic Kill Switch & FYERS Status */}
-        <div className="flex items-center gap-2">
+        {/* Right: Panic Kill Switch & Icon Action Controls */}
+        <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
 
           {/* Panic Square Off All */}
           <button
             onClick={onSquareOffAll}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm shadow-rose-600/20 active:scale-95 transition-all"
+            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm shadow-rose-600/20 active:scale-95 transition-all cursor-pointer"
             title="Emergency Market Exit: Closes all open positions and cancels orders"
           >
             <AlertTriangle className="w-3.5 h-3.5" />
@@ -325,8 +325,8 @@ export default function Header({
           </button>
 
           {/* XTS Broker & Margin Live Badge */}
-          <div className="flex items-center gap-2 px-2.5 py-1 text-xs font-semibold rounded-lg bg-indigo-50/80 text-indigo-900 border border-indigo-200 shadow-xs">
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-semibold rounded-lg bg-indigo-50/80 text-indigo-900 border border-indigo-200 shadow-xs">
+            <div className="flex items-center gap-1">
               <span className={`w-2 h-2 rounded-full ${xtsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
               <span className="font-bold text-indigo-700">XTS: PRO61</span>
             </div>
@@ -344,42 +344,39 @@ export default function Header({
             )}
           </div>
 
-          {/* FYERS Connect Status */}
+          {/* FYERS Connect Status (Icon Only) */}
           <button
             onClick={onConnectFyers}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg border transition-all ${fyersConnected
-              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            aria-label={fyersConnected ? 'FYERS Live' : 'Connect FYERS'}
+            title={fyersConnected ? 'FYERS Live (Streaming) — Click to re-authorize' : 'Connect FYERS Data Feed'}
+            className={`p-1.5 rounded-lg border transition-all cursor-pointer ${fyersConnected
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+              : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100 hover:text-slate-700'
               }`}
           >
             {fyersConnected ? (
-              <>
-                <Wifi className="w-3.5 h-3.5 text-emerald-600" />
-                <span>FYERS Live</span>
-              </>
+              <Wifi className="w-4 h-4 text-emerald-600" />
             ) : (
-              <>
-                <WifiOff className="w-3.5 h-3.5 text-slate-400" />
-                <span>Connect FYERS</span>
-              </>
+              <WifiOff className="w-4 h-4 text-slate-400" />
             )}
           </button>
 
-          {/* Feed Diagnostics Dashboard Button */}
+          {/* Feed Diagnostics Dashboard Button (Icon Only) */}
           <button
             onClick={onOpenDiagnostics}
-            className="flex items-center gap-1 px-2 py-1.5 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors cursor-pointer"
-            title="Open Live Feed & Pre-Market Diagnostics Dashboard"
+            aria-label="Feed Check"
+            className="p-1.5 text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors cursor-pointer"
+            title="Feed Check — Open Live Feed & Pre-Market Diagnostics Dashboard"
           >
-            <Activity className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Feed Check</span>
+            <Activity className="w-4 h-4" />
           </button>
 
-          {/* Settings Modal Button */}
+          {/* Settings / Configure Dashboard Button (Icon Only) */}
           <button
             onClick={onOpenSettings}
-            className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors"
-            title="Settings & FYERS Credentials"
+            aria-label="Configure Dashboard"
+            className="p-1.5 text-slate-600 hover:text-slate-900 bg-white/80 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+            title="Configure — Dashboard Font Sizes, Display & Broker Settings"
           >
             <Settings className="w-4 h-4" />
           </button>

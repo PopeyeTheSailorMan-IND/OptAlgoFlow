@@ -13,22 +13,77 @@ export default function TickerBar({
 }) {
   const current = activeInstrument === 'NIFTY' ? niftyData : sensexData;
   const isPositive = (current?.spot_change || 0) >= 0;
+  const isSensex = activeInstrument === 'SENSEX';
+  const spotLtp = Number(current?.spot_ltp) || 0;
+
+  // Compute lowest-straddle-price strike from visible strikes as resilient fallback
+  const lowestStrikeRow = React.useMemo(() => {
+    if (!Array.isArray(strikes) || strikes.length === 0) return null;
+    const validRows = strikes.filter(
+      (r) =>
+        r &&
+        (isSensex ? r.strike > 50000 : r.strike < 50000) &&
+        Number(r.ce_ltp) > 0 &&
+        Number(r.pe_ltp) > 0
+    );
+    if (validRows.length === 0) return null;
+
+    let best = validRows[0];
+    let bestPrice = Number(best.ce_ltp) + Number(best.pe_ltp);
+    let bestDist = spotLtp > 0 ? Math.abs(best.strike - spotLtp) : 0;
+
+    for (let i = 1; i < validRows.length; i++) {
+      const r = validRows[i];
+      const p = Number(r.ce_ltp) + Number(r.pe_ltp);
+      const dist = spotLtp > 0 ? Math.abs(r.strike - spotLtp) : 0;
+      if (p < bestPrice - 0.001 || (Math.abs(p - bestPrice) <= 0.001 && dist < bestDist)) {
+        best = r;
+        bestPrice = p;
+        bestDist = dist;
+      }
+    }
+    return {
+      strike: best.strike,
+      straddle_ltp: Math.round(bestPrice * 100) / 100,
+      ce_ltp: Number(best.ce_ltp),
+      pe_ltp: Number(best.pe_ltp)
+    };
+  }, [strikes, isSensex, spotLtp]);
+
   const atmRow = Array.isArray(strikes)
     ? (strikes.find((r) => r.strike === current?.atm_strike) || strikes.find((r) => r.is_atm))
     : null;
-  const atmPrice =
-    typeof current?.atm_straddle_ltp === 'number' && current.atm_straddle_ltp > 0
-      ? current.atm_straddle_ltp
-      : (typeof atmRow?.straddle_ltp === 'number' && atmRow.straddle_ltp > 0 ? atmRow.straddle_ltp : null);
-  const atmCeLtp = typeof current?.atm_ce_ltp === 'number' ? current.atm_ce_ltp : atmRow?.ce_ltp;
-  const atmPeLtp = typeof current?.atm_pe_ltp === 'number' ? current.atm_pe_ltp : atmRow?.pe_ltp;
+
+  const hasBackendLowest =
+    typeof current?.lowest_atm_strike === 'number' &&
+    current.lowest_atm_strike > 0 &&
+    typeof current?.lowest_atm_straddle_ltp === 'number' &&
+    current.lowest_atm_straddle_ltp > 0;
+
+  const displayAtmStrike = hasBackendLowest
+    ? current.lowest_atm_strike
+    : (lowestStrikeRow?.strike ?? current?.atm_strike);
+
+  const atmPrice = hasBackendLowest
+    ? current.lowest_atm_straddle_ltp
+    : (lowestStrikeRow?.straddle_ltp ??
+      (typeof current?.atm_straddle_ltp === 'number' && current.atm_straddle_ltp > 0
+        ? current.atm_straddle_ltp
+        : (typeof atmRow?.straddle_ltp === 'number' && atmRow.straddle_ltp > 0 ? atmRow.straddle_ltp : null)));
+
+  const atmCeLtp = hasBackendLowest
+    ? current.lowest_atm_ce_ltp
+    : (lowestStrikeRow?.ce_ltp ?? (typeof current?.atm_ce_ltp === 'number' ? current.atm_ce_ltp : atmRow?.ce_ltp));
+  const atmPeLtp = hasBackendLowest
+    ? current.lowest_atm_pe_ltp
+    : (lowestStrikeRow?.pe_ltp ?? (typeof current?.atm_pe_ltp === 'number' ? current.atm_pe_ltp : atmRow?.pe_ltp));
   const isWsStreaming =
     feedHealth?.feed_mode === 'WS_LIVE' ||
     (feedHealth?.is_connected && typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5);
   const showClosedBadge = Boolean(current?.is_market_closed) && !isWsStreaming;
 
   return (
-    <div className="glass-card mx-4 mt-2 mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-4 text-xs">
+    <div className="glass-card mx-4 mt-2 mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-4 flex-nowrap overflow-x-auto whitespace-nowrap text-xs">
       
       {/* Left: Active Spot Overview */}
       <div className="flex items-center gap-4">
@@ -65,14 +120,21 @@ export default function TickerBar({
           </div>
           <div className="flex items-center gap-1.5">
             <span>ATM: </span>
-            <span className="tabular-nums font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
-              {current?.atm_strike ? current.atm_strike.toLocaleString('en-IN') : '---'}
+            <span
+              title={
+                displayAtmStrike
+                  ? `Lowest Straddle ATM Strike: ${displayAtmStrike.toLocaleString('en-IN')}${current?.atm_strike && current.atm_strike !== displayAtmStrike ? ` (Spot ATM: ${current.atm_strike.toLocaleString('en-IN')})` : ''}`
+                  : 'Lowest Straddle ATM Strike'
+              }
+              className="tabular-nums font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200"
+            >
+              {displayAtmStrike ? displayAtmStrike.toLocaleString('en-IN') : '---'}
             </span>
             <span
               title={
                 typeof atmPrice === 'number' && typeof atmCeLtp === 'number' && typeof atmPeLtp === 'number'
-                  ? `ATM Straddle Price (${current?.atm_strike}): ₹${atmPrice.toFixed(2)} (CE: ₹${atmCeLtp.toFixed(2)} + PE: ₹${atmPeLtp.toFixed(2)})`
-                  : 'ATM Straddle Price (CE + PE)'
+                  ? `Lowest ATM Straddle Price (${displayAtmStrike}): ₹${atmPrice.toFixed(2)} (CE: ₹${atmCeLtp.toFixed(2)} + PE: ₹${atmPeLtp.toFixed(2)})`
+                  : 'Lowest ATM Straddle Price (CE + PE)'
               }
               className="inline-flex items-center gap-1 tabular-nums font-bold text-indigo-700 bg-indigo-50/90 px-2.5 py-0.5 rounded-full border border-indigo-200 shadow-xs"
             >

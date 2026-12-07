@@ -613,6 +613,36 @@ class OptionChainEngine:
             atm_ce_ltp = round(atm_row.ce_ltp, 2) if atm_row else None
             atm_pe_ltp = round(atm_row.pe_ltp, 2) if atm_row else None
 
+            # Lowest Straddle Price ATM (CE + PE minimum among valid strikes near spot)
+            step = self.strike_steps.get(inst, 50)
+            chain_rows = self.chain_cache.get(inst, {})
+            band_min = atm - (10 * step)
+            band_max = atm + (10 * step)
+            candidates = [
+                r for s, r in chain_rows.items()
+                if band_min <= s <= band_max and (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
+            ]
+            if not candidates:
+                candidates = [
+                    r for r in chain_rows.values()
+                    if (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
+                ]
+
+            if candidates:
+                best_row = min(
+                    candidates,
+                    key=lambda r: (round(float(r.ce_ltp) + float(r.pe_ltp), 2), abs(r.strike - spot))
+                )
+                lowest_atm_strike = best_row.strike
+                lowest_atm_straddle_ltp = round(float(best_row.ce_ltp) + float(best_row.pe_ltp), 2)
+                lowest_atm_ce_ltp = round(float(best_row.ce_ltp), 2)
+                lowest_atm_pe_ltp = round(float(best_row.pe_ltp), 2)
+            else:
+                lowest_atm_strike = atm
+                lowest_atm_straddle_ltp = atm_straddle_ltp
+                lowest_atm_ce_ltp = atm_ce_ltp
+                lowest_atm_pe_ltp = atm_pe_ltp
+
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
         pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
         high = metrics.get("high", spot + 130.0)
@@ -631,6 +661,10 @@ class OptionChainEngine:
             atm_straddle_ltp=atm_straddle_ltp,
             atm_ce_ltp=atm_ce_ltp,
             atm_pe_ltp=atm_pe_ltp,
+            lowest_atm_strike=lowest_atm_strike,
+            lowest_atm_straddle_ltp=lowest_atm_straddle_ltp,
+            lowest_atm_ce_ltp=lowest_atm_ce_ltp,
+            lowest_atm_pe_ltp=lowest_atm_pe_ltp,
             expiry=expiry,
             available_expiries=["Current Weekly", "Next Weekly", "Monthly"],
             is_market_closed=is_closed,

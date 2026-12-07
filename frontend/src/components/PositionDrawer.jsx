@@ -387,7 +387,7 @@ export default function PositionDrawer({
   return (
     <div className="fixed bottom-0 left-0 right-0 z-30 transition-all duration-300">
       {/* Docked Summary Bar */}
-      <div className="glass-panel border-t border-slate-300/80 px-4 py-2.5 flex items-center justify-between shadow-2xl bg-white/95 backdrop-blur-md">
+      <div className="glass-panel border-t border-slate-300/80 px-4 py-2.5 flex items-center justify-between gap-2 flex-nowrap overflow-x-auto whitespace-nowrap shadow-2xl bg-white/95 backdrop-blur-md">
         {/* Left: Open Drawer Toggle & Position Count */}
         <div className="flex items-center gap-3">
           <button
@@ -581,7 +581,7 @@ export default function PositionDrawer({
 
       {/* Expandable Table Drawer */}
       {isOpen && (
-        <div className="glass-dropdown border-t border-slate-200 overflow-y-auto overflow-x-auto bg-white/98 p-3 shadow-2xl transition-all max-h-96">
+        <div className="glass-dropdown border-t border-slate-200 overflow-y-auto overflow-x-auto bg-white/98 p-3 shadow-2xl transition-all max-h-[60vh]">
           {/* Top Switcher Tabs between Positions and Full-Screen Charts */}
           <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200/80">
             <div className="flex items-center gap-1.5">
@@ -992,7 +992,7 @@ export default function PositionDrawer({
                           <select
                             value={pAction.closerStrikeSymbol || (selectedCloserCandidate?.symbol || '')}
                             onChange={(e) => updatePosActionState(pos.symbol, { closerStrikeSymbol: e.target.value })}
-                            className="text-[11px] font-semibold bg-white border border-blue-200 rounded px-1.5 py-0.5 text-blue-900 w-[125px] truncate focus:outline-none cursor-pointer"
+                            className="text-[11px] font-semibold bg-white border border-blue-200 rounded px-1.5 py-0.5 text-blue-900 w-[11.5em] min-w-[125px] truncate focus:outline-none cursor-pointer"
                             title="Select closer strike to roll into"
                           >
                             {closerStrikes.map((c) => (
@@ -1019,7 +1019,7 @@ export default function PositionDrawer({
                           <select
                             value={pAction.awayStrikeSymbol || (selectedAwayCandidate?.symbol || '')}
                             onChange={(e) => updatePosActionState(pos.symbol, { awayStrikeSymbol: e.target.value })}
-                            className="text-[11px] font-semibold bg-white border border-purple-200 rounded px-1.5 py-0.5 text-purple-900 w-[125px] truncate focus:outline-none cursor-pointer"
+                            className="text-[11px] font-semibold bg-white border border-purple-200 rounded px-1.5 py-0.5 text-purple-900 w-[11.5em] min-w-[125px] truncate focus:outline-none cursor-pointer"
                             title="Select farther OTM strike to roll into"
                           >
                             {awayStrikes.map((c) => (
