@@ -120,7 +120,7 @@ function getImpliedVol(ltp, s, k, t, r, optType) {
 
 function getUpcomingExpiry(instrument) {
   const d = new Date();
-  const targetDay = instrument === 'SENSEX' ? 5 : 4;
+  const targetDay = instrument === 'SENSEX' ? 4 : 2;
   const currentDay = d.getDay();
   let daysToAdd = (targetDay - currentDay + 7) % 7;
   if (daysToAdd === 0) {

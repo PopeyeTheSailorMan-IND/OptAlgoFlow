@@ -1955,6 +1955,8 @@ export default function App() {
           <StraddleTable
             strikes={strikes}
             atmStrike={atmStrike}
+            spotLtp={currentOverview?.spot_ltp}
+            expiry={currentOverview?.expiry}
             strikeRange={strikeRange}
             onSingleOrder={handleSingleOrder}
             onStraddleOrder={handleStraddleOrder}

@@ -1,9 +1,12 @@
 import React, { useMemo, useRef } from 'react';
 import { Shield } from 'lucide-react';
+import { resolveExpiryDate, calculateOptionDelta } from '../utils/greeksHelper';
 
 export default function StraddleTable({
   strikes,
   atmStrike,
+  spotLtp,
+  expiry,
   strikeRange = 5,
   onSingleOrder,
   onStraddleOrder,
@@ -32,6 +35,26 @@ export default function StraddleTable({
       : instStrikes;
 
   const isLoading = displayStrikes.length === 0;
+
+  // Compute live Black-Scholes Delta for visible strikes without any extra network calls
+  const deltaByStrike = useMemo(() => {
+    const map = {};
+    const effectiveSpot = Number(spotLtp) > 0 ? Number(spotLtp) : Number(effectiveAtm);
+    if (!(effectiveSpot > 0) || displayStrikes.length === 0) return map;
+
+    const sampleSymbol = displayStrikes[0]?.ce_symbol || displayStrikes[0]?.pe_symbol || '';
+    const expDate = resolveExpiryDate(expiry, sampleSymbol, activeInstrument);
+    const msRemaining = expDate.getTime() - Date.now();
+    const timeToExpiryYears = Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
+
+    for (const row of displayStrikes) {
+      map[row.strike] = {
+        ce: calculateOptionDelta(row.ce_ltp, effectiveSpot, row.strike, timeToExpiryYears, 'CE'),
+        pe: calculateOptionDelta(row.pe_ltp, effectiveSpot, row.strike, timeToExpiryYears, 'PE')
+      };
+    }
+    return map;
+  }, [displayStrikes, spotLtp, effectiveAtm, expiry, activeInstrument]);
 
   // Track last seen prices per instrument+strike to blink green on tick UP and red on tick DOWN
   const prevTickMapRef = useRef({ instrument: activeInstrument, rows: {} });
@@ -144,13 +167,13 @@ export default function StraddleTable({
         <thead className="bg-slate-100/95 shadow-xs">
           {/* Tier 1: Primary Group Headers */}
           <tr className="border-b border-slate-300 text-xs font-black uppercase tracking-wider">
-            <th colSpan={4} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
+            <th colSpan={5} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
               CALL OPTIONS (CE)
             </th>
             <th className="py-2 px-4 bg-slate-200 text-slate-900 border-r border-slate-300 font-extrabold">
               STRIKE
             </th>
-            <th colSpan={4} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
+            <th colSpan={5} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
               PUT OPTIONS (PE)
             </th>
             <th colSpan={3} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
@@ -163,6 +186,7 @@ export default function StraddleTable({
             {/* Call Side */}
             <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">Low</th>
             <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">High</th>
+            <th className="py-2 px-2 text-blue-700 font-semibold bg-blue-50/60 border-r border-blue-100">Delta</th>
             <th className="py-2 px-3 text-blue-900 font-bold bg-blue-50/80 border-r border-blue-100">CE LTP</th>
             <th className="py-2 px-2 bg-blue-50/80 border-r border-slate-300">Buy / Sell</th>
 
@@ -171,7 +195,8 @@ export default function StraddleTable({
 
             {/* Put Side */}
             <th className="py-2 px-2 bg-rose-50/80 border-r border-rose-100">Buy / Sell</th>
-            <th className="py-2 px-3 text-rose-900 font-bold bg-rose-50/80">PE LTP</th>
+            <th className="py-2 px-3 text-rose-900 font-bold bg-rose-50/80 border-r border-rose-100">PE LTP</th>
+            <th className="py-2 px-2 text-rose-700 font-semibold bg-rose-50/60 border-r border-rose-100">Delta</th>
             <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50">High</th>
             <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50 border-r border-slate-300">Low</th>
 
@@ -190,11 +215,13 @@ export default function StraddleTable({
               <tr key={`skeleton-${idx}`} className="animate-pulse bg-slate-50/50">
                 <td className="py-2.5 px-2 bg-blue-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-2 bg-blue-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
+                <td className="py-2.5 px-2 bg-blue-50/30 border-r border-blue-100"><div className="h-4 bg-blue-200/60 rounded mx-auto w-10" /></td>
                 <td className="py-2.5 px-3 bg-blue-50/40 border-r border-blue-100"><div className="h-4 bg-blue-200/70 rounded mx-auto w-14" /></td>
                 <td className="py-2 px-2 border-r border-slate-300 bg-blue-50/30"><div className="h-5 bg-slate-200 rounded mx-auto w-14" /></td>
                 <td className="py-2.5 px-4 bg-slate-100/60 border-r border-slate-300"><div className="h-5 bg-slate-300/80 rounded mx-auto w-16" /></td>
                 <td className="py-2 px-2 border-r border-rose-100 bg-rose-50/30"><div className="h-5 bg-slate-200 rounded mx-auto w-14" /></td>
-                <td className="py-2.5 px-3 bg-rose-50/40"><div className="h-4 bg-rose-200/70 rounded mx-auto w-14" /></td>
+                <td className="py-2.5 px-3 bg-rose-50/40 border-r border-rose-100"><div className="h-4 bg-rose-200/70 rounded mx-auto w-14" /></td>
+                <td className="py-2.5 px-2 bg-rose-50/30 border-r border-rose-100"><div className="h-4 bg-rose-200/60 rounded mx-auto w-10" /></td>
                 <td className="py-2.5 px-2 bg-rose-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-2 bg-rose-50/20 border-r border-slate-300"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-3 bg-indigo-50/30"><div className="h-4 bg-indigo-200/70 rounded mx-auto w-16" /></td>
@@ -210,6 +237,13 @@ export default function StraddleTable({
               const pePos = getStrikePosition(row.strike, 'PE', row.pe_symbol);
               const hasPosition = Boolean(cePos || pePos);
               const blink = tickBlinks[row.strike] || {};
+              const rowDeltas = deltaByStrike[row.strike] || {};
+              const ceDeltaVal = rowDeltas.ce?.delta;
+              const peDeltaVal = rowDeltas.pe?.delta;
+              const ceDeltaStr = ceDeltaVal !== null && ceDeltaVal !== undefined ? ceDeltaVal.toFixed(2) : '--';
+              const peDeltaStr = peDeltaVal !== null && peDeltaVal !== undefined ? peDeltaVal.toFixed(2) : '--';
+              const ceIvStr = rowDeltas.ce?.iv ? `${(rowDeltas.ce.iv * 100).toFixed(1)}%` : '--';
+              const peIvStr = rowDeltas.pe?.iv ? `${(rowDeltas.pe.iv * 100).toFixed(1)}%` : '--';
 
               // Dynamic LTP Color based on Prev Close: Green if above, Red if below
               const ceDiff = row.ce_prev_close && row.ce_prev_close > 0 ? (row.ce_ltp - row.ce_prev_close) : 0;
@@ -251,7 +285,15 @@ export default function StraddleTable({
                     ₹{row.ce_high.toFixed(2)}
                   </td>
 
-                  {/* 3. CE LTP (Green if above Prev Close, Red if below + live tick flash) */}
+                  {/* 3. CE Delta */}
+                  <td
+                    className="py-2 px-2 tabular-nums font-semibold text-blue-700 bg-blue-50/30 border-r border-blue-100"
+                    title={`CE Delta: ${ceDeltaStr} | Implied Vol: ${ceIvStr}`}
+                  >
+                    {ceDeltaStr}
+                  </td>
+
+                  {/* 4. CE LTP (Green if above Prev Close, Red if below + live tick flash) */}
                   <td
                     className={`relative py-1.5 px-2 tabular-nums font-bold border-r transition-colors ${
                       cePos
@@ -361,10 +403,10 @@ export default function StraddleTable({
 
                   {/* 7. PE LTP (Green if above Prev Close, Red if below + live tick flash) */}
                   <td
-                    className={`relative py-1.5 px-2 tabular-nums font-bold transition-colors ${
+                    className={`relative py-1.5 px-2 tabular-nums font-bold border-r transition-colors ${
                       pePos
-                        ? 'bg-amber-50/50'
-                        : `${peColorClass} bg-rose-50/40`
+                        ? 'bg-amber-50/50 border-amber-200/60'
+                        : `${peColorClass} bg-rose-50/40 border-rose-100`
                     }`}
                   >
                     {blink.peDir && (
@@ -402,12 +444,20 @@ export default function StraddleTable({
                     </div>
                   </td>
 
-                  {/* 8. PE High */}
+                  {/* 8. PE Delta */}
+                  <td
+                    className="py-2 px-2 tabular-nums font-semibold text-rose-700 bg-rose-50/30 border-r border-rose-100"
+                    title={`PE Delta: ${peDeltaStr} | Implied Vol: ${peIvStr}`}
+                  >
+                    {peDeltaStr}
+                  </td>
+
+                  {/* 9. PE High */}
                   <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20">
                     ₹{row.pe_high.toFixed(2)}
                   </td>
 
-                  {/* 9. PE Low */}
+                  {/* 10. PE Low */}
                   <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20 border-r border-slate-300">
                     ₹{row.pe_low.toFixed(2)}
                   </td>

@@ -99,7 +99,8 @@ export function getImpliedVol(ltp, s, k, t, r, optType) {
 
 export function getUpcomingExpiry(instrument) {
   const d = new Date();
-  const targetDay = instrument === 'SENSEX' ? 5 : 4;
+  // Weekly expiry: Tuesday (2) for NIFTY, Thursday (4) for SENSEX
+  const targetDay = instrument === 'SENSEX' ? 4 : 2;
   const currentDay = d.getDay();
   let daysToAdd = (targetDay - currentDay + 7) % 7;
   if (daysToAdd === 0) {
@@ -111,6 +112,38 @@ export function getUpcomingExpiry(instrument) {
   exp.setDate(d.getDate() + daysToAdd);
   exp.setHours(15, 30, 0, 0);
   return exp;
+}
+
+export function resolveExpiryDate(expiryStr, symbol, instrument) {
+  if (typeof expiryStr === 'string') {
+    const m = expiryStr.trim().match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (m) {
+      const day = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10) - 1;
+      const year = parseInt(m[3], 10);
+      const exp = new Date(year, month, day, 15, 30, 0, 0);
+      if (!Number.isNaN(exp.getTime()) && exp.getTime() >= Date.now() - 24 * 3600 * 1000) {
+        return exp;
+      }
+    }
+  }
+  return extractExpiryFromPositions(symbol ? [{ symbol }] : [], instrument);
+}
+
+export function calculateOptionDelta(ltp, spot, strike, timeToExpiryYears, optType, r = 0.07) {
+  const price = Number(ltp);
+  const s = Number(spot);
+  const k = Number(strike);
+  if (!(price > 0) || !(s > 0) || !(k > 0)) {
+    return { delta: null, iv: null };
+  }
+  const t = Math.max(0.00005, Number(timeToExpiryYears) || 0.00005);
+  const iv = getImpliedVol(price, s, k, t, r, optType);
+  const { delta } = bsOption(s, k, t, r, iv, optType);
+  if (Number.isNaN(delta)) {
+    return { delta: null, iv: null };
+  }
+  return { delta: Math.abs(delta) < 0.005 ? 0 : delta, iv };
 }
 
 export function extractExpiryFromPositions(positions, instrument) {
