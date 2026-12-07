@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronUp,
   ChevronDown,
@@ -6,8 +7,7 @@ import {
   XCircle,
   Eye,
   EyeOff,
-  ArrowRightCircle,
-  ArrowLeftCircle,
+  ArrowRight,
   Target,
   ShieldAlert,
   Check,
@@ -30,6 +30,140 @@ const parsePositionStrike = (pos) => {
   const nums = (stripped || sym).match(/\d{4,5}/g) || [];
   const nonYear = nums.filter((n) => !['2024', '2025', '2026', '2027', '2028'].includes(n));
   return nonYear.length ? parseInt(nonYear[nonYear.length - 1], 10) : 0;
+};
+
+const StrikeLtpDropdown = ({
+  candidates = [],
+  selectedCandidate,
+  onChange,
+  variant = 'closer',
+  formatCurrency,
+  title
+}) => {
+  const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState({ top: 0, left: 0, openUp: false });
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+
+  const isCloser = variant === 'closer';
+  const triggerClasses = isCloser
+    ? 'text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/50'
+    : 'text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border-orange-300/80';
+
+  const activeItemClasses = isCloser
+    ? 'bg-emerald-50 text-emerald-800 font-bold'
+    : 'bg-orange-50 text-orange-700 font-bold';
+
+  const priceClasses = isCloser ? 'text-emerald-700' : 'text-orange-600';
+
+  const updatePosition = () => {
+    if (!triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const menuHeight = Math.min(240, Math.max(48, candidates.length * 32 + 10));
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUp = spaceBelow < menuHeight + 12 && rect.top > spaceBelow;
+    const menuWidth = 196;
+    const left = Math.min(rect.left, window.innerWidth - menuWidth - 12);
+
+    setMenuPos({
+      top: openUp ? rect.top - 4 : rect.bottom + 4,
+      left: Math.max(8, left),
+      openUp
+    });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    updatePosition();
+
+    const handleOutside = (e) => {
+      if (
+        triggerRef.current?.contains(e.target) ||
+        menuRef.current?.contains(e.target)
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const handleEscape = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const handleScrollOrResize = (e) => {
+      if (menuRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEscape);
+    window.addEventListener('resize', handleScrollOrResize);
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEscape);
+      window.removeEventListener('resize', handleScrollOrResize);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+    };
+  }, [open, candidates.length]);
+
+  const ltpLabel = selectedCandidate ? formatCurrency(selectedCandidate.ltp) : '--';
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={candidates.length === 0}
+        onClick={() => setOpen((prev) => !prev)}
+        title={title}
+        className={`inline-flex items-center justify-between gap-2 px-2 h-7 min-w-[68px] rounded-md border text-xs font-semibold tabular-nums transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${triggerClasses}`}
+      >
+        <span>{ltpLabel}</span>
+        <ChevronDown className={`w-3 h-3 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open &&
+        candidates.length > 0 &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{
+              position: 'fixed',
+              left: `${menuPos.left}px`,
+              top: `${menuPos.top}px`,
+              transform: menuPos.openUp ? 'translateY(-100%)' : 'none',
+              zIndex: 9999
+            }}
+            className="w-[196px] max-h-60 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl"
+          >
+            {candidates.map((c) => {
+              const isSelected = c.symbol === selectedCandidate?.symbol;
+              return (
+                <button
+                  key={c.symbol}
+                  type="button"
+                  onClick={() => {
+                    onChange(c.symbol);
+                    setOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                    isSelected ? activeItemClasses : 'text-slate-700 hover:bg-slate-50 font-medium'
+                  }`}
+                >
+                  <span className="truncate">
+                    {c.strike.toLocaleString('en-IN')} {c.optType}
+                    {c.inPos ? ' ★' : ''}
+                  </span>
+                  <span className={`tabular-nums font-semibold shrink-0 ${priceClasses}`}>
+                    {c.isEst ? '~' : ''}₹{formatCurrency(c.ltp)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
+    </>
+  );
 };
 
 export default function PositionDrawer({
@@ -784,11 +918,11 @@ export default function PositionDrawer({
                     Lots: (25% | 50% | 100%)
                   </th>
                   {/* 7. Move Closer */}
-                  <th className="py-2.5 px-3 bg-blue-50/50 border-r border-blue-100 text-blue-900">
+                  <th className="py-2.5 px-2 bg-emerald-50/50 border-r border-emerald-100 text-emerald-800">
                     Move Closer
                   </th>
                   {/* 8. Move Away */}
-                  <th className="py-2.5 px-3 bg-purple-50/50 border-r border-purple-100 text-purple-900">
+                  <th className="py-2.5 px-2 bg-orange-50/50 border-r border-orange-100 text-orange-800">
                     Move Away
                   </th>
                   {/* 9. Target */}
@@ -986,56 +1120,61 @@ export default function PositionDrawer({
                         </div>
                       </td>
 
-                      {/* 7. Move Closer */}
-                      <td className="py-2 px-2 bg-blue-50/20 border-r border-blue-100 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1 justify-center">
-                          <select
-                            value={pAction.closerStrikeSymbol || (selectedCloserCandidate?.symbol || '')}
-                            onChange={(e) => updatePosActionState(pos.symbol, { closerStrikeSymbol: e.target.value })}
-                            className="text-[11px] font-semibold bg-white border border-blue-200 rounded px-1.5 py-0.5 text-blue-900 w-[11.5em] min-w-[125px] truncate focus:outline-none cursor-pointer"
-                            title="Select closer strike to roll into"
-                          >
-                            {closerStrikes.map((c) => (
-                              <option key={c.symbol} value={c.symbol}>
-                                {c.strike.toLocaleString('en-IN')} {c.optType} ({c.isEst ? '~' : ''}₹{formatCurrency(c.ltp)}){c.inPos ? ' ★' : ''}
-                              </option>
-                            ))}
-                          </select>
+                      {/* 7 & 8. Move Closer & Move Away */}
+                      <td colSpan="2" className="py-2 px-2 bg-emerald-50/15 border-r border-slate-200 whitespace-nowrap">
+                        <div className="inline-flex items-center justify-center gap-1.5">
+                          <StrikeLtpDropdown
+                            candidates={closerStrikes}
+                            selectedCandidate={selectedCloserCandidate}
+                            onChange={(sym) => updatePosActionState(pos.symbol, { closerStrikeSymbol: sym })}
+                            variant="closer"
+                            formatCurrency={formatCurrency}
+                            title={
+                              selectedCloserCandidate
+                                ? `Closer strike: ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (${selectedCloserCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedCloserCandidate.ltp)})`
+                                : 'Select closer strike to roll into'
+                            }
+                          />
                           <button
                             type="button"
+                            disabled={!selectedCloserCandidate}
                             onClick={() => executeRoll(pos, 'closer', selectedCloserCandidate, pAction.actionLots)}
-                            className="px-2 py-1 text-[10px] font-extrabold text-white bg-blue-600 hover:bg-blue-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-0.5 whitespace-nowrap"
-                            title={`Roll ${pAction.actionLots} lots closer to ${selectedCloserCandidate?.strike} ${selectedCloserCandidate?.optType}`}
+                            className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/50 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={
+                              selectedCloserCandidate
+                                ? `Roll ${pAction.actionLots}L closer to ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (₹${formatCurrency(selectedCloserCandidate.ltp)})`
+                                : 'No closer strike available'
+                            }
                           >
-                            <ArrowRightCircle className="w-3 h-3" />
-                            <span>Move ({pAction.actionLots}L)</span>
+                            <ArrowRight className="w-3 h-3 stroke-[2.25]" />
+                            <span>CLOSE</span>
                           </button>
-                        </div>
-                      </td>
 
-                      {/* 8. Move Away */}
-                      <td className="py-2 px-2 bg-purple-50/20 border-r border-purple-100 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1 justify-center">
-                          <select
-                            value={pAction.awayStrikeSymbol || (selectedAwayCandidate?.symbol || '')}
-                            onChange={(e) => updatePosActionState(pos.symbol, { awayStrikeSymbol: e.target.value })}
-                            className="text-[11px] font-semibold bg-white border border-purple-200 rounded px-1.5 py-0.5 text-purple-900 w-[11.5em] min-w-[125px] truncate focus:outline-none cursor-pointer"
-                            title="Select farther OTM strike to roll into"
-                          >
-                            {awayStrikes.map((c) => (
-                              <option key={c.symbol} value={c.symbol}>
-                                {c.strike.toLocaleString('en-IN')} {c.optType} ({c.isEst ? '~' : ''}₹{formatCurrency(c.ltp)}){c.inPos ? ' ★' : ''}
-                              </option>
-                            ))}
-                          </select>
+                          <StrikeLtpDropdown
+                            candidates={awayStrikes}
+                            selectedCandidate={selectedAwayCandidate}
+                            onChange={(sym) => updatePosActionState(pos.symbol, { awayStrikeSymbol: sym })}
+                            variant="away"
+                            formatCurrency={formatCurrency}
+                            title={
+                              selectedAwayCandidate
+                                ? `Away strike: ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (${selectedAwayCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedAwayCandidate.ltp)})`
+                                : 'Select farther OTM strike to roll into'
+                            }
+                          />
                           <button
                             type="button"
+                            disabled={!selectedAwayCandidate}
                             onClick={() => executeRoll(pos, 'away', selectedAwayCandidate, pAction.actionLots)}
-                            className="px-2 py-1 text-[10px] font-extrabold text-white bg-purple-600 hover:bg-purple-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-0.5 whitespace-nowrap"
-                            title={`Roll ${pAction.actionLots} lots farther to ${selectedAwayCandidate?.strike} ${selectedAwayCandidate?.optType}`}
+                            className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-300/80 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={
+                              selectedAwayCandidate
+                                ? `Roll ${pAction.actionLots}L away to ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (₹${formatCurrency(selectedAwayCandidate.ltp)})`
+                                : 'No away strike available'
+                            }
                           >
-                            <ArrowLeftCircle className="w-3 h-3" />
-                            <span>Move ({pAction.actionLots}L)</span>
+                            <ArrowRight className="w-3 h-3 stroke-[2.25]" />
+                            <span>AWAY</span>
                           </button>
                         </div>
                       </td>
