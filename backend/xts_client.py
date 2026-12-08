@@ -32,9 +32,12 @@ class XTSInteractiveClient:
         self._last_positions_time: float = 0.0
         self._last_orders_time: float = 0.0
         self.cached_orders: List[Dict] = []
+        self._last_trades_time: float = 0.0
+        self.cached_trades: List[Dict] = []
         self._balance_lock = asyncio.Lock()
         self._positions_lock = asyncio.Lock()
         self._orders_lock = asyncio.Lock()
+        self._trades_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
         self._last_login_success_at: float = 0.0
         self._is_dealer_account: Optional[bool] = None
@@ -277,8 +280,12 @@ class XTSInteractiveClient:
 
         return {
             "app_order_id": int(order.get("AppOrderID") or 0),
+            "exchange_order_id": str(order.get("ExchangeOrderID") or ""),
             "symbol": str(order.get("TradingSymbol") or ""),
+            "exchange_segment": str(order.get("ExchangeSegment") or ""),
             "side": str(order.get("OrderSide") or "").upper(),
+            "order_type": str(order.get("OrderType") or "").upper(),
+            "product_type": str(order.get("ProductType") or "").upper(),
             "status": norm_status,
             "raw_status": raw_status,
             "order_qty": order_qty,
@@ -286,8 +293,60 @@ class XTSInteractiveClient:
             "leaves_qty": leaves_qty,
             "avg_price": round(avg_price, 4),
             "limit_price": round(limit_price, 4),
+            "order_time": str(
+                order.get("LastUpdateDateTime")
+                or order.get("OrderGeneratedDateTime")
+                or order.get("ExchangeTransactTime")
+                or ""
+            ),
             "reject_reason": str(order.get("CancelRejectReason") or ""),
             "raw": order,
+        }
+
+    @staticmethod
+    def parse_trade_record(trade: Dict) -> Dict:
+        """Normalizes raw XTS tradebook record into standard trade execution fields."""
+        traded_qty = int(
+            float(
+                trade.get("LastTradedQuantity")
+                or trade.get("TradedQuantity")
+                or trade.get("CumulativeQuantity")
+                or trade.get("OrderQuantity")
+                or 0
+            )
+        )
+        traded_price = float(
+            trade.get("LastTradedPrice")
+            or trade.get("ExecutionPrice")
+            or trade.get("TradedPrice")
+            or trade.get("OrderAverageTradedPrice")
+            or trade.get("OrderPrice")
+            or 0.0
+        )
+        return {
+            "trade_id": str(
+                trade.get("ExecutionID")
+                or trade.get("TradeID")
+                or trade.get("ExchangeTradeID")
+                or ""
+            ),
+            "app_order_id": int(trade.get("AppOrderID") or 0),
+            "exchange_order_id": str(trade.get("ExchangeOrderID") or ""),
+            "symbol": str(trade.get("TradingSymbol") or ""),
+            "exchange_segment": str(trade.get("ExchangeSegment") or ""),
+            "side": str(trade.get("OrderSide") or "").upper(),
+            "order_type": str(trade.get("OrderType") or "").upper(),
+            "product_type": str(trade.get("ProductType") or "").upper(),
+            "filled_qty": traded_qty,
+            "trade_price": round(traded_price, 4),
+            "trade_value": round(traded_qty * traded_price, 2),
+            "trade_time": str(
+                trade.get("LastUpdateDateTime")
+                or trade.get("ExchangeTransactTime")
+                or trade.get("OrderGeneratedDateTime")
+                or ""
+            ),
+            "raw": trade,
         }
 
     async def get_orders(self, force: bool = False) -> List[Dict]:
@@ -363,6 +422,80 @@ class XTSInteractiveClient:
                 print(f"[XTS] Orderbook error: {e}")
 
             return self.cached_orders
+
+    async def get_trades(self, force: bool = False) -> List[Dict]:
+        """Fetches live trade book from XTS Interactive API (supports dealer & client accounts)."""
+        now = time.time()
+        if not force and self.cached_trades and (now - self._last_trades_time < 0.35):
+            return self.cached_trades
+
+        if not self.is_connected or not self.token:
+            await self.login()
+            if not self.is_connected:
+                return self.cached_trades
+
+        async with self._trades_lock:
+            if not force and self.cached_trades and (time.time() - self._last_trades_time < 0.35):
+                return self.cached_trades
+
+            client = self._get_client()
+
+            if self._is_dealer_account is not False:
+                dealer_url = self._get_interactive_url("orders/dealertradebook")
+                try:
+                    res = await client.get(dealer_url, headers=self._get_headers())
+                    data = self._safe_json(res)
+                    if self._is_token_error(res, data):
+                        login_res = await self.login()
+                        if login_res.get("success"):
+                            res = await client.get(dealer_url, headers=self._get_headers())
+                            data = self._safe_json(res)
+                    if data.get("type") == "success":
+                        self._is_dealer_account = True
+                        trades = data.get("result", []) or []
+                        if isinstance(trades, dict):
+                            trades = [trades]
+                        if self.client_id:
+                            target_cid = str(self.client_id).strip().upper()
+                            trades = [
+                                t for t in trades
+                                if not t.get("ClientID") or str(t.get("ClientID")).strip().upper() in (target_cid, "*****")
+                            ]
+                        self.cached_trades = trades
+                        self._last_trades_time = time.time()
+                        return trades
+                    if data.get("code") in ("e-orders-0001", "e-portfolio-0005") or "no data" in str(data.get("description", "")).lower():
+                        self._is_dealer_account = True
+                        self.cached_trades = []
+                        self._last_trades_time = time.time()
+                        return []
+                except Exception as e:
+                    print(f"[XTS] Dealer tradebook error: {e}")
+
+            url = self._get_interactive_url(f"orders/trades?clientID={self._get_order_client_code()}")
+            try:
+                res = await client.get(url, headers=self._get_headers())
+                data = self._safe_json(res)
+                if self._is_token_error(res, data):
+                    login_res = await self.login()
+                    if login_res.get("success"):
+                        res = await client.get(url, headers=self._get_headers())
+                        data = self._safe_json(res)
+                if data.get("type") == "success":
+                    trades = data.get("result", []) or []
+                    if isinstance(trades, dict):
+                        trades = [trades]
+                    self.cached_trades = trades
+                    self._last_trades_time = time.time()
+                    return trades
+                if data.get("code") in ("e-orders-0001", "e-portfolio-0005") or "no data" in str(data.get("description", "")).lower():
+                    self.cached_trades = []
+                    self._last_trades_time = time.time()
+                    return []
+            except Exception as e:
+                print(f"[XTS] Tradebook error: {e}")
+
+            return self.cached_trades
 
     async def get_order_details(self, app_order_id: int, force: bool = True) -> Optional[Dict]:
         """Fetches normalized status and fill details for a single AppOrderID."""

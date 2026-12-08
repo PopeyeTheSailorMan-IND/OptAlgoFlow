@@ -872,6 +872,31 @@ async def get_booked_positions(is_paper: bool = False):
         await xts_client.get_positions(force=False)
     return execution_engine.get_booked_positions(is_paper=is_paper)
 
+@app.get("/api/order-book")
+async def get_order_book(is_paper: bool = False, force: bool = False, scope: str = "today"):
+    """Returns normalized Order Book for Paper or Live (XTS) mode."""
+    return await execution_engine.get_order_book(is_paper=is_paper, force=force, scope=scope)
+
+@app.get("/api/trade-book")
+async def get_trade_book(is_paper: bool = False, force: bool = False, scope: str = "today"):
+    """Returns normalized Trade Book (executed fills) for Paper or Live (XTS) mode."""
+    return await execution_engine.get_trade_book(is_paper=is_paper, force=force, scope=scope)
+
+@app.post("/api/orders/cancel")
+async def cancel_order(payload: Dict[str, Any]):
+    """Cancels a single open live order on XTS by AppOrderID."""
+    raw_id = payload.get("order_id") if isinstance(payload, dict) else None
+    try:
+        order_id = int(raw_id)
+    except (TypeError, ValueError):
+        return {"success": False, "message": "Invalid order_id"}
+    return await execution_engine.cancel_live_order(order_id)
+
+@app.post("/api/orders/cancel-all")
+async def cancel_all_orders():
+    """Cancels all open/pending live orders on XTS concurrently."""
+    return await execution_engine.cancel_all_open_orders()
+
 @app.get("/api/mtm")
 async def get_mtm(is_paper: bool = False):
     if not is_paper:

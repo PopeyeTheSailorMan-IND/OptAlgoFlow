@@ -2103,6 +2103,8 @@ export default function App() {
           onSetGlobalTargetSL={handleSetGlobalTargetSL}
           onOpenMtmChart={() => setIsMtmChartOpen(true)}
           onOpenPayoff={() => setIsPayoffOpen(true)}
+          apiBase={API_BASE}
+          showToast={showToast}
         />
       </div>
 

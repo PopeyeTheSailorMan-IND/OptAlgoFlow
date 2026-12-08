@@ -57,20 +57,24 @@ class DeltaNeutralStrangleEngine:
        - Strictly OTM strikes with LTP > 0: highest LTP inside [min_p, max_p] (tie: closest to Spot),
          else minimum distance to range boundaries.
        - Buy fixed CE & PE outer hedges FIRST (snap to nearest listed strike, further OTM on tie).
-       - Sell initial CE & PE short legs SECOND.
+       - Sell initial CE & PE short legs SECOND, and record initial_credit = (short_ce + short_pe) * qty.
     3. Fixed All-Day Hedges & No Exclusion & No Cooldown:
-       - Morning hedges stay untouched all day until 15:20:00 IST or Square Off All.
-       - All rolled short strikes must stay strictly inside the morning hedge strikes.
+       - Morning hedges stay untouched all day until Profit-Lock, 15:20:00 IST, or Square Off All
+         (unless a rolled short leg reaches its hedge strike, in which case hedge shifts 1 strike OTM first).
        - No strike exclusion and no 60s cooldown.
     4. Live Trigger & Adjustment State Machine (09:16 – 15:19 IST):
        - H = max(Sell_CE_LTP, Sell_PE_LTP), L = min(Sell_CE_LTP, Sell_PE_LTP)
-       - Trigger when L > 0 and ((H - L) / L) * 100 >= 90.0%
-       - Adjustment #1 (AGGRESSIVE): Close lower short leg, sell fresh OTM short leg on that side closest to H.
-       - Adjustments #2, #3... (CONSERVATIVE): Close BOTH short legs; pick new Higher-side OTM short leg
-         closest to (H * 0.75) -> new_higher_ltp; pick new Lower-side OTM short leg closest to new_higher_ltp;
-         sell both fresh short legs. Tie-break on adjustments: higher premium.
-    5. EOD Exit (15:20:00 IST) / Square Off All:
-       - Unconditionally square off Short legs FIRST, then Buy Hedges.
+       - Scaled Micro-Premium Floor: floor = 0.30 * min_p (e.g. ₹3.00 on Tue NIFTY, ₹4.50 Mon, ₹6.00 Fri/Thu, ₹9.00 Wed).
+         If H < floor or L <= 0, skip new adjustments and let remaining theta decay.
+       - Trigger when H >= floor and ((H - L) / L) * 100 >= 90.0%.
+       - Adjustment #1 (AGGRESSIVE): Close lower short leg, sell fresh OTM short leg on that side closest to H
+         (skip if new strike == current strike).
+       - Adjustments #2, #3... (CONSERVATIVE): Step Higher side 1 strike further OTM -> new_high_ltp;
+         pick Lower-side OTM short leg closest to new_high_ltp (tie: higher premium).
+         Skip Same Lower Strike: if new_low_strike == old_low_strike, keep existing Lower leg open and only roll Higher leg.
+    5. Daily 75% Profit-Lock & 15:20:00 EOD Exit:
+       - If day_net_pnl >= 0.75 * initial_credit: Square Off All immediately (shorts first, then hedges) and stop for day.
+       - At 15:20:00 IST: unconditionally square off Short legs FIRST, then Buy Hedges.
     """
 
     def __init__(self):
@@ -83,8 +87,10 @@ class DeltaNeutralStrangleEngine:
         self.entry_time: str = "09:16:00"
         self.eod_exit_time: str = "15:20:00"
         self.trigger_pct: float = 90.0
+        self.floor_pct_of_min_p: float = 0.30
+        self.profit_lock_pct: float = 75.0
 
-        # State: IDLE, ARMED_WAITING_0916, IN_TRADE, PAUSED, EOD_SQUARED_OFF, SQUARED_OFF
+        # State: IDLE, ARMED_WAITING_0916, IN_TRADE, PAUSED, PROFIT_LOCKED, EOD_SQUARED_OFF, SQUARED_OFF
         self.state: str = "IDLE"
         self.last_status_message: str = "Delta Neutral Strangle ready in Standby (Pure XTS Live)."
         self.last_error: Optional[str] = None
@@ -98,6 +104,9 @@ class DeltaNeutralStrangleEngine:
         self.active_lots: int = 1
         self.active_lot_size: int = 65
         self.active_qty: int = 65
+        self.active_min_p: float = 0.0
+        self.initial_credit: float = 0.0
+        self.profit_lock_target: float = 0.0
 
         # Active 4 legs: short_ce, short_pe, hedge_ce, hedge_pe
         self.legs: Dict[str, Optional[Dict[str, Any]]] = {
@@ -248,6 +257,9 @@ class DeltaNeutralStrangleEngine:
                 "active_lots": self.active_lots,
                 "active_lot_size": self.active_lot_size,
                 "active_qty": self.active_qty,
+                "active_min_p": self.active_min_p,
+                "initial_credit": self.initial_credit,
+                "profit_lock_target": self.profit_lock_target,
                 "legs": self.legs,
                 "realized_pnl": self.realized_pnl,
                 "unrealized_pnl": self.unrealized_pnl,
@@ -288,6 +300,9 @@ class DeltaNeutralStrangleEngine:
                 self.active_lots = max(1, int(data.get("active_lots", self.lots)))
                 self.active_lot_size = int(data.get("active_lot_size", 65))
                 self.active_qty = int(data.get("active_qty", self.active_lots * self.active_lot_size))
+                self.active_min_p = float(data.get("active_min_p", 0.0))
+                self.initial_credit = float(data.get("initial_credit", 0.0))
+                self.profit_lock_target = float(data.get("profit_lock_target", 0.0))
                 loaded_legs = data.get("legs", {})
                 for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
                     self.legs[k] = loaded_legs.get(k)
@@ -314,6 +329,9 @@ class DeltaNeutralStrangleEngine:
         self.adjustment_count = 0
         self.entry_spot = None
         self.active_instrument = None
+        self.active_min_p = 0.0
+        self.initial_credit = 0.0
+        self.profit_lock_target = 0.0
         self.legs = {"short_ce": None, "short_pe": None, "hedge_ce": None, "hedge_pe": None}
         self.higher_side = None
         self.lower_side = None
@@ -510,6 +528,44 @@ class DeltaNeutralStrangleEngine:
             chosen_strike = int(listed_sorted[0])
         else:
             chosen_strike = int(target_strike)
+
+        info = self._resolve_fyers_and_xts(inst, chosen_strike, opt_type, chain)
+        if not info["has_contract"]:
+            return None
+        return info
+
+    def _step_one_strike_further_otm(
+        self,
+        inst: str,
+        opt_type: str,
+        current_strike: int,
+        chain: Dict[int, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Conservative Higher-Side Step:
+        Literally steps 1 strike further OTM from current_strike:
+          - CE: current_strike + step (+50 NIFTY / +100 SENSEX)
+          - PE: current_strike - step (-50 NIFTY / -100 SENSEX)
+        Falls back to nearest listed strike strictly further OTM if exact step isn't listed.
+        """
+        step = 50 if inst == "NIFTY" else 100
+        target_strike = current_strike + step if opt_type == "CE" else current_strike - step
+        listed = self._list_listed_strikes(inst, opt_type, chain)
+
+        chosen_strike = int(target_strike)
+        if listed:
+            if opt_type == "CE":
+                further = [s for s in listed if s > current_strike]
+                if target_strike in further:
+                    chosen_strike = int(target_strike)
+                elif further:
+                    chosen_strike = int(min(further))
+            else:
+                further = [s for s in listed if s < current_strike]
+                if target_strike in further:
+                    chosen_strike = int(target_strike)
+                elif further:
+                    chosen_strike = int(max(further))
 
         info = self._resolve_fyers_and_xts(inst, chosen_strike, opt_type, chain)
         if not info["has_contract"]:
@@ -838,6 +894,7 @@ class DeltaNeutralStrangleEngine:
         self.active_lots = lots
         self.active_lot_size = lot_size
         self.active_qty = qty
+        self.active_min_p = min_p
         self.entry_spot = round(spot, 2)
         self.entry_done_today = True
         self.adjustment_count = 0
@@ -865,13 +922,17 @@ class DeltaNeutralStrangleEngine:
             self._save_persisted_state()
             return
 
+        self.initial_credit = round((sce_res["fill_price"] + spe_res["fill_price"]) * qty, 2)
+        self.profit_lock_target = round(self.initial_credit * (self.profit_lock_pct / 100.0), 2)
+
         self.last_error = None
         self.state = "IN_TRADE"
         self.last_status_message = (
             f"Entered {inst} Strangle ({lots}L={qty}q) @ Spot {spot:.2f}: "
             f"SELL {short_ce_info['strike']}CE ₹{sce_res['fill_price']:.2f} & "
             f"{short_pe_info['strike']}PE ₹{spe_res['fill_price']:.2f} | "
-            f"Fixed Hedges {hedge_ce_info['strike']}CE / {hedge_pe_info['strike']}PE."
+            f"Credit ₹{self.initial_credit:,.2f} (75% Lock ₹{self.profit_lock_target:,.2f}) | "
+            f"Hedges {hedge_ce_info['strike']}CE / {hedge_pe_info['strike']}PE."
         )
         self.adjustment_history.insert(0, {
             "step": 0,
@@ -916,6 +977,9 @@ class DeltaNeutralStrangleEngine:
             )
             self.last_status_message = self.last_error
             self._save_persisted_state()
+            return
+
+        if int(new_short_info["strike"]) == int(old_lower_leg["strike"]):
             return
 
         qty = int(old_lower_leg["qty"])
@@ -993,11 +1057,11 @@ class DeltaNeutralStrangleEngine:
 
     async def _execute_conservative_adjustment(self, chain: Dict[int, Any], spot: float):
         """
-        Adjustments #2, #3, #4... (CONSERVATIVE — Reset Both Short Legs, Keep Fixed Hedges):
-        1. Pick new Higher-side OTM short strike (inside morning hedge) closest to H * 0.75 -> new_higher_ltp
-        2. Pick new Lower-side OTM short strike (inside morning hedge) closest to new_higher_ltp
-        3. Close BOTH active short legs first
-        4. Sell BOTH fresh short legs
+        Adjustments #2, #3, #4... (CONSERVATIVE — Step Higher 1 Strike Further OTM & Match Lower):
+        1. Higher side literally steps 1 strike further OTM (CE: +step, PE: -step) -> new_high_ltp
+        2. If new_high_strike reaches/crosses its morning hedge strike, shift that hedge 1 strike further OTM
+        3. Pick new Lower-side OTM short strike (inside lower morning hedge) closest to new_high_ltp (tie: higher LTP)
+        4. Margin-safe execution: Buy shifted hedge first (if needed) -> Close old shorts (& old hedge) -> Sell new shorts
         """
         inst = self.active_instrument
         higher_side = self.higher_side
@@ -1012,29 +1076,64 @@ class DeltaNeutralStrangleEngine:
 
         old_high_leg = self.legs.get(high_key)
         old_low_leg = self.legs.get(low_key)
-        high_hedge = self.legs.get(high_hedge_key)
+        old_high_hedge = self.legs.get(high_hedge_key)
         low_hedge = self.legs.get(low_hedge_key)
-        if not old_high_leg or not old_low_leg or not high_hedge or not low_hedge:
+        if not old_high_leg or not old_low_leg or not old_high_hedge or not low_hedge:
             return
 
-        higher_target = round(self.h_ltp * 0.75, 2)
-        new_high_info = self._select_adjustment_short_strike(
+        # 1. Literally step Higher side 1 strike further OTM
+        new_high_info = self._step_one_strike_further_otm(
             inst=inst,
             opt_type=higher_side,
-            spot=spot,
-            target_premium=higher_target,
-            morning_hedge_strike=int(high_hedge["strike"]),
+            current_strike=int(old_high_leg["strike"]),
             chain=chain,
         )
         if not new_high_info:
             self.last_error = (
-                f"Conservative Adj #{self.adjustment_count + 1} skipped: No OTM {higher_side} strike "
-                f"strictly inside morning hedge {high_hedge['strike']} {higher_side}."
+                f"Conservative Adj #{self.adjustment_count + 1} skipped: Unable to resolve 1-strike further OTM "
+                f"{higher_side} contract from {old_high_leg['strike']}."
             )
             self.last_status_message = self.last_error
             self._save_persisted_state()
             return
 
+        # Ensure live LTP is loaded for new_high_info
+        await self._ensure_hedge_quotes_loaded([new_high_info])
+        if float(new_high_info.get("ltp") or 0.0) <= 0:
+            self.last_error = (
+                f"Conservative Adj #{self.adjustment_count + 1} waiting: No live quote yet for "
+                f"{new_high_info['strike']}{higher_side}."
+            )
+            self.last_status_message = self.last_error
+            self._save_persisted_state()
+            return
+
+        # 2. Check if Higher short strike hits/crosses its morning hedge -> shift hedge 1 strike further OTM
+        old_hedge_strike = int(old_high_hedge["strike"])
+        new_high_strike = int(new_high_info["strike"])
+        hedge_shift_needed = (
+            (higher_side == "CE" and new_high_strike >= old_hedge_strike)
+            or (higher_side == "PE" and new_high_strike <= old_hedge_strike)
+        )
+        new_high_hedge_info: Optional[Dict[str, Any]] = None
+        if hedge_shift_needed:
+            new_high_hedge_info = self._step_one_strike_further_otm(
+                inst=inst,
+                opt_type=higher_side,
+                current_strike=new_high_strike,
+                chain=chain,
+            )
+            if not new_high_hedge_info:
+                self.last_error = (
+                    f"Conservative Adj #{self.adjustment_count + 1} skipped: Could not shift {higher_side} hedge "
+                    f"1 strike further OTM past {new_high_strike}."
+                )
+                self.last_status_message = self.last_error
+                self._save_persisted_state()
+                return
+            await self._ensure_hedge_quotes_loaded([new_high_hedge_info])
+
+        # 3. Match Lower side OTM strike closest to new_high_info's live LTP
         lower_target = float(new_high_info["ltp"])
         new_low_info = self._select_adjustment_short_strike(
             inst=inst,
@@ -1057,35 +1156,81 @@ class DeltaNeutralStrangleEngine:
         lots = int(old_high_leg["lots"])
         old_high_ltp = float(old_high_leg.get("current_ltp") or old_high_leg["entry_price"])
         old_low_ltp = float(old_low_leg.get("current_ltp") or old_low_leg["entry_price"])
+        same_lower_strike = (int(new_low_info["strike"]) == int(old_low_leg["strike"]))
         next_step = self.adjustment_count + 1
 
-        # 1. Close BOTH active short legs concurrently (morning hedges stay open!)
-        close_high_res, close_low_res = await asyncio.gather(
+        # 4A. If hedge shift needed, BUY the new further-OTM hedge FIRST for uninterrupted margin protection
+        if hedge_shift_needed and new_high_hedge_info:
+            buy_hedge_res = await self._place_xts_leg_and_resolve(
+                new_high_hedge_info,
+                action="BUY",
+                qty=qty,
+                lots=lots,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_HEDGE_SHIFT_BUY_{higher_side}",
+            )
+            if not buy_hedge_res["success"]:
+                self.last_error = (
+                    f"Adj #{next_step} shifted hedge BUY {new_high_hedge_info['strike']}{higher_side} failed: "
+                    f"{buy_hedge_res['message']}. Existing legs kept untouched."
+                )
+                self.last_status_message = self.last_error
+                self._save_persisted_state()
+                return
+            self.legs[high_hedge_key] = self._build_leg_record(
+                new_high_hedge_info, "HEDGE", "BUY", qty, lots, buy_hedge_res["fill_price"]
+            )
+
+        # 4B. Close old higher short leg (and lower short leg ONLY if its strike changed; plus old shifted hedge if applicable)
+        close_tasks = [
             self._place_xts_leg_and_resolve(
                 {"instrument": inst, "strike": old_high_leg["strike"], "opt_type": higher_side, "symbol": old_high_leg["symbol"], "ltp": old_high_ltp},
                 action="BUY", qty=qty, lots=lots,
                 tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{higher_side}", fallback_ltp=old_high_ltp,
             ),
-            self._place_xts_leg_and_resolve(
-                {"instrument": inst, "strike": old_low_leg["strike"], "opt_type": lower_side, "symbol": old_low_leg["symbol"], "ltp": old_low_ltp},
-                action="BUY", qty=qty, lots=lots,
-                tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}", fallback_ltp=old_low_ltp,
-            ),
-        )
+        ]
+        if not same_lower_strike:
+            close_tasks.append(
+                self._place_xts_leg_and_resolve(
+                    {"instrument": inst, "strike": old_low_leg["strike"], "opt_type": lower_side, "symbol": old_low_leg["symbol"], "ltp": old_low_ltp},
+                    action="BUY", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}", fallback_ltp=old_low_ltp,
+                )
+            )
+        if hedge_shift_needed:
+            old_hedge_ltp = self._get_live_leg_ltp(old_high_hedge)
+            close_tasks.append(
+                self._place_xts_leg_and_resolve(
+                    {"instrument": inst, "strike": old_high_hedge["strike"], "opt_type": higher_side, "symbol": old_high_hedge["symbol"], "ltp": old_hedge_ltp},
+                    action="SELL", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_OLD_HEDGE_EXIT_{higher_side}", fallback_ltp=old_hedge_ltp,
+                )
+            )
+
+        close_results = await asyncio.gather(*close_tasks)
+        res_idx = 0
+        close_high_res = close_results[res_idx]
+        res_idx += 1
+        close_low_res = None
+        if not same_lower_strike:
+            close_low_res = close_results[res_idx]
+            res_idx += 1
+        close_old_hedge_res = close_results[res_idx] if hedge_shift_needed else None
 
         booked_total = 0.0
         if close_high_res["success"]:
             booked_total += self._record_closed_leg(old_high_leg, close_high_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
             self.legs[high_key] = None
-        if close_low_res["success"]:
+        if close_low_res and close_low_res["success"]:
             booked_total += self._record_closed_leg(old_low_leg, close_low_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
             self.legs[low_key] = None
+        if close_old_hedge_res and close_old_hedge_res["success"]:
+            booked_total += self._record_closed_leg(old_high_hedge, close_old_hedge_res["fill_price"], f"ADJ_{next_step}_HEDGE_SHIFT")
 
-        if not close_high_res["success"] or not close_low_res["success"]:
+        if not close_high_res["success"] or (close_low_res is not None and not close_low_res["success"]):
             errs = []
             if not close_high_res["success"]:
                 errs.append(f"{higher_side}: {close_high_res['message']}")
-            if not close_low_res["success"]:
+            if close_low_res is not None and not close_low_res["success"]:
                 errs.append(f"{lower_side}: {close_low_res['message']}")
             self.last_error = f"Adj #{next_step} exit failed ({' | '.join(errs)}). Automation paused."
             self.last_status_message = self.last_error
@@ -1095,28 +1240,35 @@ class DeltaNeutralStrangleEngine:
             self._save_persisted_state()
             return
 
-        # 2. Sell BOTH fresh short legs concurrently
-        open_high_res, open_low_res = await asyncio.gather(
-            self._place_xts_leg_and_resolve(
+        # 4C. Sell fresh short leg(s)
+        if same_lower_strike:
+            open_high_res = await self._place_xts_leg_and_resolve(
                 new_high_info, action="SELL", qty=qty, lots=lots,
                 tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
-            ),
-            self._place_xts_leg_and_resolve(
-                new_low_info, action="SELL", qty=qty, lots=lots,
-                tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
-            ),
-        )
+            )
+            open_low_res = None
+        else:
+            open_high_res, open_low_res = await asyncio.gather(
+                self._place_xts_leg_and_resolve(
+                    new_high_info, action="SELL", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
+                ),
+                self._place_xts_leg_and_resolve(
+                    new_low_info, action="SELL", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
+                ),
+            )
 
         if open_high_res["success"]:
             self.legs[high_key] = self._build_leg_record(new_high_info, "SHORT", "SELL", qty, lots, open_high_res["fill_price"])
-        if open_low_res["success"]:
+        if open_low_res and open_low_res["success"]:
             self.legs[low_key] = self._build_leg_record(new_low_info, "SHORT", "SELL", qty, lots, open_low_res["fill_price"])
 
-        if not open_high_res["success"] or not open_low_res["success"]:
+        if not open_high_res["success"] or (open_low_res is not None and not open_low_res["success"]):
             errs = []
             if not open_high_res["success"]:
                 errs.append(f"{higher_side}: {open_high_res['message']}")
-            if not open_low_res["success"]:
+            if open_low_res is not None and not open_low_res["success"]:
                 errs.append(f"{lower_side}: {open_low_res['message']}")
             self.last_error = f"Adj #{next_step} re-entry partial failure ({' | '.join(errs)}). Automation paused."
             self.last_status_message = self.last_error
@@ -1129,24 +1281,36 @@ class DeltaNeutralStrangleEngine:
 
         self.adjustment_count = next_step
         self.last_error = None
+        hedge_note = (
+            f"Hedge shifted {old_hedge_strike}{higher_side} → {new_high_hedge_info['strike']}{higher_side}."
+            if hedge_shift_needed and new_high_hedge_info
+            else "Fixed hedges untouched."
+        )
+        lower_note = (
+            f"kept {old_low_leg['strike']}{lower_side} @ ₹{old_low_ltp:.2f} (same strike skipped)"
+            if same_lower_strike
+            else f"matched {new_low_info['strike']}{lower_side} @ ₹{open_low_res['fill_price']:.2f} (target ₹{lower_target:.2f})"
+        )
+        closed_note = "Closed higher short" if same_lower_strike else "Closed both shorts"
         msg = (
             f"Adj #{next_step} CONSERVATIVE: Diff {self.delta_diff_pct:.1f}% ≥ 90% | "
-            f"Closed both shorts (P&L {booked_total:+.2f}) → "
-            f"Sold {new_high_info['strike']}{higher_side} @ ₹{open_high_res['fill_price']:.2f} (target H×0.75=₹{higher_target:.2f}) & "
-            f"{new_low_info['strike']}{lower_side} @ ₹{open_low_res['fill_price']:.2f} (matched ₹{lower_target:.2f}). "
-            f"Fixed hedges untouched."
+            f"{closed_note} (P&L {booked_total:+.2f}) → "
+            f"Stepped {old_high_leg['strike']}{higher_side} 1 strike OTM to {new_high_info['strike']}{higher_side} @ ₹{open_high_res['fill_price']:.2f} & "
+            f"{lower_note}. {hedge_note}"
         )
         self.last_status_message = msg
         self.adjustment_history.insert(0, {
             "step": next_step,
-            "type": "CONSERVATIVE_RESET_BOTH",
+            "type": "CONSERVATIVE_STEP_H_ONLY" if same_lower_strike else "CONSERVATIVE_STEP_1_OTM",
             "time": datetime.now(IST).strftime("%H:%M:%S"),
             "spot": round(spot, 2),
             "trigger_diff_pct": self.delta_diff_pct,
             "h_ltp": self.h_ltp,
             "l_ltp": self.l_ltp,
-            "higher_target": higher_target,
+            "higher_new_strike": new_high_info["strike"],
             "lower_target": round(lower_target, 2),
+            "same_lower_skipped": same_lower_strike,
+            "hedge_shifted": hedge_shift_needed,
             "details": msg,
             "realized_pnl_after": self.realized_pnl,
         })
@@ -1163,7 +1327,12 @@ class DeltaNeutralStrangleEngine:
                     self.is_active = False
 
                 if not self.has_open_legs():
-                    self.state = "EOD_SQUARED_OFF" if reason == "EOD_1520" else ("IDLE" if not self.is_active else self.state)
+                    if reason == "PROFIT_LOCK_75":
+                        self.state = "PROFIT_LOCKED"
+                    elif reason == "EOD_1520":
+                        self.state = "EOD_SQUARED_OFF"
+                    else:
+                        self.state = "IDLE" if not self.is_active else self.state
                     self.last_status_message = "No active legs to square off."
                     self._save_persisted_state()
                     return {"success": True, "message": self.last_status_message, "data": self.get_status()}
@@ -1235,9 +1404,17 @@ class DeltaNeutralStrangleEngine:
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 self.last_error = None
-                self.state = "EOD_SQUARED_OFF" if reason == "EOD_1520" else "SQUARED_OFF"
+                if reason == "PROFIT_LOCK_75":
+                    self.state = "PROFIT_LOCKED"
+                    exit_label = f"75% Profit-Lock (Target ₹{self.profit_lock_target:,.2f})"
+                elif reason == "EOD_1520":
+                    self.state = "EOD_SQUARED_OFF"
+                    exit_label = "15:20 EOD Exit"
+                else:
+                    self.state = "SQUARED_OFF"
+                    exit_label = "Manual Square Off"
                 self.last_status_message = (
-                    f"{'15:20 EOD Exit' if reason == 'EOD_1520' else 'Manual Square Off'} complete. "
+                    f"{exit_label} complete. "
                     f"Final Day Net P&L: ₹{self.day_net_pnl:,.2f} | Adjustments: {self.adjustment_count}."
                 )
                 self.adjustment_history.insert(0, {
@@ -1280,6 +1457,7 @@ class DeltaNeutralStrangleEngine:
         if self._busy:
             return
 
+        profit_lock_triggered = False
         async with self._lock:
             self._recompute_metrics()
 
@@ -1291,18 +1469,31 @@ class DeltaNeutralStrangleEngine:
             now_ist = datetime.now(IST)
             now_hms = now_ist.strftime("%H:%M:%S")
 
+            # 0. Daily 75% Profit-Lock Check
+            if (
+                self.state == "IN_TRADE"
+                and self.has_open_legs()
+                and self.profit_lock_target > 0
+                and self.day_net_pnl >= self.profit_lock_target
+            ):
+                profit_lock_triggered = True
+
             # 1. Unconditional 15:20:00 IST EOD Exit
-            if now_hms >= self.eod_exit_time:
+            if not profit_lock_triggered and now_hms >= self.eod_exit_time:
                 if self.has_open_legs():
                     # Release lock via outer call pattern — run inline carefully
                     pass
                 else:
-                    if self.state not in ("EOD_SQUARED_OFF", "SQUARED_OFF"):
+                    if self.state not in ("EOD_SQUARED_OFF", "SQUARED_OFF", "PROFIT_LOCKED"):
                         self.is_active = False
                         self.state = "EOD_SQUARED_OFF"
                         self.last_status_message = "15:20 IST reached with no open legs. Session ended."
                         self._save_persisted_state()
                     return
+
+        if profit_lock_triggered:
+            await self.square_off_all(reason="PROFIT_LOCK_75", disable_automation=True)
+            return
 
         # Perform async EOD square off outside self._lock (square_off_all acquires self._lock)
         now_hms = datetime.now(IST).strftime("%H:%M:%S")
@@ -1352,6 +1543,10 @@ class DeltaNeutralStrangleEngine:
                 if self.state == "IN_TRADE" and self.legs.get("short_ce") and self.legs.get("short_pe"):
                     self._recompute_metrics()
                     if self.l_ltp <= 0 or self.h_ltp <= 0:
+                        return
+                    active_min_p = float(self.active_min_p or schedule.get("min_p") or 0.0)
+                    premium_floor = round(active_min_p * self.floor_pct_of_min_p, 2)
+                    if premium_floor > 0 and self.h_ltp < premium_floor:
                         return
                     if self.delta_diff_pct >= self.trigger_pct:
                         if self.adjustment_count == 0:
@@ -1459,6 +1654,14 @@ class DeltaNeutralStrangleEngine:
         schedule = self.resolve_schedule()
         inst = self.active_instrument or schedule["instrument"]
         spot = float(option_chain_engine.spot_prices.get(inst) or self.current_spot or 0.0)
+        active_min_p = float(self.active_min_p or schedule.get("min_p") or 0.0)
+        premium_floor = round(active_min_p * self.floor_pct_of_min_p, 2)
+        floor_active = bool(self.state == "IN_TRADE" and self.h_ltp > 0 and premium_floor > 0 and self.h_ltp < premium_floor)
+        profit_lock_progress = (
+            round(max(0.0, min(100.0, (self.day_net_pnl / self.profit_lock_target) * 100.0)), 1)
+            if self.profit_lock_target > 0
+            else 0.0
+        )
         return {
             "strategy_name": self.strategy_name,
             "mode": "PURE_XTS_LIVE",
@@ -1489,11 +1692,18 @@ class DeltaNeutralStrangleEngine:
                 "lower_side": self.lower_side,
                 "delta_diff_pct": round(self.delta_diff_pct, 2),
                 "trigger_pct": self.trigger_pct,
+                "premium_floor": premium_floor,
+                "floor_pct_of_min_p": round(self.floor_pct_of_min_p * 100.0, 1),
+                "floor_active": floor_active,
             },
             "pnl": {
                 "realized_pnl": round(self.realized_pnl, 2),
                 "unrealized_pnl": round(self.unrealized_pnl, 2),
                 "day_net_pnl": round(self.day_net_pnl, 2),
+                "initial_credit": round(self.initial_credit, 2),
+                "profit_lock_pct": self.profit_lock_pct,
+                "profit_lock_target": round(self.profit_lock_target, 2),
+                "profit_lock_progress_pct": profit_lock_progress,
             },
             "closed_legs": self.closed_legs[:40],
             "adjustment_history": self.adjustment_history[:30],

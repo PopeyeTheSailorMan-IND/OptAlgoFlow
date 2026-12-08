@@ -304,7 +304,9 @@ class ExecutionEngine:
             order_limit = self.calculate_mpo_price(ltp, action)
         slices = self.slice_order_qty(real_inst, qty, strike, symbol)
         slice_count = len(slices)
-        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        now_dt = datetime.now()
+        timestamp = now_dt.strftime("%H:%M:%S.%f")[:-3]
+        date_str = now_dt.strftime("%Y-%m-%d")
 
         if is_paper:
             execution_results = []
@@ -324,6 +326,8 @@ class ExecutionEngine:
                 result = {
                     "order_id": order_id,
                     "symbol": symbol,
+                    "instrument": real_inst,
+                    "product_type": product_type,
                     "action": action,
                     "slice": f"{slice_idx + 1}/{slice_count}",
                     "qty": slice_qty,
@@ -332,6 +336,7 @@ class ExecutionEngine:
                     "status": "FILLED",
                     "mode": "PAPER",
                     "tag": tag,
+                    "date": date_str,
                     "timestamp": timestamp,
                     "message": f"Simulated {action} filled @ ₹{fill_px:.2f} (Limit: ₹{order_limit:.2f})"
                 }
@@ -2219,5 +2224,283 @@ class ExecutionEngine:
                 "sl_lots": new_sl_lots
             }
         return {"success": False, "message": "Position not found"}
+
+    @staticmethod
+    def _normalize_strategy_tag_label(tag: Optional[str]) -> str:
+        if not tag:
+            return "MANUAL"
+        u_tag = str(tag).upper()
+        if "RANGEFLOW" in u_tag:
+            return "RANGEFLOW"
+        if "DELTA_NEUTRAL" in u_tag:
+            return "DELTA_NEUTRAL"
+        if "STRADDLE" in u_tag:
+            return "STRADDLE"
+        if "MARTINGALE" in u_tag:
+            return "MARTINGALE"
+        if "VWAP" in u_tag:
+            return "VWAP"
+        if "MANUAL" in u_tag or "OPTALGOFLOW" in u_tag:
+            return "MANUAL"
+        return u_tag
+
+    def _load_paper_trade_records(self, scope: str = "today") -> List[Dict[str, Any]]:
+        records: List[Dict[str, Any]] = []
+        if self.paper_trades_file.exists():
+            try:
+                with open(self.paper_trades_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    records = [r for r in data if isinstance(r, dict)]
+            except Exception as e:
+                print(f"[ExecutionEngine] Error reading paper_trades.json: {e}")
+
+        if not records and self.order_logs:
+            records = [r for r in self.order_logs if str(r.get("mode", "")).upper() == "PAPER"]
+
+        if str(scope or "today").lower() == "today":
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            has_any_dated = any(bool(r.get("date")) for r in records)
+            if has_any_dated:
+                records = [r for r in records if r.get("date") == today_str]
+        return records
+
+    def _resolve_order_strategy_tag(self, symbol: str, instrument: str, strike: Optional[int], opt_type: str, app_order_id: int = 0) -> str:
+        if app_order_id and self.order_logs:
+            for log in self.order_logs[:300]:
+                try:
+                    if int(log.get("order_id") or 0) == int(app_order_id) and log.get("tag"):
+                        return self._normalize_strategy_tag_label(log.get("tag"))
+                except (ValueError, TypeError):
+                    continue
+        return self._resolve_live_strategy_tag(symbol, instrument, strike, opt_type)
+
+    async def get_order_book(self, is_paper: bool = False, force: bool = False, scope: str = "today") -> List[Dict[str, Any]]:
+        """Returns normalized Order Book rows for Paper or Live (XTS) mode."""
+        if is_paper:
+            records = self._load_paper_trade_records(scope=scope)
+            rows: List[Dict[str, Any]] = []
+            for rec in records:
+                sym = str(rec.get("symbol") or "")
+                inst = self.resolve_instrument(rec.get("instrument"), symbol=sym)
+                strike, opt_type = self._parse_strike_and_opt(sym)
+                lot_size = self.get_lot_size(inst, strike, sym)
+                qty = int(float(rec.get("qty") or 0))
+                lots = max(1, int(qty / lot_size)) if (lot_size and qty > 0) else 0
+                status = str(rec.get("status") or "FILLED").upper()
+                filled_qty = qty if status in ("FILLED", "PARTIALLY_FILLED") else 0
+                leaves_qty = max(0, qty - filled_qty)
+                rows.append({
+                    "order_id": str(rec.get("order_id") or ""),
+                    "exchange_order_id": "",
+                    "time": str(rec.get("timestamp") or ""),
+                    "date": str(rec.get("date") or ""),
+                    "symbol": sym,
+                    "instrument": inst,
+                    "strike": strike,
+                    "option_type": opt_type,
+                    "side": str(rec.get("action") or "").upper(),
+                    "order_qty": qty,
+                    "filled_qty": filled_qty,
+                    "leaves_qty": leaves_qty,
+                    "lots": lots,
+                    "filled_lots": lots if status == "FILLED" else 0,
+                    "order_price": round(float(rec.get("mpo_price") or 0.0), 2),
+                    "avg_price": round(float(rec.get("filled_price") or 0.0), 2),
+                    "order_type": "MPO",
+                    "product_type": str(rec.get("product_type") or settings.PRODUCT_TYPES.get(inst, "INTRADAY")).upper(),
+                    "exchange_segment": "BSEFO" if inst == "SENSEX" else "NSEFO",
+                    "status": status,
+                    "raw_status": status,
+                    "reason": str(rec.get("message") or ""),
+                    "strategy_tag": self._normalize_strategy_tag_label(rec.get("tag")),
+                    "can_cancel": False,
+                    "is_paper": True,
+                })
+            return rows
+
+        if not (self.xts_client and self.xts_client.is_connected):
+            return []
+
+        raw_orders = await self.xts_client.get_orders(force=force)
+        rows = []
+        for o in raw_orders:
+            try:
+                parsed = self.xts_client.parse_order_record(o)
+                sym = parsed["symbol"] or str(o.get("ExchangeInstrumentID") or "")
+                inst = self.resolve_instrument(symbol=sym)
+                strike, opt_type = self._parse_strike_and_opt(sym)
+                lot_size = self.get_lot_size(inst, strike, sym)
+                order_qty = parsed["order_qty"]
+                filled_qty = parsed["filled_qty"]
+                leaves_qty = parsed["leaves_qty"]
+                lots = max(1, int(order_qty / lot_size)) if (lot_size and order_qty > 0) else 0
+                filled_lots = int(filled_qty / lot_size) if (lot_size and filled_qty > 0) else 0
+                status = parsed["status"]
+                app_oid = parsed["app_order_id"]
+                rows.append({
+                    "order_id": str(app_oid) if app_oid else "",
+                    "exchange_order_id": parsed.get("exchange_order_id", ""),
+                    "time": parsed.get("order_time", ""),
+                    "date": "",
+                    "symbol": sym,
+                    "instrument": inst,
+                    "strike": strike,
+                    "option_type": opt_type,
+                    "side": parsed["side"],
+                    "order_qty": order_qty,
+                    "filled_qty": filled_qty,
+                    "leaves_qty": leaves_qty,
+                    "lots": lots,
+                    "filled_lots": filled_lots,
+                    "order_price": round(float(parsed["limit_price"] or 0.0), 2),
+                    "avg_price": round(float(parsed["avg_price"] or 0.0), 2),
+                    "order_type": parsed.get("order_type") or "LIMIT",
+                    "product_type": parsed.get("product_type") or "NRML",
+                    "exchange_segment": parsed.get("exchange_segment") or ("BSEFO" if inst == "SENSEX" else "NSEFO"),
+                    "status": status,
+                    "raw_status": parsed["raw_status"],
+                    "reason": parsed["reject_reason"],
+                    "strategy_tag": self._resolve_order_strategy_tag(sym, inst, strike, opt_type, app_oid),
+                    "can_cancel": status in ("OPEN", "PARTIALLY_FILLED") and leaves_qty > 0 and app_oid > 0,
+                    "is_paper": False,
+                })
+            except Exception as e:
+                print(f"[ExecutionEngine] OrderBook parse error: {e}")
+        return rows
+
+    async def get_trade_book(self, is_paper: bool = False, force: bool = False, scope: str = "today") -> List[Dict[str, Any]]:
+        """Returns normalized Trade Book rows (executed fills) for Paper or Live (XTS) mode."""
+        if is_paper:
+            records = self._load_paper_trade_records(scope=scope)
+            rows: List[Dict[str, Any]] = []
+            for rec in records:
+                status = str(rec.get("status") or "FILLED").upper()
+                if status not in ("FILLED", "PARTIALLY_FILLED"):
+                    continue
+                sym = str(rec.get("symbol") or "")
+                inst = self.resolve_instrument(rec.get("instrument"), symbol=sym)
+                strike, opt_type = self._parse_strike_and_opt(sym)
+                lot_size = self.get_lot_size(inst, strike, sym)
+                qty = int(float(rec.get("qty") or 0))
+                lots = max(1, int(qty / lot_size)) if (lot_size and qty > 0) else 0
+                fill_px = float(rec.get("filled_price") or 0.0)
+                oid = str(rec.get("order_id") or "")
+                trade_id = oid.replace("ORD-", "TRD-") if oid.startswith("ORD-") else f"TRD-{oid}"
+                rows.append({
+                    "trade_id": trade_id,
+                    "order_id": oid,
+                    "exchange_order_id": "",
+                    "time": str(rec.get("timestamp") or ""),
+                    "date": str(rec.get("date") or ""),
+                    "symbol": sym,
+                    "instrument": inst,
+                    "strike": strike,
+                    "option_type": opt_type,
+                    "side": str(rec.get("action") or "").upper(),
+                    "filled_qty": qty,
+                    "lots": lots,
+                    "trade_price": round(fill_px, 2),
+                    "trade_value": round(qty * fill_px, 2),
+                    "order_type": "MPO",
+                    "product_type": str(rec.get("product_type") or settings.PRODUCT_TYPES.get(inst, "INTRADAY")).upper(),
+                    "exchange_segment": "BSEFO" if inst == "SENSEX" else "NSEFO",
+                    "strategy_tag": self._normalize_strategy_tag_label(rec.get("tag")),
+                    "is_paper": True,
+                })
+            return rows
+
+        if not (self.xts_client and self.xts_client.is_connected):
+            return []
+
+        raw_trades = await self.xts_client.get_trades(force=force)
+        rows = []
+        for t in raw_trades:
+            try:
+                parsed = self.xts_client.parse_trade_record(t)
+                sym = parsed["symbol"] or str(t.get("ExchangeInstrumentID") or "")
+                inst = self.resolve_instrument(symbol=sym)
+                strike, opt_type = self._parse_strike_and_opt(sym)
+                lot_size = self.get_lot_size(inst, strike, sym)
+                qty = parsed["filled_qty"]
+                lots = max(1, int(qty / lot_size)) if (lot_size and qty > 0) else 0
+                app_oid = parsed["app_order_id"]
+                rows.append({
+                    "trade_id": parsed["trade_id"] or str(app_oid),
+                    "order_id": str(app_oid) if app_oid else "",
+                    "exchange_order_id": parsed.get("exchange_order_id", ""),
+                    "time": parsed.get("trade_time", ""),
+                    "date": "",
+                    "symbol": sym,
+                    "instrument": inst,
+                    "strike": strike,
+                    "option_type": opt_type,
+                    "side": parsed["side"],
+                    "filled_qty": qty,
+                    "lots": lots,
+                    "trade_price": round(float(parsed["trade_price"] or 0.0), 2),
+                    "trade_value": round(float(parsed["trade_value"] or 0.0), 2),
+                    "order_type": parsed.get("order_type") or "LIMIT",
+                    "product_type": parsed.get("product_type") or "NRML",
+                    "exchange_segment": parsed.get("exchange_segment") or ("BSEFO" if inst == "SENSEX" else "NSEFO"),
+                    "strategy_tag": self._resolve_order_strategy_tag(sym, inst, strike, opt_type, app_oid),
+                    "is_paper": False,
+                })
+            except Exception as e:
+                print(f"[ExecutionEngine] TradeBook parse error: {e}")
+        return rows
+
+    async def cancel_live_order(self, order_id: int) -> Dict[str, Any]:
+        """Cancels a single open order on XTS Interactive API."""
+        if not (self.xts_client and self.xts_client.is_connected):
+            return {"success": False, "message": "XTS is not connected."}
+        res = await self.xts_client.cancel_order(int(order_id))
+        if res.get("success"):
+            await self.xts_client.get_orders(force=True)
+        return res
+
+    async def cancel_all_open_orders(self) -> Dict[str, Any]:
+        """Cancels all OPEN / PARTIALLY_FILLED live orders on XTS concurrently."""
+        if not (self.xts_client and self.xts_client.is_connected):
+            return {"success": False, "message": "XTS is not connected."}
+
+        raw_orders = await self.xts_client.get_orders(force=True)
+        open_ids: List[int] = []
+        for o in raw_orders:
+            parsed = self.xts_client.parse_order_record(o)
+            if parsed["status"] in ("OPEN", "PARTIALLY_FILLED") and parsed["leaves_qty"] > 0 and parsed["app_order_id"] > 0:
+                open_ids.append(parsed["app_order_id"])
+
+        if not open_ids:
+            return {
+                "success": True,
+                "total_open": 0,
+                "cancelled_count": 0,
+                "failed_count": 0,
+                "message": "No open orders to cancel.",
+            }
+
+        results = await asyncio.gather(
+            *[self.xts_client.cancel_order(oid) for oid in open_ids],
+            return_exceptions=True,
+        )
+        cancelled = 0
+        failed_msgs: List[str] = []
+        for idx, r in enumerate(results):
+            if isinstance(r, dict) and r.get("success"):
+                cancelled += 1
+            else:
+                err = r.get("message", "Cancel failed") if isinstance(r, dict) else str(r)
+                failed_msgs.append(f"#{open_ids[idx]}: {err}")
+
+        await self.xts_client.get_orders(force=True)
+        return {
+            "success": failed_msgs == [],
+            "total_open": len(open_ids),
+            "cancelled_count": cancelled,
+            "failed_count": len(failed_msgs),
+            "errors": failed_msgs,
+            "message": f"Cancelled {cancelled}/{len(open_ids)} open order(s)." + (f" Errors: {'; '.join(failed_msgs)}" if failed_msgs else ""),
+        }
 
 execution_engine = ExecutionEngine()

@@ -16,8 +16,129 @@ import {
   Trash2,
   TrendingUp,
   Layers,
-  Activity
+  Activity,
+  RefreshCw,
+  Search,
+  ListOrdered,
+  FileText,
+  Ban
 } from 'lucide-react';
+
+const STATUS_BADGE_CLASSES = {
+  OPEN: 'bg-amber-100 text-amber-800 border-amber-300',
+  PARTIALLY_FILLED: 'bg-indigo-100 text-indigo-800 border-indigo-300',
+  FILLED: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+  CANCELLED: 'bg-slate-200 text-slate-700 border-slate-300',
+  REJECTED: 'bg-rose-100 text-rose-800 border-rose-300',
+  FAILED: 'bg-rose-100 text-rose-800 border-rose-300'
+};
+
+const parseBookTimestamp = (row) => {
+  const timeStr = String(row?.time || '').trim();
+  const dateStr = String(row?.date || '').trim();
+  if (!timeStr && !dateStr) return 0;
+
+  // Handle DD-MM-YYYY HH:MM:SS or DD/MM/YYYY HH:MM:SS (XTS format)
+  const dmyMatch = timeStr.match(/^(\d{2})[-/](\d{2})[-/](\d{4})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+  if (dmyMatch) {
+    const [, dd, mm, yyyy, hh, mi, ss, ms = '0'] = dmyMatch;
+    return Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(mi), Number(ss), Number(ms.padEnd(3, '0').slice(0, 3)));
+  }
+
+  // Handle ISO or YYYY-MM-DD HH:MM:SS
+  const combined = dateStr && !timeStr.includes(dateStr) ? `${dateStr}T${timeStr}` : timeStr;
+  const parsed = Date.parse(combined.includes(' ') && !combined.includes('T') ? combined.replace(' ', 'T') : combined);
+  if (!Number.isNaN(parsed)) return parsed;
+
+  // Handle bare HH:MM:SS(.mmm)
+  const hmsMatch = timeStr.match(/(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+  if (hmsMatch) {
+    const [, hh, mi, ss, ms = '0'] = hmsMatch;
+    return Number(hh) * 3600000 + Number(mi) * 60000 + Number(ss) * 1000 + Number(ms.padEnd(3, '0').slice(0, 3));
+  }
+  return 0;
+};
+
+const sortBookRows = (rows, sortConfig) => {
+  const { key, dir } = sortConfig;
+  const mult = dir === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    if (key === 'time') {
+      const ta = parseBookTimestamp(a);
+      const tb = parseBookTimestamp(b);
+      if (ta !== tb) return (ta - tb) * mult;
+      return String(a.time || '').localeCompare(String(b.time || '')) * mult;
+    }
+    if (['order_qty', 'filled_qty', 'order_price', 'avg_price', 'trade_price', 'trade_value'].includes(key)) {
+      const na = Number(a[key]) || 0;
+      const nb = Number(b[key]) || 0;
+      return (na - nb) * mult;
+    }
+    if (key === 'order_id' || key === 'trade_id') {
+      const sa = String(a[key] || '');
+      const sb = String(b[key] || '');
+      const na = Number(sa);
+      const nb = Number(sb);
+      if (!Number.isNaN(na) && !Number.isNaN(nb) && sa !== '' && sb !== '') {
+        return (na - nb) * mult;
+      }
+      return sa.localeCompare(sb) * mult;
+    }
+    return String(a[key] || '').localeCompare(String(b[key] || '')) * mult;
+  });
+};
+
+const SortableTh = ({ label, sortKey, sortConfig, onSort, align = 'center', className = '' }) => {
+  const isActive = sortConfig.key === sortKey;
+  return (
+    <th className={`py-2 px-2.5 ${align === 'left' ? 'text-left' : align === 'right' ? 'text-right' : 'text-center'} ${className}`}>
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={`inline-flex items-center gap-1 font-bold uppercase tracking-wider cursor-pointer hover:text-slate-900 transition-colors ${
+          isActive ? 'text-indigo-700' : 'text-slate-600'
+        }`}
+        title={`Sort by ${label}`}
+      >
+        <span>{label}</span>
+        <span className="text-[9px] leading-none">
+          {isActive ? (sortConfig.dir === 'asc' ? '▲' : '▼') : '⇅'}
+        </span>
+      </button>
+    </th>
+  );
+};
+
+const BookSymbolCell = ({ row }) => {
+  const optType = (row.option_type || (String(row.symbol || '').toUpperCase().includes('CE') ? 'CE' : 'PE')).toUpperCase();
+  const strike = parsePositionStrike(row);
+  return (
+    <td className="py-2 px-2.5 text-left font-bold text-slate-800 tabular-nums whitespace-nowrap">
+      <div className="flex flex-col gap-0.5">
+        <div className="flex items-center gap-1.5 flex-nowrap">
+          <span
+            className={`px-1.5 py-0.5 rounded text-[10px] font-black tracking-wider ${
+              optType === 'CE' ? 'bg-blue-600 text-white shadow-2xs' : optType === 'PE' ? 'bg-rose-600 text-white shadow-2xs' : 'bg-slate-600 text-white'
+            }`}
+          >
+            {optType}
+          </span>
+          <span className="font-extrabold text-slate-900 text-xs">
+            {strike ? strike.toLocaleString('en-IN') : ''} {optType !== 'FUT' ? optType : ''}
+          </span>
+          {row.strategy_tag && row.strategy_tag !== 'MANUAL' && (
+            <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold bg-indigo-100 text-indigo-800 border border-indigo-200">
+              {row.strategy_tag}
+            </span>
+          )}
+        </div>
+        <span className="text-[10px] text-slate-400 font-medium pl-0.5 font-mono">
+          {row.symbol}
+        </span>
+      </div>
+    </td>
+  );
+};
 
 const parsePositionStrike = (pos) => {
   if (pos?.strike && !isNaN(Number(pos.strike))) return Number(pos.strike);
@@ -187,11 +308,33 @@ export default function PositionDrawer({
   globalSlPct = 100,
   onSetGlobalTargetSL,
   onOpenMtmChart,
-  onOpenPayoff
+  onOpenPayoff,
+  apiBase = '',
+  showToast
 }) {
   const [isOpen, setIsOpen] = useState(false); // Default hidden on open; user clicks to open
+  const [activeDrawerTab, setActiveDrawerTab] = useState('positions'); // 'positions' | 'orders' | 'trades'
   const [selectedStrategy, setSelectedStrategy] = useState('ALL'); // 'ALL' | 'RANGEFLOW' | 'STRADDLE' | 'MANUAL'
   const [bookingPct, setBookingPct] = useState(null);
+
+  // Order Book & Trade Book state
+  const [orderBook, setOrderBook] = useState([]);
+  const [tradeBook, setTradeBook] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [tradesLoading, setTradesLoading] = useState(false);
+  const [ordersLastUpdated, setOrdersLastUpdated] = useState('');
+  const [tradesLastUpdated, setTradesLastUpdated] = useState('');
+  const [bookScope, setBookScope] = useState('today'); // Paper mode: 'today' | 'all'
+  const [orderStatusFilter, setOrderStatusFilter] = useState('ALL');
+  const [orderSideFilter, setOrderSideFilter] = useState('ALL');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [orderSort, setOrderSort] = useState({ key: 'time', dir: 'desc' });
+  const [tradeSideFilter, setTradeSideFilter] = useState('ALL');
+  const [tradeInstFilter, setTradeInstFilter] = useState('ALL');
+  const [tradeSearch, setTradeSearch] = useState('');
+  const [tradeSort, setTradeSort] = useState({ key: 'time', dir: 'desc' });
+  const [cancellingOrderId, setCancellingOrderId] = useState(null);
+  const [cancellingAll, setCancellingAll] = useState(false);
   const [showPaperMarginModal, setShowPaperMarginModal] = useState(false);
   const [customPaperMargin, setCustomPaperMargin] = useState('1000000');
   const [showTargetModal, setShowTargetModal] = useState(false);
@@ -220,6 +363,167 @@ export default function PositionDrawer({
 
   // Universal Action state per position: { [symbol]: { actionLots, actionPct, closerStrikeSymbol, awayStrikeSymbol, targetVal, editingTarget, slVal, editingSL } }
   const [posActionState, setPosActionState] = useState({});
+
+  const fetchOrderBook = async (force = false) => {
+    setOrdersLoading(true);
+    try {
+      const res = await fetch(`${apiBase}/api/order-book?is_paper=${isPaperMode}&force=${force}&scope=${bookScope}`);
+      if (res.ok) {
+        const data = await res.json();
+        setOrderBook(Array.isArray(data) ? data : []);
+        setOrdersLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+      }
+    } catch (e) {
+      console.error('Error fetching order book:', e);
+    } finally {
+      setOrdersLoading(false);
+    }
+  };
+
+  const fetchTradeBook = async (force = false) => {
+    setTradesLoading(true);
+    try {
+      const res = await fetch(`${apiBase}/api/trade-book?is_paper=${isPaperMode}&force=${force}&scope=${bookScope}`);
+      if (res.ok) {
+        const data = await res.json();
+        setTradeBook(Array.isArray(data) ? data : []);
+        setTradesLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+      }
+    } catch (e) {
+      console.error('Error fetching trade book:', e);
+    } finally {
+      setTradesLoading(false);
+    }
+  };
+
+  // Auto-refresh Order Book / Trade Book every 3 seconds when drawer is open on that tab
+  useEffect(() => {
+    if (!isOpen || (activeDrawerTab !== 'orders' && activeDrawerTab !== 'trades')) return;
+    let disposed = false;
+    const loadCurrent = async (force = false) => {
+      if (disposed) return;
+      if (activeDrawerTab === 'orders') {
+        await fetchOrderBook(force);
+      } else if (activeDrawerTab === 'trades') {
+        await fetchTradeBook(force);
+      }
+    };
+    loadCurrent(false);
+    const intervalId = setInterval(() => {
+      loadCurrent(false);
+    }, 3000);
+    return () => {
+      disposed = true;
+      clearInterval(intervalId);
+    };
+  }, [isOpen, activeDrawerTab, isPaperMode, bookScope]);
+
+  const handleCancelOrder = async (orderId) => {
+    if (!orderId || isPaperMode || cancellingOrderId) return;
+    setCancellingOrderId(orderId);
+    try {
+      const res = await fetch(`${apiBase}/api/orders/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order_id: orderId })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (showToast) showToast('ORDER CANCELLED', `Order #${orderId} cancelled successfully.`, 'success');
+      } else {
+        if (showToast) showToast('CANCEL FAILED', data.message || `Could not cancel #${orderId}`, 'error');
+      }
+      await fetchOrderBook(true);
+    } catch (e) {
+      if (showToast) showToast('CANCEL ERROR', e.message || 'Network error cancelling order', 'error');
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
+
+  const handleCancelAllOrders = async () => {
+    if (isPaperMode || cancellingAll) return;
+    const openCount = orderBook.filter((o) => o.can_cancel).length;
+    if (openCount === 0) return;
+    if (!window.confirm(`Cancel all ${openCount} open live order(s) on XTS?`)) return;
+    setCancellingAll(true);
+    try {
+      const res = await fetch(`${apiBase}/api/orders/cancel-all`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        if (showToast) showToast('ALL OPEN ORDERS CANCELLED', data.message || 'Cancelled open orders.', 'success');
+      } else {
+        if (showToast) showToast('CANCEL ALL PARTIAL/FAILED', data.message || 'Some orders could not be cancelled.', 'error');
+      }
+      await fetchOrderBook(true);
+    } catch (e) {
+      if (showToast) showToast('CANCEL ALL ERROR', e.message || 'Network error', 'error');
+    } finally {
+      setCancellingAll(false);
+    }
+  };
+
+  const toggleSort = (setter) => (key) => {
+    setter((prev) => ({
+      key,
+      dir: prev.key === key && prev.dir === 'desc' ? 'asc' : 'desc'
+    }));
+  };
+
+  const openOrderCount = React.useMemo(
+    () => orderBook.filter((o) => o.can_cancel).length,
+    [orderBook]
+  );
+
+  const orderStatusCounts = React.useMemo(() => {
+    const counts = { ALL: orderBook.length, OPEN: 0, FILLED: 0, PARTIALLY_FILLED: 0, CANCELLED: 0, REJECTED: 0 };
+    orderBook.forEach((o) => {
+      if (counts[o.status] !== undefined) counts[o.status] += 1;
+    });
+    return counts;
+  }, [orderBook]);
+
+  const filteredSortedOrders = React.useMemo(() => {
+    const q = orderSearch.trim().toUpperCase();
+    const filtered = orderBook.filter((o) => {
+      if (orderStatusFilter !== 'ALL' && o.status !== orderStatusFilter) return false;
+      if (orderSideFilter !== 'ALL' && o.side !== orderSideFilter) return false;
+      if (q) {
+        const hay = `${o.symbol} ${o.order_id} ${o.strategy_tag} ${o.status} ${o.reason}`.toUpperCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return sortBookRows(filtered, orderSort);
+  }, [orderBook, orderStatusFilter, orderSideFilter, orderSearch, orderSort]);
+
+  const filteredSortedTrades = React.useMemo(() => {
+    const q = tradeSearch.trim().toUpperCase();
+    const filtered = tradeBook.filter((t) => {
+      if (tradeSideFilter !== 'ALL' && t.side !== tradeSideFilter) return false;
+      if (tradeInstFilter !== 'ALL' && t.instrument !== tradeInstFilter) return false;
+      if (q) {
+        const hay = `${t.symbol} ${t.trade_id} ${t.order_id} ${t.strategy_tag}`.toUpperCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return sortBookRows(filtered, tradeSort);
+  }, [tradeBook, tradeSideFilter, tradeInstFilter, tradeSearch, tradeSort]);
+
+  const tradeTotals = React.useMemo(() => {
+    return filteredSortedTrades.reduce(
+      (acc, t) => {
+        const val = Number(t.trade_value) || 0;
+        if (t.side === 'BUY') acc.buyValue += val;
+        else if (t.side === 'SELL') acc.sellValue += val;
+        acc.totalValue += val;
+        acc.totalQty += Number(t.filled_qty) || 0;
+        return acc;
+      },
+      { buyValue: 0, sellValue: 0, totalValue: 0, totalQty: 0 }
+    );
+  }, [filteredSortedTrades]);
 
   const toggleHideMtm = () => {
     setIsMtmHidden((prev) => {
@@ -716,16 +1020,53 @@ export default function PositionDrawer({
       {/* Expandable Table Drawer */}
       {isOpen && (
         <div className="glass-dropdown border-t border-slate-200 overflow-y-auto overflow-x-auto bg-white/98 p-3 shadow-2xl transition-all max-h-[60vh]">
-          {/* Top Switcher Tabs between Positions and Full-Screen Charts */}
-          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200/80">
-            <div className="flex items-center gap-1.5">
-              <div className="px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs bg-slate-900 text-white">
+          {/* Top Switcher Tabs between Net Positions, Order Book, Trade Book and Full-Screen Charts */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-200/80">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveDrawerTab('positions')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs transition-all cursor-pointer ${
+                  activeDrawerTab === 'positions'
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300'
+                }`}
+              >
                 <Layers className="w-3.5 h-3.5" />
                 <span>
                   Net Positions ({positions.length})
                   {bookedPositions.length > 0 ? ` · ${bookedPositions.length} Booked` : ''}
                 </span>
-              </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDrawerTab('orders')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs transition-all cursor-pointer ${
+                  activeDrawerTab === 'orders'
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300'
+                }`}
+              >
+                <ListOrdered className="w-3.5 h-3.5" />
+                <span>Order Book{ordersLastUpdated ? ` (${orderBook.length})` : ''}</span>
+                {openOrderCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-amber-400 text-slate-900">
+                    {openOrderCount} Open
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDrawerTab('trades')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-xs transition-all cursor-pointer ${
+                  activeDrawerTab === 'trades'
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Trade Book{tradesLastUpdated ? ` (${tradeBook.length})` : ''}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -774,7 +1115,7 @@ export default function PositionDrawer({
             </div>
           </div>
 
-          {positions.length === 0 && filteredBookedPositions.length === 0 ? (
+          {activeDrawerTab === 'positions' && (positions.length === 0 && filteredBookedPositions.length === 0 ? (
             <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
               <AlertCircle className="w-6 h-6 text-slate-300" />
               <span className="font-semibold text-slate-600">No active positions currently open.</span>
@@ -1513,6 +1854,425 @@ export default function PositionDrawer({
                 </tr>
               </tfoot>
             </table>
+            </div>
+          ))}
+
+          {activeDrawerTab === 'orders' && (
+            <div className="space-y-2">
+              {/* Order Book Filter & Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-100/90 rounded-lg border border-slate-200 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-500 font-semibold mr-0.5">Status:</span>
+                  {[
+                    { key: 'ALL', label: `All (${orderStatusCounts.ALL})` },
+                    { key: 'OPEN', label: `Open (${orderStatusCounts.OPEN})` },
+                    { key: 'FILLED', label: `Filled (${orderStatusCounts.FILLED})` },
+                    ...(orderStatusCounts.PARTIALLY_FILLED > 0
+                      ? [{ key: 'PARTIALLY_FILLED', label: `Partial (${orderStatusCounts.PARTIALLY_FILLED})` }]
+                      : []),
+                    { key: 'CANCELLED', label: `Cancelled (${orderStatusCounts.CANCELLED})` },
+                    { key: 'REJECTED', label: `Rejected (${orderStatusCounts.REJECTED})` }
+                  ].map((pill) => (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      onClick={() => setOrderStatusFilter(pill.key)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        orderStatusFilter === pill.key
+                          ? 'bg-slate-900 text-white shadow-2xs'
+                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  ))}
+
+                  <span className="text-slate-300 mx-1">|</span>
+                  <span className="text-slate-500 font-semibold">Side:</span>
+                  {['ALL', 'BUY', 'SELL'].map((side) => (
+                    <button
+                      key={side}
+                      type="button"
+                      onClick={() => setOrderSideFilter(side)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        orderSideFilter === side
+                          ? side === 'BUY'
+                            ? 'bg-emerald-600 text-white'
+                            : side === 'SELL'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-900 text-white'
+                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                    >
+                      {side === 'ALL' ? 'All' : side}
+                    </button>
+                  ))}
+
+                  {isPaperMode && (
+                    <>
+                      <span className="text-slate-300 mx-1">|</span>
+                      {['today', 'all'].map((sc) => (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() => setBookScope(sc)}
+                          className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            bookScope === sc
+                              ? 'bg-amber-600 text-white shadow-2xs'
+                              : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
+                          }`}
+                        >
+                          {sc === 'today' ? 'Today' : 'All Saved'}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={orderSearch}
+                      onChange={(e) => setOrderSearch(e.target.value)}
+                      placeholder="Search symbol / Order ID..."
+                      className="pl-7 pr-6 py-1 text-[11px] font-semibold bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 w-44"
+                    />
+                    {orderSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setOrderSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {!isPaperMode && openOrderCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={cancellingAll}
+                      onClick={handleCancelAllOrders}
+                      className="px-2.5 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 rounded-md shadow-xs transition cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                      title="Cancel all OPEN / PARTIALLY_FILLED orders on XTS"
+                    >
+                      <Ban className="w-3 h-3" />
+                      <span>{cancellingAll ? 'Cancelling...' : `Cancel All Open (${openOrderCount})`}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={ordersLoading}
+                    onClick={() => fetchOrderBook(true)}
+                    className="px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md transition cursor-pointer flex items-center gap-1 disabled:opacity-60"
+                    title="Force refresh Order Book (auto-refreshes every 3s while open)"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ordersLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  {ordersLastUpdated && (
+                    <span className="text-[10px] text-slate-500 font-mono">
+                      3s auto · {ordersLastUpdated}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {filteredSortedOrders.length === 0 ? (
+                <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
+                  <ListOrdered className="w-6 h-6 text-slate-300" />
+                  <span className="font-semibold text-slate-600">
+                    {orderBook.length === 0
+                      ? `No orders found in ${isPaperMode ? 'Paper' : 'Live XTS'} Order Book.`
+                      : 'No orders match the selected filters.'}
+                  </span>
+                </div>
+              ) : (
+                <table className="w-full text-center border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-100/80 text-[11px] uppercase tracking-wider whitespace-nowrap">
+                      <SortableTh label="Time" sortKey="time" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} align="left" />
+                      <SortableTh label="Symbol" sortKey="symbol" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} align="left" />
+                      <SortableTh label="Side" sortKey="side" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <SortableTh label="Qty (Filled/Total)" sortKey="order_qty" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <SortableTh label="Order Price" sortKey="order_price" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <SortableTh label="Avg Price" sortKey="avg_price" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <SortableTh label="Type / Product" sortKey="order_type" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <SortableTh label="Status" sortKey="status" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} />
+                      <th className="py-2 px-2.5 text-left text-slate-600 font-bold">Reason / Info</th>
+                      <th className="py-2 px-2.5 text-center text-slate-600 font-bold">Action</th>
+                      <SortableTh label="Order ID" sortKey="order_id" sortConfig={orderSort} onSort={toggleSort(setOrderSort)} align="right" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSortedOrders.map((ord, idx) => {
+                      const isBuy = ord.side === 'BUY';
+                      const badgeCls = STATUS_BADGE_CLASSES[ord.status] || 'bg-slate-100 text-slate-700 border-slate-200';
+                      const isCancellingThis = cancellingOrderId === ord.order_id;
+                      return (
+                        <tr key={`${ord.order_id || 'ord'}_${idx}`} className="hover:bg-slate-50/90 transition-colors">
+                          <td className="py-2 px-2.5 text-left font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                            <div>{ord.time || '--'}</div>
+                            {ord.date && <div className="text-[9px] text-slate-400">{ord.date}</div>}
+                          </td>
+                          <BookSymbolCell row={ord} />
+                          <td className="py-2 px-2.5 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
+                                isBuy
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200'
+                              }`}
+                            >
+                              {ord.side || '--'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-bold text-slate-800 whitespace-nowrap">
+                            <span>{Number(ord.filled_qty || 0).toLocaleString('en-IN')}</span>
+                            <span className="text-slate-400 font-semibold"> / {Number(ord.order_qty || 0).toLocaleString('en-IN')}</span>
+                            {ord.lots > 0 && (
+                              <span className="text-[10px] text-slate-500 ml-1">({ord.lots}L)</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-semibold text-slate-700 whitespace-nowrap">
+                            ₹{formatCurrency(ord.order_price)}
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                            {ord.avg_price > 0 ? `₹${formatCurrency(ord.avg_price)}` : '--'}
+                          </td>
+                          <td className="py-2 px-2.5 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                            <span>{ord.order_type || 'LIMIT'}</span>
+                            <span className="text-slate-300 mx-1">·</span>
+                            <span className="text-slate-700 font-bold">{ord.product_type || 'NRML'}</span>
+                          </td>
+                          <td className="py-2 px-2.5 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${badgeCls}`}>
+                              {ord.status}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2.5 text-left text-[11px] text-slate-500 max-w-[240px] truncate" title={ord.reason || ''}>
+                            {ord.reason || '--'}
+                          </td>
+                          <td className="py-2 px-2.5 whitespace-nowrap">
+                            {ord.can_cancel && !isPaperMode ? (
+                              <button
+                                type="button"
+                                disabled={isCancellingThis || cancellingAll}
+                                onClick={() => handleCancelOrder(ord.order_id)}
+                                className="px-2.5 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all disabled:opacity-50"
+                                title={`Cancel order #${ord.order_id}`}
+                              >
+                                {isCancellingThis ? '...' : 'Cancel'}
+                              </button>
+                            ) : (
+                              <span className="text-slate-300 text-[11px]">--</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono text-[11px] font-bold text-slate-700 whitespace-nowrap">
+                            {ord.order_id || '--'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {activeDrawerTab === 'trades' && (
+            <div className="space-y-2">
+              {/* Trade Book Filter & Turnover Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-100/90 rounded-lg border border-slate-200 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-500 font-semibold">Side:</span>
+                  {['ALL', 'BUY', 'SELL'].map((side) => (
+                    <button
+                      key={side}
+                      type="button"
+                      onClick={() => setTradeSideFilter(side)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        tradeSideFilter === side
+                          ? side === 'BUY'
+                            ? 'bg-emerald-600 text-white'
+                            : side === 'SELL'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-900 text-white'
+                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                    >
+                      {side === 'ALL' ? `All (${tradeBook.length})` : side}
+                    </button>
+                  ))}
+
+                  <span className="text-slate-300 mx-1">|</span>
+                  <span className="text-slate-500 font-semibold">Index:</span>
+                  {['ALL', 'NIFTY', 'SENSEX'].map((inst) => (
+                    <button
+                      key={inst}
+                      type="button"
+                      onClick={() => setTradeInstFilter(inst)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        tradeInstFilter === inst
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                    >
+                      {inst === 'ALL' ? 'All' : inst}
+                    </button>
+                  ))}
+
+                  {isPaperMode && (
+                    <>
+                      <span className="text-slate-300 mx-1">|</span>
+                      {['today', 'all'].map((sc) => (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() => setBookScope(sc)}
+                          className={`px-2 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            bookScope === sc
+                              ? 'bg-amber-600 text-white shadow-2xs'
+                              : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
+                          }`}
+                        >
+                          {sc === 'today' ? 'Today' : 'All Saved'}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="hidden lg:flex items-center gap-2.5 bg-white px-2.5 py-1 rounded-md border border-slate-200 text-[11px]">
+                    <span className="text-slate-500">
+                      Buy: <b className="text-emerald-700 tabular-nums">₹{formatCurrency(tradeTotals.buyValue)}</b>
+                    </span>
+                    <span className="text-slate-300">|</span>
+                    <span className="text-slate-500">
+                      Sell: <b className="text-rose-700 tabular-nums">₹{formatCurrency(tradeTotals.sellValue)}</b>
+                    </span>
+                    <span className="text-slate-300">|</span>
+                    <span className="text-slate-700 font-bold">
+                      Turnover: <b className="tabular-nums">₹{formatCurrency(tradeTotals.totalValue)}</b>
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={tradeSearch}
+                      onChange={(e) => setTradeSearch(e.target.value)}
+                      placeholder="Search symbol / Trade / Order ID..."
+                      className="pl-7 pr-6 py-1 text-[11px] font-semibold bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 w-48"
+                    />
+                    {tradeSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setTradeSearch('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={tradesLoading}
+                    onClick={() => fetchTradeBook(true)}
+                    className="px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md transition cursor-pointer flex items-center gap-1 disabled:opacity-60"
+                    title="Force refresh Trade Book (auto-refreshes every 3s while open)"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${tradesLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  {tradesLastUpdated && (
+                    <span className="text-[10px] text-slate-500 font-mono">
+                      3s auto · {tradesLastUpdated}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {filteredSortedTrades.length === 0 ? (
+                <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
+                  <FileText className="w-6 h-6 text-slate-300" />
+                  <span className="font-semibold text-slate-600">
+                    {tradeBook.length === 0
+                      ? `No executed trades found in ${isPaperMode ? 'Paper' : 'Live XTS'} Trade Book.`
+                      : 'No trades match the selected filters.'}
+                  </span>
+                </div>
+              ) : (
+                <table className="w-full text-center border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-100/80 text-[11px] uppercase tracking-wider whitespace-nowrap">
+                      <SortableTh label="Trade Time" sortKey="time" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} align="left" />
+                      <SortableTh label="Symbol" sortKey="symbol" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} align="left" />
+                      <SortableTh label="Side" sortKey="side" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Filled Qty" sortKey="filled_qty" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Trade Price" sortKey="trade_price" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Trade Value" sortKey="trade_value" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Product / Segment" sortKey="product_type" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Trade ID" sortKey="trade_id" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} />
+                      <SortableTh label="Order ID" sortKey="order_id" sortConfig={tradeSort} onSort={toggleSort(setTradeSort)} align="right" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSortedTrades.map((trd, idx) => {
+                      const isBuy = trd.side === 'BUY';
+                      return (
+                        <tr key={`${trd.trade_id || trd.order_id || 'trd'}_${idx}`} className="hover:bg-slate-50/90 transition-colors">
+                          <td className="py-2 px-2.5 text-left font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                            <div>{trd.time || '--'}</div>
+                            {trd.date && <div className="text-[9px] text-slate-400">{trd.date}</div>}
+                          </td>
+                          <BookSymbolCell row={trd} />
+                          <td className="py-2 px-2.5 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
+                                isBuy
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200'
+                              }`}
+                            >
+                              {trd.side || '--'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-extrabold text-slate-800 whitespace-nowrap">
+                            <span>{Number(trd.filled_qty || 0).toLocaleString('en-IN')}</span>
+                            {trd.lots > 0 && (
+                              <span className="text-[10px] text-slate-500 ml-1 font-semibold">({trd.lots}L)</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                            ₹{formatCurrency(trd.trade_price)}
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums font-semibold text-slate-700 whitespace-nowrap">
+                            ₹{formatCurrency(trd.trade_value)}
+                          </td>
+                          <td className="py-2 px-2.5 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                            <span className="font-bold text-slate-700">{trd.product_type || 'NRML'}</span>
+                            <span className="text-slate-300 mx-1">·</span>
+                            <span>{trd.exchange_segment || 'NSEFO'}</span>
+                          </td>
+                          <td className="py-2 px-2.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                            {trd.trade_id || '--'}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono text-[11px] font-bold text-slate-700 whitespace-nowrap">
+                            {trd.order_id || '--'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
         </div>

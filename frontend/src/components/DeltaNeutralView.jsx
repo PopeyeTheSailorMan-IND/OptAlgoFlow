@@ -78,6 +78,8 @@ export default function DeltaNeutralView({
         return { cls: 'bg-sky-100 text-sky-800 border-sky-300', label: 'ARMED · 09:16 WAIT' };
       case 'PAUSED':
         return { cls: 'bg-amber-100 text-amber-800 border-amber-300', label: 'PAUSED (OPEN LEGS)' };
+      case 'PROFIT_LOCKED':
+        return { cls: 'bg-emerald-100 text-emerald-800 border-emerald-300', label: '75% PROFIT LOCKED' };
       case 'EOD_SQUARED_OFF':
         return { cls: 'bg-indigo-100 text-indigo-800 border-indigo-300', label: '15:20 EOD EXIT' };
       case 'SQUARED_OFF':
@@ -91,6 +93,11 @@ export default function DeltaNeutralView({
   const diffPct = Number(metrics.delta_diff_pct || 0);
   const progressPct = Math.min(100, Math.max(0, (diffPct / 90) * 100));
   const adjCount = Number(dn.adjustment_count || 0);
+  const premiumFloor = Number(metrics.premium_floor || 0);
+  const floorActive = Boolean(metrics.floor_active);
+  const profitLockTarget = Number(pnl.profit_lock_target || 0);
+  const initialCredit = Number(pnl.initial_credit || 0);
+  const profitLockProgress = Number(pnl.profit_lock_progress_pct || 0);
 
   const handleLotsChange = (nextVal) => {
     const clean = Math.max(1, parseInt(nextVal, 10) || 1);
@@ -489,10 +496,16 @@ export default function DeltaNeutralView({
             <span className="font-semibold">
               Next:{' '}
               <strong className="text-slate-900">
-                {adjCount === 0 ? '#1 AGGRESSIVE (Roll Lower)' : `#${adjCount + 1} CONSERVATIVE (Reset Both)`}
+                {floorActive
+                  ? `FLOOR PAUSED (H < ₹${premiumFloor.toFixed(2)})`
+                  : adjCount === 0
+                    ? '#1 AGGRESSIVE (Roll Lower)'
+                    : `#${adjCount + 1} CONSERVATIVE (1-Strike + Skip Same)`}
               </strong>
             </span>
-            <span className="font-bold text-emerald-700">0s Cooldown</span>
+            <span className="font-bold text-emerald-700">
+              Floor ₹{premiumFloor.toFixed(2)} · 0s CD
+            </span>
           </div>
         </div>
 
@@ -510,11 +523,19 @@ export default function DeltaNeutralView({
             </span>
           </div>
 
-          <div className={`text-2xl font-black font-mono my-1.5 ${pnlColor(pnl.day_net_pnl)}`}>
-            {formatInr(pnl.day_net_pnl)}
+          <div className="flex items-baseline justify-between gap-2 my-1.5">
+            <div className={`text-2xl font-black font-mono ${pnlColor(pnl.day_net_pnl)}`}>
+              {formatInr(pnl.day_net_pnl)}
+            </div>
+            {profitLockTarget > 0 && (
+              <div className="text-right text-[11px] font-mono">
+                <span className="font-bold text-emerald-700">75% Lock: {formatInr(profitLockTarget)}</span>
+                <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-slate-200/70 text-xs">
+          <div className="grid grid-cols-4 gap-2 pt-2.5 border-t border-slate-200/70 text-xs">
             <div>
               <div className="text-[10px] font-bold text-slate-400 uppercase">Realized</div>
               <div className={`font-black font-mono ${pnlColor(pnl.realized_pnl)}`}>
@@ -525,6 +546,12 @@ export default function DeltaNeutralView({
               <div className="text-[10px] font-bold text-slate-400 uppercase">Unrealized</div>
               <div className={`font-black font-mono ${pnlColor(pnl.unrealized_pnl)}`}>
                 {formatInr(pnl.unrealized_pnl)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-bold text-slate-400 uppercase">Init Credit</div>
+              <div className="font-black font-mono text-slate-800">
+                {initialCredit > 0 ? `₹${initialCredit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '--'}
               </div>
             </div>
             <div>
@@ -546,7 +573,7 @@ export default function DeltaNeutralView({
               Active 4-Leg Structure
             </h3>
             <span className="text-[11px] text-slate-500 font-medium">
-              (Short legs roll strictly inside fixed morning hedges · No strike exclusion)
+              (Skip same lower strike · Floor 30% min_p · 75% Profit-Lock · Fixed morning hedges)
             </span>
           </div>
         </div>
@@ -722,21 +749,23 @@ export default function DeltaNeutralView({
                 </ul>
               </div>
               <div>
-                <div className="font-black text-slate-900 mb-1">2. Entry & Fixed Morning Hedges</div>
-                <p>Enters at <strong>09:16:00 IST</strong> (or immediately if started after 09:16; max 1 session/day). Buys outer hedges FIRST (snapped to nearest listed strike, further OTM on tie), then sells highest-LTP OTM CE & PE strikes inside range (closest to Spot on tie). <strong>Morning hedges stay fixed all day.</strong></p>
+                <div className="font-black text-slate-900 mb-1">2. Entry, Fixed Morning Hedges &amp; Initial Credit</div>
+                <p>Enters once per day at <strong>09:16:00 IST</strong> (or immediately if started after 09:16). Buys outer hedges FIRST (snapped to nearest listed strike, further OTM on tie), then sells highest-LTP OTM CE &amp; PE strikes inside range (closest to Spot on tie) and records <code>initial_credit = (Short_CE + Short_PE) × Qty</code>. <strong>Morning hedges stay fixed all day.</strong></p>
               </div>
               <div>
-                <div className="font-black text-slate-900 mb-1">3. ±90% Trigger & Adjustment State Machine (0s Cooldown, No Exclusion)</div>
+                <div className="font-black text-slate-900 mb-1">3. ±90% Trigger, 30% Micro-Floor &amp; Skip Same Lower Strike (0s Cooldown)</div>
                 <ul className="list-disc pl-5 space-y-0.5">
-                  <li><strong>Trigger:</strong> <code>((H − L) / L) × 100 ≥ 90.0%</code> evaluated continuously (0s cooldown).</li>
-                  <li><strong>Adjustment #1 (AGGRESSIVE):</strong> Close lower-LTP short leg, sell fresh OTM strike on that side closest to <code>H</code> (higher premium on tie).</li>
-                  <li><strong>Adjustments #2, #3… (CONSERVATIVE):</strong> Close both short legs → pick new Higher-side OTM strike closest to <code>H × 0.75</code> (<code>new_higher_ltp</code>) → pick new Lower-side OTM strike closest to <code>new_higher_ltp</code> → sell both fresh short legs.</li>
-                  <li>All rolled short strikes stay strictly inside the fixed morning hedges.</li>
+                  <li><strong>Micro-Premium Floor:</strong> <code>floor = 0.30 × min_p</code> (₹3.00 Tue NIFTY, ₹4.50 Mon, ₹6.00 Fri/Thu, ₹9.00 Wed). If <code>H &lt; floor</code>, adjustments pause to avoid micro-churn and let remaining theta decay.</li>
+                  <li><strong>Trigger:</strong> <code>H ≥ floor</code> and <code>((H − L) / L) × 100 ≥ 90.0%</code> evaluated continuously (0s cooldown, no strike exclusion).</li>
+                  <li><strong>Adjustment #1 (AGGRESSIVE):</strong> Close lower-LTP short leg, sell fresh OTM strike on that side closest to <code>H</code> (skip if same strike).</li>
+                  <li><strong>Adjustments #2, #3… (CONSERVATIVE):</strong> Step Higher side literally <strong>1 strike further OTM</strong> (<code>+50/+100</code> CE, <code>−50/−100</code> PE) → match Lower-side OTM strike to that new Higher leg's live LTP (tie-break: higher premium).</li>
+                  <li><strong>Skip Same Lower Strike:</strong> If the matched Lower strike equals the existing Lower strike, keep it open (0 exit/re-entry orders on that side) and only roll the Higher leg.</li>
+                  <li>If the stepped Higher short leg reaches its morning hedge strike, the engine buys a shifted hedge <strong>1 strike further OTM first</strong>, then closes the old hedge &amp; replaced shorts, and sells the new shorts.</li>
                 </ul>
               </div>
               <div>
-                <div className="font-black text-slate-900 mb-1">4. 15:20:00 IST EOD Exit & Pure XTS Live</div>
-                <p>Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
+                <div className="font-black text-slate-900 mb-1">4. 75% Daily Profit-Lock &amp; 15:20:00 IST EOD Exit (Pure XTS Live)</div>
+                <p><strong>75% Profit-Lock:</strong> If <code>day_net_pnl ≥ 0.75 × initial_credit</code> at any time, automatically squares off all legs (Short legs first, then Hedges) and stops for the day. <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
               </div>
             </div>
           </div>
