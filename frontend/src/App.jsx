@@ -7,8 +7,8 @@ import SettingsModal from './components/SettingsModal';
 import RangeFlowView from './components/RangeFlowView';
 import VwapBreakdownView from './components/VwapBreakdownView';
 import GreeksHedgeView from './components/GreeksHedgeView';
-import SupertrendApexView from './components/SupertrendApexView';
 import NiftyMartingaleView from './components/NiftyMartingaleView';
+import DeltaNeutralView from './components/DeltaNeutralView';
 import MtmChartModal from './components/MtmChartModal';
 import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
@@ -154,11 +154,11 @@ export default function App() {
   const [globalTargetPct, setGlobalTargetPct] = useState(100);
   const [globalSlPct, setGlobalSlPct] = useState(100);
   const isAutoBookingRef = useRef(false);
-  const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'apex' | 'greeks'
+  const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'martingale' | 'delta_neutral' | 'greeks'
   const [rangeflowData, setRangeflowData] = useState(null);
   const [vwapData, setVwapData] = useState(null);
-  const [supertrendApexData, setSupertrendApexData] = useState(null);
   const [niftyMartingaleData, setNiftyMartingaleData] = useState(null);
+  const [deltaNeutralData, setDeltaNeutralData] = useState(null);
 
   const wsRef = useRef(null);
   const lastWsMsgAtRef = useRef(Date.now());
@@ -551,18 +551,6 @@ export default function App() {
     }
   };
 
-  const fetchSupertrendApexStatus = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/supertrend-apex/status`);
-      if (res.ok) {
-        const data = await res.json();
-        setSupertrendApexData(data);
-      }
-    } catch (e) {
-      console.warn('Failed to fetch supertrend-apex status:', e);
-    }
-  };
-
   const fetchNiftyMartingaleStatus = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/nifty-martingale/status`);
@@ -572,6 +560,18 @@ export default function App() {
       }
     } catch (e) {
       console.warn('Failed to fetch nifty-martingale status:', e);
+    }
+  };
+
+  const fetchDeltaNeutralStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setDeltaNeutralData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch delta-neutral status:', e);
     }
   };
 
@@ -589,7 +589,6 @@ export default function App() {
   useEffect(() => {
     handleUpdateRangeflowConfig({ is_paper: isPaperMode });
     handleUpdateVwapConfig({ is_paper: isPaperMode });
-    handleUpdateApexConfig({ is_paper: isPaperMode });
     handleUpdateMartingaleConfig({ is_paper: isPaperMode });
     if (!didMountPaperRef.current) {
       didMountPaperRef.current = true;
@@ -643,8 +642,8 @@ export default function App() {
       if (msg.mtm_snapshot) setLatestMtmSnapshot(msg.mtm_snapshot);
       if (msg.rangeflow) setRangeflowData(msg.rangeflow);
       if (msg.sensex_vwap) setVwapData(msg.sensex_vwap);
-      if (msg.supertrend_apex) setSupertrendApexData(msg.supertrend_apex);
       if (msg.nifty_martingale) setNiftyMartingaleData(msg.nifty_martingale);
+      if (msg.delta_neutral) setDeltaNeutralData(msg.delta_neutral);
 
       const globalCfg = isPaperModeRef.current ? msg.global_mtm_paper : msg.global_mtm_live;
       if (globalCfg) {
@@ -1459,77 +1458,6 @@ export default function App() {
     }
   };
 
-  // SUPERTREND APEX SHIELD HANDLERS
-  const handleUpdateApexConfig = async (config) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/supertrend-apex/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config)
-      });
-      const data = await res.json();
-      if (data.success && data.data) {
-        setSupertrendApexData(data.data);
-      }
-    } catch (e) {
-      console.error('Error updating apex config:', e);
-    }
-  };
-
-  const handleApexSimulationAction = async (action, params = {}) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/supertrend-apex/simulation-action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, params })
-      });
-      const data = await res.json();
-      if (data.success && data.data) {
-        setSupertrendApexData(data.data);
-        showToast('Action Executed', `Simulated: ${action}`, 'info');
-      }
-    } catch (e) {
-      console.error('Error in apex simulation action:', e);
-      showToast('Error', e.message, 'error');
-    }
-  };
-
-  const handleExitApexTrade = async () => {
-    triggerOrderHud('EXIT TRADE', `APEX SHIELD Position`, 0, 0, 'amber', 'Exiting Position');
-    try {
-      const res = await fetch(`${API_BASE}/api/supertrend-apex/exit`, {
-        method: 'POST'
-      });
-      const data = await res.json();
-      if (data.success && data.data) {
-        setSupertrendApexData(data.data);
-        showToast('Trade Closed', 'Active Apex Shield trade squared off at market.', 'info');
-        fetchPositions();
-      }
-    } catch (e) {
-      console.error('Error exiting apex trade:', e);
-      showToast('Error', e.message, 'error');
-    }
-  };
-
-  const handleStopAndSquareOffApex = async () => {
-    triggerOrderHud('SQUARE OFF', 'APEX SHIELD Automation', 0, 0, 'rose', 'Stopped & Squared Off');
-    try {
-      const res = await fetch(`${API_BASE}/api/supertrend-apex/stop-and-square-off`, {
-        method: 'POST'
-      });
-      const data = await res.json();
-      if (data.success && data.data) {
-        setSupertrendApexData(data.data);
-        showToast('Strategy Stopped', 'Apex Shield paused and all open positions squared off.', 'warning');
-        fetchPositions();
-      }
-    } catch (e) {
-      console.error('Error stopping apex strategy:', e);
-      showToast('Error', e.message, 'error');
-    }
-  };
-
   // NIFTY MARTINGALE BUY HANDLERS
   const handleUpdateMartingaleConfig = async (config) => {
     try {
@@ -1629,6 +1557,75 @@ export default function App() {
     } catch (err) {
       console.error('Failed to stop Martingale:', err);
       showToast('Error', 'Failed to stop Martingale strategy.', 'error');
+    }
+  };
+
+  // DELTA NEUTRAL STRANGLE HANDLERS (Pure XTS Live)
+  const handleUpdateDeltaNeutralConfig = async (config) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      });
+      const data = await res.json();
+      if (data.success && data.data) {
+        setDeltaNeutralData(data.data);
+      }
+    } catch (err) {
+      console.error('Failed to update Delta Neutral config:', err);
+      showToast('Config Error', 'Could not update Delta Neutral settings.', 'error');
+    }
+  };
+
+  const handleStartDeltaNeutral = async (params = {}) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params)
+      });
+      const data = await res.json();
+      if (data.data) setDeltaNeutralData(data.data);
+      if (data.success) {
+        showToast('Delta Neutral Started', data.message || 'Automation armed (Pure XTS Live).', 'success');
+        fetchPositions();
+      } else {
+        showToast('Start Blocked', data.message || 'Could not start Delta Neutral automation.', 'error');
+      }
+    } catch (err) {
+      console.error('Failed to start Delta Neutral:', err);
+      showToast('Start Error', err.message, 'error');
+    }
+  };
+
+  const handleStopDeltaNeutral = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/stop`, { method: 'POST' });
+      const data = await res.json();
+      if (data.data) setDeltaNeutralData(data.data);
+      showToast('Automation Stopped', data.message || 'Delta Neutral automation paused.', 'info');
+    } catch (err) {
+      console.error('Failed to stop Delta Neutral:', err);
+      showToast('Stop Error', err.message, 'error');
+    }
+  };
+
+  const handleSquareOffDeltaNeutral = async () => {
+    triggerOrderHud('SQUARE OFF', 'Delta Neutral Strangle', 0, 0, 'rose', 'Closing Shorts & Hedges');
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/square-off`, { method: 'POST' });
+      const data = await res.json();
+      if (data.data) setDeltaNeutralData(data.data);
+      if (data.success) {
+        showToast('Squared Off', data.message || 'All Delta Neutral legs squared off via XTS.', 'success');
+      } else {
+        showToast('Square Off Alert', data.message || 'Square off encountered an error.', 'error');
+      }
+      fetchPositions();
+    } catch (err) {
+      console.error('Failed to square off Delta Neutral:', err);
+      showToast('Square Off Error', err.message, 'error');
     }
   };
 
@@ -1816,31 +1813,6 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  setActiveTab('apex');
-                  const targetInst = supertrendApexData?.instrument || (new Date().getDay() === 3 || new Date().getDay() === 4 ? 'SENSEX' : 'NIFTY');
-                  if (activeInstrument !== targetInst) {
-                    handleInstrumentChange(targetInst);
-                  }
-                }}
-                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
-                  activeTab === 'apex'
-                    ? 'bg-gradient-to-r from-sky-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-sky-300'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5 text-sky-300 fill-current" />
-                <span>Supertrend Apex Shield</span>
-                {supertrendApexData?.is_active && (
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
-                )}
-                {supertrendApexData?.active_position && (
-                  <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
-                    1 POS
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => {
                   setActiveTab('martingale');
                   if (activeInstrument !== 'NIFTY') {
                     handleInstrumentChange('NIFTY');
@@ -1860,6 +1832,32 @@ export default function App() {
                 {((niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)) > 0 && (
                   <span className="bg-amber-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
                     {(niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)} LEGS
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  setActiveTab('delta_neutral');
+                  fetchDeltaNeutralStatus();
+                  const targetInst = deltaNeutralData?.active_instrument || deltaNeutralData?.schedule?.instrument;
+                  if (targetInst && activeInstrument !== targetInst) {
+                    handleInstrumentChange(targetInst);
+                  }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'delta_neutral'
+                    ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-xs font-black ring-1 ring-indigo-300'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5 text-indigo-300" />
+                <span>Delta Neutral Strangle</span>
+                {deltaNeutralData?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {deltaNeutralData?.state === 'IN_TRADE' && (
+                  <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    4 LEGS
                   </span>
                 )}
               </button>
@@ -1925,27 +1923,6 @@ export default function App() {
                   <span className="text-slate-500 font-medium ml-1">Trades:</span>
                   <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-300">
                     {vwapData?.day_trades || 0} / {vwapData?.max_daily_trades || 4}
-                  </span>
-                </div>
-              )}
-
-              {activeTab === 'apex' && (
-                <div className="hidden md:flex items-center gap-2 text-xs">
-                  <span className="text-slate-500 font-medium">Supertrend:</span>
-                  <span className={`font-mono font-bold px-2 py-0.5 rounded border ${
-                    supertrendApexData?.supertrend?.trend === 1
-                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                      : 'bg-rose-100 text-rose-800 border-rose-300'
-                  }`}>
-                    {supertrendApexData?.supertrend?.label || 'BULLISH (GREEN)'}
-                  </span>
-                  <span className="text-slate-500 font-medium">Defense:</span>
-                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300">
-                    +50% SL | -₹7.5k Circuit
-                  </span>
-                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
-                    <Shield className="w-3 h-3 text-emerald-600" />
-                    15S ATM Hedge: BUY FIRST
                   </span>
                 </div>
               )}
@@ -2054,18 +2031,6 @@ export default function App() {
               showToast={showToast}
             />
           </div>
-        ) : activeTab === 'apex' ? (
-          <div className="font-scope font-scope-strategy">
-            <SupertrendApexView
-              apexData={supertrendApexData}
-              isPaperMode={isPaperMode}
-              onUpdateConfig={handleUpdateApexConfig}
-              onSimulationAction={handleApexSimulationAction}
-              onExitTrade={handleExitApexTrade}
-              onStopAndSquareOff={handleStopAndSquareOffApex}
-              showToast={showToast}
-            />
-          </div>
         ) : activeTab === 'martingale' ? (
           <div className="font-scope font-scope-strategy">
             <NiftyMartingaleView
@@ -2078,6 +2043,17 @@ export default function App() {
               onSimulationAction={handleMartingaleSimulationAction}
               onExitLeg={handleExitMartingaleLeg}
               onStopAndSquareOff={handleStopAndSquareOffMartingale}
+              showToast={showToast}
+            />
+          </div>
+        ) : activeTab === 'delta_neutral' ? (
+          <div className="font-scope font-scope-strategy">
+            <DeltaNeutralView
+              deltaNeutralData={deltaNeutralData}
+              onStartAutomation={handleStartDeltaNeutral}
+              onStopAutomation={handleStopDeltaNeutral}
+              onSquareOffAll={handleSquareOffDeltaNeutral}
+              onUpdateConfig={handleUpdateDeltaNeutralConfig}
               showToast={showToast}
             />
           </div>

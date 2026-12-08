@@ -228,12 +228,12 @@ export default function GreeksHedgeView({
       if (!isIndex) return false;
 
       // Filter: Permanently locked to Manual & Straddle positions only
-      // Exclude all positions taken from automated strategy tabs (RangeFlow, Sensex VWAP, Supertrend Apex, Martingale)
+      // Exclude all positions taken from automated strategy tabs (RangeFlow, Sensex VWAP, Delta Neutral, Martingale)
       const stratTag = String(p.strategy_tag || '').toUpperCase();
       const isAutomatedStrategy =
         stratTag.includes('RANGEFLOW') ||
         stratTag.includes('VWAP') ||
-        stratTag.includes('APEX') ||
+        stratTag.includes('DELTA_NEUTRAL') ||
         stratTag.includes('MARTINGALE');
       if (isAutomatedStrategy) return false;
 

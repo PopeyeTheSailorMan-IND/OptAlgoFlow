@@ -39,8 +39,8 @@ from fyers_ws_manager import fyers_ws_manager
 from telegram_notifier import telegram_notifier
 from rangeflow_engine import rangeflow_engine
 from sensex_vwap_engine import sensex_vwap_engine
-from supertrend_apex_engine import supertrend_apex_engine
 from nifty_martingale_engine import nifty_martingale_engine
+from delta_neutral_engine import delta_neutral_engine
 from mtm_recorder import mtm_recorder
 from fastapi.responses import HTMLResponse
 
@@ -82,7 +82,6 @@ async def _complete_fyers_connection(access_token: str):
             await asyncio.gather(
                 asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                 asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
-                asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
                 asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
                 return_exceptions=True,
             )
@@ -234,7 +233,6 @@ async def _init_fyers_connection():
                 await asyncio.gather(
                     asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                     asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
-                    asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
                     asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
                     return_exceptions=True,
                 )
@@ -371,7 +369,6 @@ async def background_tick_stream():
                         strategy_sync_task = asyncio.create_task(asyncio.gather(
                             asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                             asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
-                            asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper),
                             asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
                             return_exceptions=True,
                         ))
@@ -398,18 +395,6 @@ async def background_tick_stream():
                         last_err_log_at = now
                         print(f"[Stream] SensexVWAP tick error: {e}")
             
-            # Feed Spot into Supertrend Apex Shield Engine
-            try:
-                apex_inst = supertrend_apex_engine.instrument
-                apex_spot = option_chain_engine.spot_prices.get(apex_inst)
-                if apex_spot:
-                    apex_chain = option_chain_engine.chain_cache.get(apex_inst, {})
-                    await supertrend_apex_engine.on_market_tick(apex_spot, apex_chain)
-            except Exception as e:
-                if (now - last_err_log_at) >= 5.0:
-                    last_err_log_at = now
-                    print(f"[Stream] SupertrendApex tick error: {e}")
-            
             # Feed Spot & Chain into NIFTY Martingale Ladder Engine
             try:
                 nifty_spot = option_chain_engine.spot_prices.get("NIFTY")
@@ -420,6 +405,14 @@ async def background_tick_stream():
                 if (now - last_err_log_at) >= 5.0:
                     last_err_log_at = now
                     print(f"[Stream] NiftyMartingale tick error: {e}")
+
+            # Feed Live Market Tick into Delta Neutral Strangle Engine
+            try:
+                await delta_neutral_engine.on_market_tick(fyers_client_wrapper=fyers_client_wrapper)
+            except Exception as e:
+                if (now - last_err_log_at) >= 5.0:
+                    last_err_log_at = now
+                    print(f"[Stream] DeltaNeutral tick error: {e}")
             
             # Build current price map for position updates (active chain + extra OTM position/hedge ticks)
             price_map = dict(option_chain_engine.extra_symbol_ltps)
@@ -538,7 +531,6 @@ async def background_tick_stream():
                     last_strategy_payload_at = now
                 rf_active = bool(rangeflow_engine.is_active or rangeflow_engine.active_trade or rangeflow_engine.is_simulation)
                 vwap_active = bool(sensex_vwap_engine.is_active or any(sensex_vwap_engine.positions.values()) or sensex_vwap_engine.is_simulation)
-                apex_active = bool(supertrend_apex_engine.is_active or supertrend_apex_engine.active_position or supertrend_apex_engine.is_simulation)
                 mart_active = bool(
                     nifty_martingale_engine.is_active
                     or nifty_martingale_engine.is_simulation
@@ -587,10 +579,9 @@ async def background_tick_stream():
                     payload_dict["rangeflow"] = rangeflow_engine.get_status()
                 if include_strategy_full or vwap_active:
                     payload_dict["sensex_vwap"] = sensex_vwap_engine.get_status()
-                if include_strategy_full or apex_active:
-                    payload_dict["supertrend_apex"] = supertrend_apex_engine.get_status()
                 # Always stream NIFTY Martingale rates live so strike picker & LTP cards update tick-by-tick even in Standby
                 payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
+                payload_dict["delta_neutral"] = delta_neutral_engine.get_status()
 
                 payload = json.dumps(payload_dict)
                 _latest_ws_payload = payload
@@ -1104,57 +1095,6 @@ async def execute_backtest(payload: Dict[str, Any]):
     return result
 
 # =============================================================
-# SUPERTREND APEX SHIELD STRATEGY REST ENDPOINTS
-# =============================================================
-
-@app.get("/api/supertrend-apex/status")
-async def get_supertrend_apex_status():
-    """Returns current Supertrend Apex Shield status, telemetry and metrics."""
-    if fyers_client_wrapper.is_connected and not supertrend_apex_engine.candles_3m:
-        await asyncio.to_thread(supertrend_apex_engine.sync_with_fyers, fyers_client_wrapper)
-    return supertrend_apex_engine.get_status()
-
-@app.post("/api/supertrend-apex/config")
-async def update_supertrend_apex_config(payload: Dict[str, Any]):
-    """Updates Supertrend Apex Shield configuration."""
-    updated = supertrend_apex_engine.update_config(payload)
-    return {"success": True, "data": updated}
-
-@app.post("/api/supertrend-apex/simulation-action")
-async def trigger_supertrend_apex_simulation_action(payload: Dict[str, Any]):
-    """Triggers interactive simulation actions for Supertrend Apex Shield."""
-    action = payload.get("action", "")
-    params = payload.get("params", {})
-    result = await supertrend_apex_engine.trigger_simulation_action(action, **params)
-    return {"success": True, "data": result}
-
-@app.post("/api/supertrend-apex/exit")
-async def exit_supertrend_apex_trade():
-    """Manually exits active position."""
-    if supertrend_apex_engine.active_position:
-        pos = supertrend_apex_engine.active_position
-        await supertrend_apex_engine._close_active_position(pos["current_ltp"], "MANUAL_EXIT")
-    return {"success": True, "data": supertrend_apex_engine.get_status()}
-
-@app.post("/api/supertrend-apex/stop-and-square-off")
-async def stop_and_square_off_supertrend_apex():
-    """Stops automation and squares off any open position."""
-    supertrend_apex_engine.is_active = False
-    if supertrend_apex_engine.active_position:
-        pos = supertrend_apex_engine.active_position
-        await supertrend_apex_engine._close_active_position(pos["current_ltp"], "STOP_AND_SQUARE_OFF")
-    supertrend_apex_engine.state = "IDLE"
-    supertrend_apex_engine.last_status_message = "Strategy stopped and all open positions squared off."
-    supertrend_apex_engine._save_persisted_state()
-    return {"success": True, "data": supertrend_apex_engine.get_status()}
-
-@app.post("/api/supertrend-apex/reset")
-async def reset_supertrend_apex():
-    """Resets day session state."""
-    result = await supertrend_apex_engine.trigger_simulation_action("reset_day")
-    return {"success": True, "data": result}
-
-# =============================================================
 # NIFTY MARTINGALE BUY REST ENDPOINTS
 # =============================================================
 
@@ -1213,6 +1153,46 @@ async def reset_nifty_martingale():
     """Resets day session state."""
     result = await nifty_martingale_engine.trigger_simulation_action("reset_session")
     return {"success": True, "data": result}
+
+# =============================================================
+# DELTA NEUTRAL STRANGLE STRATEGY ENDPOINTS (Pure XTS Live)
+# =============================================================
+
+@app.get("/api/delta-neutral/status")
+async def get_delta_neutral_status():
+    """Returns current Delta Neutral Strangle status, schedule, active legs, trigger metrics & P&L."""
+    return delta_neutral_engine.get_status()
+
+@app.post("/api/delta-neutral/config")
+async def update_delta_neutral_config(payload: Dict[str, Any]):
+    """Updates Delta Neutral Strangle config (lots, tomorrow_is_holiday, custom_holidays)."""
+    updated = delta_neutral_engine.update_config(payload)
+    return {"success": True, "data": updated}
+
+@app.post("/api/delta-neutral/start")
+async def start_delta_neutral_automation(payload: Dict[str, Any] = None):
+    """Starts Delta Neutral Strangle automation (waits for 09:16 IST or enters immediately if >= 09:16)."""
+    body = payload or {}
+    lots = body.get("lots")
+    tomorrow_is_holiday = body.get("tomorrow_is_holiday")
+    result = await delta_neutral_engine.start_automation(
+        lots=lots,
+        tomorrow_is_holiday=tomorrow_is_holiday,
+        fyers_client_wrapper=fyers_client_wrapper,
+    )
+    if fyers_ws_manager.is_running:
+        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    return result
+
+@app.post("/api/delta-neutral/stop")
+async def stop_delta_neutral_automation():
+    """Stops Delta Neutral Strangle automation without closing open positions."""
+    return delta_neutral_engine.stop_automation()
+
+@app.post("/api/delta-neutral/square-off")
+async def square_off_delta_neutral():
+    """Immediately squares off all active Delta Neutral Strangle legs (Short legs first, then Fixed Hedges)."""
+    return await delta_neutral_engine.square_off_all(reason="MANUAL_SQUARE_OFF", disable_automation=True)
 
 @app.on_event("shutdown")
 async def shutdown_event():

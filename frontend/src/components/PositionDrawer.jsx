@@ -248,7 +248,7 @@ export default function PositionDrawer({
   const rangeflowCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'RANGEFLOW').length;
   const straddleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRADDLE').length;
   const vwapCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'VWAP').length;
-  const apexCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'APEX').length;
+  const deltaNeutralCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'DELTA_NEUTRAL').length;
   const martingaleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'MARTINGALE').length;
   const manualCount = positions.filter((p) => !(p.strategy_tag) || (p.strategy_tag || '').toUpperCase() === 'MANUAL').length;
 
@@ -837,17 +837,17 @@ export default function PositionDrawer({
                       VWAP ({vwapCount})
                     </button>
                   )}
-                  {apexCount > 0 && (
+                  {deltaNeutralCount > 0 && (
                     <button
                       type="button"
-                      onClick={() => setSelectedStrategy('APEX')}
+                      onClick={() => setSelectedStrategy('DELTA_NEUTRAL')}
                       className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'APEX'
-                          ? 'bg-sky-600 text-white shadow-2xs'
-                          : 'bg-white text-sky-800 hover:bg-sky-50 border border-sky-300'
+                        selectedStrategy === 'DELTA_NEUTRAL'
+                          ? 'bg-violet-600 text-white shadow-2xs'
+                          : 'bg-white text-violet-800 hover:bg-violet-50 border border-violet-300'
                       }`}
                     >
-                      Apex ({apexCount})
+                      Delta Neutral ({deltaNeutralCount})
                     </button>
                   )}
                   {martingaleCount > 0 && (

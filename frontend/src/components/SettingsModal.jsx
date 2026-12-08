@@ -392,7 +392,7 @@ export default function SettingsModal({
                     iconBgClass="bg-purple-50 text-purple-700 border-purple-200"
                     title="Strategy Engines, Greeks & Payoff"
                     badge="Suggested"
-                    description="RangeFlow, 10m VWAP, Supertrend Apex, NIFTY Martingale, Greeks & Hedge, and Payoff Analyzer."
+                    description="RangeFlow, 10m VWAP, NIFTY Martingale, Delta Neutral, Greeks & Hedge, and Payoff Analyzer."
                     value={fontSettings.strategyScale}
                     min={85}
                     max={140}

@@ -156,6 +156,12 @@ class FyersWebSocketManager:
                 pos_symbols.add(fs)
         except Exception:
             pass
+        try:
+            from delta_neutral_engine import delta_neutral_engine
+            for fs in delta_neutral_engine.get_locked_fyers_symbols():
+                pos_symbols.add(fs)
+        except Exception:
+            pass
         return list(pos_symbols)
 
     def _collect_desired_symbols(self) -> List[str]:

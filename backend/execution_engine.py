@@ -437,10 +437,11 @@ class ExecutionEngine:
             if req.tag:
                 u_tag = req.tag.upper()
                 if "RANGEFLOW" in u_tag: strategy_name = "RANGEFLOW"
+                elif "DELTA_NEUTRAL" in u_tag: strategy_name = "DELTA_NEUTRAL"
                 elif "STRADDLE" in u_tag: strategy_name = "STRADDLE"
                 else: strategy_name = u_tag
                 
-            MAX_STRATEGY_LOTS = {"RANGEFLOW": 10, "STRADDLE": 500, "MARTINGALE": 500, "APEX": 500, "MANUAL": 500}
+            MAX_STRATEGY_LOTS = {"RANGEFLOW": 10, "DELTA_NEUTRAL": 500, "STRADDLE": 500, "MARTINGALE": 500, "MANUAL": 500}
             lot_cap = MAX_STRATEGY_LOTS.get(strategy_name, 500)
             if req.lots > lot_cap:
                 err_msg = f"Pre-Trade Risk Violation: {strategy_name} lots ({req.lots}) exceeds allocated limit ({lot_cap} lots)."
@@ -854,7 +855,6 @@ class ExecutionEngine:
             elif "STRADDLE" in u_tag: norm_tag = "STRADDLE"
             elif "MARTINGALE" in u_tag: norm_tag = "MARTINGALE"
             elif "VWAP" in u_tag: norm_tag = "VWAP"
-            elif "APEX" in u_tag: norm_tag = "APEX"
             elif "MANUAL" in u_tag: norm_tag = "MANUAL"
             else: norm_tag = u_tag
         
@@ -1191,13 +1191,6 @@ class ExecutionEngine:
         except Exception:
             pass
         try:
-            from supertrend_apex_engine import supertrend_apex_engine
-            ap = getattr(supertrend_apex_engine, "active_position", None)
-            if ap and ap.get("symbol") == symbol:
-                return "APEX"
-        except Exception:
-            pass
-        try:
             from nifty_martingale_engine import nifty_martingale_engine
             for leg in (getattr(nifty_martingale_engine, "ce_leg", None), getattr(nifty_martingale_engine, "pe_leg", None)):
                 if leg and leg.get("state") == "IN_TRADE":
@@ -1210,10 +1203,20 @@ class ExecutionEngine:
                         return "MARTINGALE"
         except Exception:
             pass
+        try:
+            from delta_neutral_engine import delta_neutral_engine
+            for leg_key in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
+                leg = delta_neutral_engine.legs.get(leg_key)
+                if leg and leg.get("symbol") == symbol:
+                    return "DELTA_NEUTRAL"
+        except Exception:
+            pass
         if hasattr(self, "order_logs"):
             for log in self.order_logs[:150]:
                 if log.get("symbol") == symbol:
                     ltag = (log.get("tag") or "").upper()
+                    if "DELTA_NEUTRAL" in ltag:
+                        return "DELTA_NEUTRAL"
                     if "STRADDLE" in ltag:
                         return "STRADDLE"
                     if "RANGEFLOW" in ltag:
@@ -1222,8 +1225,6 @@ class ExecutionEngine:
                         return "MARTINGALE"
                     if "VWAP" in ltag:
                         return "VWAP"
-                    if "APEX" in ltag:
-                        return "APEX"
         return strat_tag
 
     def get_booked_positions(self, is_paper: bool = True) -> List[Dict[str, Any]]:
