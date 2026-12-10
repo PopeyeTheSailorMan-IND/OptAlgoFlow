@@ -3,6 +3,7 @@ import math
 import random
 import threading
 import time
+from collections import deque
 from datetime import datetime, date, time as dt_time, timezone, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -14,11 +15,11 @@ BASE_DIR = Path(__file__).resolve().parent
 IST = timezone(timedelta(hours=5, minutes=30))
 
 def is_market_open() -> bool:
-    """Checks if Indian market (NSE/BSE) is currently open: Mon-Fri 09:15 to 15:30 IST."""
+    """Checks if Indian market (NSE/BSE) live feed window is open: Mon-Fri 09:00 (pre-open) to 15:45 IST."""
     now = datetime.now(IST)
     if now.weekday() >= 5:  # Saturday or Sunday
         return False
-    return dt_time(9, 15) <= now.time() <= dt_time(15, 30)
+    return dt_time(9, 0) <= now.time() <= dt_time(15, 45)
 
 class OptionChainEngine:
     def __init__(self):
@@ -55,6 +56,8 @@ class OptionChainEngine:
         self.extra_position_lookup: Dict[Tuple[str, int, str], str] = {}
         self._last_ws_tick_at: Dict[str, float] = {}
         self._last_ws_spot_at: Dict[str, float] = {}
+        self._straddle_history: Dict[Tuple[str, int], deque] = {}
+        self._straddle_window_sec: float = 180.0  # 3-minute rolling lookback window
         self._tick_seq: int = 0
         self._tick_loop = None
         self._tick_event = None
@@ -152,7 +155,12 @@ class OptionChainEngine:
                     strike = int(strike_str)
                     row_data["is_atm"] = (strike == atm)
                     row = StrikeRow(**row_data)
+                    row.straddle_3m_change_pts = 0.0
+                    row.straddle_3m_change_pct = 0.0
+                    row.straddle_3m_ref_ltp = row.straddle_ltp
+                    row.straddle_3m_window_sec = 0
                     self.chain_cache[inst][strike] = row
+                    self._record_straddle_3m_sample(inst, row)
                     self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                     self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
 
@@ -161,6 +169,54 @@ class OptionChainEngine:
         except Exception as e:
             print(f"[OptionChainEngine] ⚠️ Error loading saved market state: {e}")
             return False
+
+    def _record_straddle_3m_sample(self, instrument: str, row: StrikeRow, now_ts: Optional[float] = None, record: bool = True) -> None:
+        """
+        Records straddle_ltp samples per (instrument, strike) and computes rolling 3-minute change.
+        Keeps one anchor sample at or just before (now - 180s) so memory stays bounded (~180 pts/strike).
+        """
+        ltp = float(row.straddle_ltp or 0.0)
+        if ltp <= 0:
+            row.straddle_3m_change_pts = 0.0
+            row.straddle_3m_change_pct = 0.0
+            row.straddle_3m_ref_ltp = 0.0
+            row.straddle_3m_window_sec = 0
+            return
+
+        now = float(now_ts if now_ts is not None else time.time())
+        key = (instrument.upper(), int(row.strike))
+        dq = self._straddle_history.get(key)
+        if dq is None:
+            dq = deque()
+            self._straddle_history[key] = dq
+
+        if record:
+            if not dq or (now - dq[-1][0]) >= 1.0:
+                dq.append((now, ltp))
+            else:
+                # Update latest sub-second tick price in place
+                dq[-1] = (dq[-1][0], ltp)
+
+        if not dq:
+            row.straddle_3m_change_pts = 0.0
+            row.straddle_3m_change_pct = 0.0
+            row.straddle_3m_ref_ltp = ltp
+            row.straddle_3m_window_sec = 0
+            return
+
+        cutoff = now - self._straddle_window_sec
+        while len(dq) >= 2 and dq[1][0] <= cutoff:
+            dq.popleft()
+
+        ref_ts, ref_ltp = dq[0]
+        diff_pts = round(ltp - ref_ltp, 2)
+        diff_pct = round((diff_pts / ref_ltp) * 100.0, 2) if ref_ltp > 0 else 0.0
+        win_sec = int(max(0, round(now - ref_ts)))
+
+        row.straddle_3m_change_pts = diff_pts
+        row.straddle_3m_change_pct = diff_pct
+        row.straddle_3m_ref_ltp = round(ref_ltp, 2)
+        row.straddle_3m_window_sec = win_sec
 
     def set_tick_notifier(self, loop, event) -> None:
         """Registers an asyncio Event notified thread-safely whenever new ticks arrive."""
@@ -477,6 +533,7 @@ class OptionChainEngine:
                             straddle_decay_pts=decay_pts,
                             straddle_decay_pct=decay_pct
                         )
+                        self._record_straddle_3m_sample(inst, row)
                         new_chain[strike] = row
                         new_symbol_map[ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                         new_symbol_map[pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
@@ -563,6 +620,7 @@ class OptionChainEngine:
                     straddle_decay_pts=decay_pts,
                     straddle_decay_pct=decay_pct
                 )
+                self._record_straddle_3m_sample(inst, row)
                 self.chain_cache[inst][strike] = row
                 self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                 self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
@@ -590,11 +648,13 @@ class OptionChainEngine:
             min_strike = atm - (strike_range * step)
             max_strike = atm + (strike_range * step)
 
+            now_ts = time.time()
             result = []
             for strike in sorted(self.chain_cache[inst].keys()):
                 if min_strike <= strike <= max_strike:
                     row = self.chain_cache[inst][strike]
                     row.is_atm = (strike == atm)
+                    self._record_straddle_3m_sample(inst, row, now_ts=now_ts, record=False)
                     result.append(row)
             return result
 
@@ -633,15 +693,22 @@ class OptionChainEngine:
                     candidates,
                     key=lambda r: (round(float(r.ce_ltp) + float(r.pe_ltp), 2), abs(r.strike - spot))
                 )
+                self._record_straddle_3m_sample(inst, best_row, record=False)
                 lowest_atm_strike = best_row.strike
                 lowest_atm_straddle_ltp = round(float(best_row.ce_ltp) + float(best_row.pe_ltp), 2)
                 lowest_atm_ce_ltp = round(float(best_row.ce_ltp), 2)
                 lowest_atm_pe_ltp = round(float(best_row.pe_ltp), 2)
+                lowest_atm_3m_pts = round(float(best_row.straddle_3m_change_pts or 0.0), 2)
+                lowest_atm_3m_pct = round(float(best_row.straddle_3m_change_pct or 0.0), 2)
+                lowest_atm_3m_win = int(best_row.straddle_3m_window_sec or 0)
             else:
                 lowest_atm_strike = atm
                 lowest_atm_straddle_ltp = atm_straddle_ltp
                 lowest_atm_ce_ltp = atm_ce_ltp
                 lowest_atm_pe_ltp = atm_pe_ltp
+                lowest_atm_3m_pts = 0.0
+                lowest_atm_3m_pct = 0.0
+                lowest_atm_3m_win = 0
 
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
         pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
@@ -665,6 +732,9 @@ class OptionChainEngine:
             lowest_atm_straddle_ltp=lowest_atm_straddle_ltp,
             lowest_atm_ce_ltp=lowest_atm_ce_ltp,
             lowest_atm_pe_ltp=lowest_atm_pe_ltp,
+            lowest_atm_straddle_3m_change_pts=lowest_atm_3m_pts,
+            lowest_atm_straddle_3m_change_pct=lowest_atm_3m_pct,
+            lowest_atm_straddle_3m_window_sec=lowest_atm_3m_win,
             expiry=expiry,
             available_expiries=["Current Weekly", "Next Weekly", "Monthly"],
             is_market_closed=is_closed,
@@ -743,6 +813,7 @@ class OptionChainEngine:
                 row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
                 if row.straddle_prev_close > 0:
                     row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+                self._record_straddle_3m_sample(inst, row, now_ts=now)
                 self._tick_seq += 1
                 updated = True
 
@@ -807,6 +878,7 @@ class OptionChainEngine:
             row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
             if row.straddle_prev_close > 0:
                 row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+            self._record_straddle_3m_sample(inst, row)
 
     def simulate_tick_drift(self, instrument: str, fyers_connected: bool = False):
         """
@@ -844,6 +916,7 @@ class OptionChainEngine:
                 row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
                 if row.straddle_prev_close > 0:
                     row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+                self._record_straddle_3m_sample(inst, row)
 
     def get_hedge_strike(self, instrument: str, strike: int, action: str, offset_strikes: int = 5) -> Tuple[int, int]:
         """

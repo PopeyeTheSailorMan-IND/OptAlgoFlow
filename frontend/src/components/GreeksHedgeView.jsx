@@ -124,13 +124,13 @@ function getUpcomingExpiry(instrument) {
   const currentDay = d.getDay();
   let daysToAdd = (targetDay - currentDay + 7) % 7;
   if (daysToAdd === 0) {
-    if (d.getHours() > 15 || (d.getHours() === 15 && d.getMinutes() >= 30)) {
+    if (d.getHours() > 15 || (d.getHours() === 15 && d.getMinutes() >= 45)) {
       daysToAdd = 7;
     }
   }
   const exp = new Date(d);
   exp.setDate(d.getDate() + daysToAdd);
-  exp.setHours(15, 30, 0, 0);
+  exp.setHours(15, 45, 0, 0);
   return exp;
 }
 
@@ -154,7 +154,7 @@ function extractExpiryFromPositions(positions, instrument) {
         let yr = parseInt(m1[3], 10);
         if (yr < 100) yr += 2000;
         if (monthMap[monStr] !== undefined) {
-          const exp = new Date(yr, monthMap[monStr], day, 15, 30, 0, 0);
+          const exp = new Date(yr, monthMap[monStr], day, 15, 45, 0, 0);
           if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
         }
       }
@@ -164,7 +164,7 @@ function extractExpiryFromPositions(positions, instrument) {
         const monCode = m2[2];
         const day = parseInt(m2[3], 10);
         if (fyersMonthMap[monCode] !== undefined) {
-          const exp = new Date(yr, fyersMonthMap[monCode], day, 15, 30, 0, 0);
+          const exp = new Date(yr, fyersMonthMap[monCode], day, 15, 45, 0, 0);
           if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
         }
       }
@@ -277,7 +277,9 @@ export default function GreeksHedgeView({
         const expDate = extractExpiryFromPositions([p], instrument);
         const now = new Date();
         const msRemaining = expDate.getTime() - now.getTime();
-        const dte = Math.max(0, Math.ceil(msRemaining / (1000 * 60 * 60 * 24)));
+        const expMidnight = new Date(expDate.getFullYear(), expDate.getMonth(), expDate.getDate());
+        const nowMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const dte = Math.max(0, Math.round((expMidnight.getTime() - nowMidnight.getTime()) / (1000 * 60 * 60 * 24)));
         const timeToExpiryYears = Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
 
         const baseIv = getImpliedVol(ltp, spot, strike, timeToExpiryYears, r, optType);
@@ -295,6 +297,8 @@ export default function GreeksHedgeView({
 
         const projectedLtp = greeks.price;
         const projectedPnl = (projectedLtp - avgPrice) * signedQty;
+        // Net Value: LTP * Open Qty (Positive for Short, Negative for Long)
+        const netValue = -signedQty * ltp;
 
         const lotSize = isSensex ? 20 : 65;
         const lots = Number(p.lots) || Math.round(absQty / lotSize);
@@ -316,6 +320,7 @@ export default function GreeksHedgeView({
           ltp,
           livePnl,
           projectedPnl,
+          netValue,
           dte,
           iv: baseIv * 100,
           unitPerShareDelta: greeks.delta,
@@ -338,11 +343,11 @@ export default function GreeksHedgeView({
 
   // Aggregate Greeks (including lot counts & per-instrument breakdown)
   const aggregates = useMemo(() => {
-    let callTheta = 0, callVega = 0, callGamma = 0, callUnitDelta = 0, callCashDelta = 0;
+    let callNetValue = 0, callTheta = 0, callVega = 0, callGamma = 0, callUnitDelta = 0, callCashDelta = 0;
     let callShortQty = 0, callLongQty = 0, callNetQty = 0, callPnl = 0;
     let callShortLots = 0, callLongLots = 0, callNetLots = 0;
 
-    let putTheta = 0, putVega = 0, putGamma = 0, putUnitDelta = 0, putCashDelta = 0;
+    let putNetValue = 0, putTheta = 0, putVega = 0, putGamma = 0, putUnitDelta = 0, putCashDelta = 0;
     let putShortQty = 0, putLongQty = 0, putNetQty = 0, putPnl = 0;
     let putShortLots = 0, putLongLots = 0, putNetLots = 0;
 
@@ -358,6 +363,7 @@ export default function GreeksHedgeView({
       netLots: 0,
       unitDelta: 0,
       cashDelta: 0,
+      netValue: 0,
       theta: 0,
       vega: 0,
       gamma: 0,
@@ -376,6 +382,7 @@ export default function GreeksHedgeView({
       bucket.netLots += (leg.signedLots || 0);
       bucket.unitDelta += (leg.unitDelta || 0);
       bucket.cashDelta += (leg.cashDelta || 0);
+      bucket.netValue += (leg.netValue || 0);
       bucket.theta += (leg.thetaVal || 0);
       bucket.vega += (leg.vegaVal || 0);
       bucket.gamma += (leg.gammaVal || 0);
@@ -389,6 +396,7 @@ export default function GreeksHedgeView({
       }
 
       if (leg.optType === 'CE') {
+        callNetValue += (leg.netValue || 0);
         callTheta += (leg.thetaVal || 0);
         callVega += (leg.vegaVal || 0);
         callGamma += (leg.gammaVal || 0);
@@ -405,6 +413,7 @@ export default function GreeksHedgeView({
           callLongLots += (leg.lots || 0);
         }
       } else {
+        putNetValue += (leg.netValue || 0);
         putTheta += (leg.thetaVal || 0);
         putVega += (leg.vegaVal || 0);
         putGamma += (leg.gammaVal || 0);
@@ -423,6 +432,7 @@ export default function GreeksHedgeView({
       }
     }
 
+    const totalNetValue = callNetValue + putNetValue;
     const totalTheta = callTheta + putTheta;
     const totalVega = callVega + putVega;
     const totalGamma = callGamma + putGamma;
@@ -439,6 +449,7 @@ export default function GreeksHedgeView({
     return {
       byInstrument,
       call: {
+        netValue: callNetValue,
         theta: callTheta,
         vega: callVega,
         gamma: callGamma,
@@ -453,6 +464,7 @@ export default function GreeksHedgeView({
         pnl: callPnl
       },
       put: {
+        netValue: putNetValue,
         theta: putTheta,
         vega: putVega,
         gamma: putGamma,
@@ -467,6 +479,7 @@ export default function GreeksHedgeView({
         pnl: putPnl
       },
       total: {
+        netValue: totalNetValue,
         theta: totalTheta,
         vega: totalVega,
         gamma: totalGamma,
@@ -947,7 +960,7 @@ export default function GreeksHedgeView({
             </h2>
           </div>
           <span className="text-[10px] text-slate-400 font-mono">
-            Theta • Vega • Gamma • Quantities • Unit Delta • Rupee Cash Delta
+            Net Value • Theta • Vega • Gamma • Quantities • Unit Delta • Rupee Cash Delta
           </span>
         </div>
 
@@ -956,6 +969,7 @@ export default function GreeksHedgeView({
             <thead>
               <tr className="bg-slate-950 text-slate-400 text-[11px] font-bold border-b border-slate-800">
                 <th className="py-2.5 px-4">Class</th>
+                <th className="py-2.5 px-3 text-right">Net Value</th>
                 <th className="py-2.5 px-3 text-right">Theta (₹/Day)</th>
                 <th className="py-2.5 px-3 text-right">Vega (₹/1% IV)</th>
                 <th className="py-2.5 px-3 text-right">Gamma</th>
@@ -972,6 +986,11 @@ export default function GreeksHedgeView({
                 <td className="py-2 px-4 font-black text-indigo-400 flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
                   <span>C (Calls)</span>
+                </td>
+                <td className={`py-2 px-3 text-right font-bold ${
+                  aggregates.call.netValue >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}>
+                  {aggregates.call.netValue >= 0 ? '+' : '-'}₹{formatCurrency(aggregates.call.netValue, 0)}
                 </td>
                 <td className={`py-2 px-3 text-right font-bold ${
                   aggregates.call.theta >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -1027,6 +1046,11 @@ export default function GreeksHedgeView({
                   <span>P (Puts)</span>
                 </td>
                 <td className={`py-2 px-3 text-right font-bold ${
+                  aggregates.put.netValue >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}>
+                  {aggregates.put.netValue >= 0 ? '+' : '-'}₹{formatCurrency(aggregates.put.netValue, 0)}
+                </td>
+                <td className={`py-2 px-3 text-right font-bold ${
                   aggregates.put.theta >= 0 ? 'text-emerald-400' : 'text-rose-400'
                 }`}>
                   {aggregates.put.theta >= 0 ? '+' : '-'}₹{formatCurrency(aggregates.put.theta, 0)}
@@ -1078,6 +1102,11 @@ export default function GreeksHedgeView({
                 <td className="py-2.5 px-4 flex items-center gap-1.5 text-white">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-emerald-400/30"></span>
                   <span>T (Total Combined)</span>
+                </td>
+                <td className={`py-2.5 px-3 text-right ${
+                  aggregates.total.netValue >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}>
+                  {aggregates.total.netValue >= 0 ? '+' : '-'}₹{formatCurrency(aggregates.total.netValue, 0)}
                 </td>
                 <td className={`py-2.5 px-3 text-right ${
                   aggregates.total.theta >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -1359,7 +1388,8 @@ export default function GreeksHedgeView({
 
       {/* 7. FOOTER LEGEND */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-900/60 border border-slate-800/60 rounded-xl text-[10px] text-slate-400 font-mono">
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 flex-wrap">
+          <span><strong className="text-emerald-300">Net Value:</strong> LTP × Open Qty (+Short / -Long)</span>
           <span><strong className="text-sky-300">Unit Delta (D.Val):</strong> Δ × Net Qty</span>
           <span><strong className="text-sky-300">Rupee Cash Delta:</strong> Δ × Net Qty × Spot</span>
           <span><strong className="text-purple-300">Vega Value (V.Val):</strong> Vega × Net Qty (₹ / 1% IV)</span>

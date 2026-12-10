@@ -248,6 +248,7 @@ class FeedDiagnosticsMonitor:
                 feed_mode = self.connection_status
 
             last_tick_iso = epoch_to_ist_str(self.last_tick_time) if self.last_tick_time > 0 else ""
+            last_rest_iso = epoch_to_ist_str(self.last_rest_sync_time) if self.last_rest_sync_time > 0 else ""
 
             return {
                 "status": "STALLED" if is_stalled else self.connection_status,
@@ -259,6 +260,8 @@ class FeedDiagnosticsMonitor:
                 "current_tps": self._get_current_tps_unlocked(now),
                 "last_tick_iso": last_tick_iso,
                 "last_tick_epoch": round(self.last_tick_time, 3) if self.last_tick_time > 0 else None,
+                "last_rest_sync_iso": last_rest_iso,
+                "last_rest_sync_epoch": round(self.last_rest_sync_time, 3) if self.last_rest_sync_time > 0 else None,
                 "seconds_since_last_tick": elapsed_since_tick,
                 "last_rest_sync_seconds_ago": elapsed_since_rest,
                 "seconds_since_last_update": effective_age,

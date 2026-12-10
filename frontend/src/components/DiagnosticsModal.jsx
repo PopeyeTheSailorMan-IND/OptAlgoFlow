@@ -83,12 +83,12 @@ export default function DiagnosticsModal({
     verdictColor = 'bg-rose-50 border-rose-300 text-rose-900';
     VerdictIcon = XCircle;
     verdictTitle = 'ACTION NEEDED — FYERS TOKEN EXPIRED OR MISSING';
-    verdictSub = 'Click "Connect FYERS" in the header before 9:15 AM to generate today\'s token.';
+    verdictSub = 'Click "Connect FYERS" in the header before 9:00 AM to generate today\'s token.';
   } else if (!marketOpen) {
     verdictColor = 'bg-slate-50 border-slate-300 text-slate-800';
     VerdictIcon = Clock;
-    verdictTitle = 'PRE-MARKET / MARKET CLOSED — READY FOR 09:15 AM';
-    verdictSub = `Token valid (${token.ttl_hours}h left). Live ticks will stream automatically from 09:15 to 15:30 IST.`;
+    verdictTitle = 'PRE-MARKET / MARKET CLOSED — READY FOR 09:00 AM';
+    verdictSub = `Token valid (${token.ttl_hours}h left). Live ticks will stream automatically from 09:00 to 15:45 IST.`;
   } else if (isStalled || !feed.is_connected) {
     verdictColor = 'bg-rose-50 border-rose-300 text-rose-900';
     VerdictIcon = AlertTriangle;
@@ -115,7 +115,7 @@ export default function DiagnosticsModal({
             </div>
             <div>
               <h2 className="text-base font-black text-slate-900">Pre-Market & Live Feed Diagnostics</h2>
-              <p className="text-[11px] text-slate-500">Auto-refreshes every 2s — check health before 9:15 AM or anytime live</p>
+              <p className="text-[11px] text-slate-500">Auto-refreshes every 2s — check health before 9:00 AM or anytime live</p>
             </div>
           </div>
 

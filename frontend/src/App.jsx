@@ -616,8 +616,12 @@ export default function App() {
         if (fh.xts_connected !== undefined) setXtsConnected(fh.xts_connected);
       }
 
-      if (typeof fh?.last_tick_epoch === 'number' && fh.last_tick_epoch > 0) {
-        setLastTickTime(new Date(fh.last_tick_epoch * 1000));
+      const wsEpoch = typeof fh?.last_tick_epoch === 'number' ? fh.last_tick_epoch : 0;
+      const restEpoch = typeof fh?.last_rest_sync_epoch === 'number' ? fh.last_rest_sync_epoch : 0;
+      if (fh?.feed_mode === 'REST_SYNC' && restEpoch > wsEpoch) {
+        setLastTickTime(new Date(restEpoch * 1000));
+      } else if (wsEpoch > 0) {
+        setLastTickTime(new Date(wsEpoch * 1000));
       } else {
         const isMarketClosed = (msg.nifty?.is_market_closed && msg.sensex?.is_market_closed) || fh?.feed_mode === 'MARKET_CLOSED';
         const updateAge = typeof fh?.seconds_since_last_update === 'number'
@@ -2050,6 +2054,7 @@ export default function App() {
           <div className="font-scope font-scope-strategy">
             <DeltaNeutralView
               deltaNeutralData={deltaNeutralData}
+              apiBase={API_BASE}
               onStartAutomation={handleStartDeltaNeutral}
               onStopAutomation={handleStopDeltaNeutral}
               onSquareOffAll={handleSquareOffDeltaNeutral}

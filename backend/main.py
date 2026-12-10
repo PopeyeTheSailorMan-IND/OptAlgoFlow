@@ -42,7 +42,7 @@ from sensex_vwap_engine import sensex_vwap_engine
 from nifty_martingale_engine import nifty_martingale_engine
 from delta_neutral_engine import delta_neutral_engine
 from mtm_recorder import mtm_recorder
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 
 app = FastAPI(title="OptAlgoFlow API", version="1.0.0")
 
@@ -567,6 +567,7 @@ async def background_tick_stream():
                         "total_ticks_received": feed_health.get("total_ticks_received"),
                         "last_tick_iso": feed_health.get("last_tick_iso"),
                         "last_tick_epoch": feed_health.get("last_tick_epoch"),
+                        "last_rest_sync_epoch": feed_health.get("last_rest_sync_epoch"),
                         "seconds_since_last_tick": feed_health.get("seconds_since_last_tick"),
                         "last_rest_sync_seconds_ago": feed_health.get("last_rest_sync_seconds_ago"),
                         "seconds_since_last_update": feed_health.get("seconds_since_last_update"),
@@ -1218,6 +1219,46 @@ async def stop_delta_neutral_automation():
 async def square_off_delta_neutral():
     """Immediately squares off all active Delta Neutral Strangle legs (Short legs first, then Fixed Hedges)."""
     return await delta_neutral_engine.square_off_all(reason="MANUAL_SQUARE_OFF", disable_automation=True)
+
+@app.get("/api/delta-neutral/calendar")
+async def get_delta_neutral_calendar():
+    """Returns saved daily P&L calendar entries and lifetime strategy totals for Delta Neutral."""
+    return {"success": True, **delta_neutral_engine.get_calendar_data()}
+
+@app.post("/api/delta-neutral/calendar/save")
+async def save_delta_neutral_calendar(payload: Dict[str, Any] = None):
+    """Saves today's (or specified date's) Delta Neutral P&L & expenses into persistent calendar and syncs CSV."""
+    res = delta_neutral_engine.save_day_to_calendar(payload or {})
+    return {**res, "status": delta_neutral_engine.get_status()}
+
+@app.delete("/api/delta-neutral/calendar/{date_str}")
+async def delete_delta_neutral_calendar_entry(date_str: str):
+    """Deletes a specific date entry from the Delta Neutral P&L calendar."""
+    res = delta_neutral_engine.delete_calendar_entry(date_str)
+    return {**res, "status": delta_neutral_engine.get_status()}
+
+@app.get("/api/delta-neutral/trade-logs")
+async def get_delta_neutral_trade_logs(date: Optional[str] = Query(default=None)):
+    """Returns historical + today's Delta Neutral trade logs with expense breakdown & summary."""
+    return {"success": True, **delta_neutral_engine.get_historical_trade_logs(date_filter=date)}
+
+@app.post("/api/delta-neutral/trade-logs/save-csv")
+async def save_delta_neutral_trade_logs_csv():
+    """Explicitly syncs today's Delta Neutral trade logs to persistent CSV on disk."""
+    return delta_neutral_engine.save_trade_logs_csv()
+
+@app.get("/api/delta-neutral/trade-logs/csv")
+async def download_delta_neutral_trade_logs_csv(
+    scope: str = Query(default="all"),
+    date: Optional[str] = Query(default=None),
+):
+    """Downloads Delta Neutral historical or single-day trade logs as a properly formatted CSV file."""
+    csv_text, filename = delta_neutral_engine.export_trade_logs_csv_text(scope=scope, date_str=date)
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 @app.on_event("shutdown")
 async def shutdown_event():

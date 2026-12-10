@@ -85,7 +85,7 @@ function getCurrentMarketTime() {
   const m = d.getMinutes();
   const mins = h * 60 + m;
   if (mins < 9 * 60 + 15) return '09:15';
-  if (mins > 15 * 60 + 30) return '15:30';
+  if (mins > 15 * 60 + 45) return '15:45';
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
@@ -269,7 +269,7 @@ export default function PayoffAnalyzer({
   const nowTimeToExpiryYears = useMemo(() => {
     const now = new Date();
     const exp = new Date(expiryDate);
-    exp.setHours(15, 30, 0, 0);
+    exp.setHours(15, 45, 0, 0);
     const msRemaining = exp.getTime() - now.getTime();
     if (msRemaining <= 0) return 0.00005;
     return Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
@@ -277,15 +277,17 @@ export default function PayoffAnalyzer({
 
   // Target Date & Time remaining time to expiry
   const { timeToExpiryYears, targetDte } = useMemo(() => {
-    const [th, tm] = (targetTime || '15:30').split(':').map(Number);
+    const [th, tm] = (targetTime || '15:45').split(':').map(Number);
     const [ty, tmo, td] = (targetDate || toIsoDate(new Date())).split('-').map(Number);
-    const targetDateTime = new Date(ty, tmo - 1, td, th || 15, tm || 30, 0, 0);
+    const targetDateTime = new Date(ty, tmo - 1, td, Number.isFinite(th) ? th : 15, Number.isFinite(tm) ? tm : 45, 0, 0);
 
     const exp = new Date(expiryDate);
-    exp.setHours(15, 30, 0, 0);
+    exp.setHours(15, 45, 0, 0);
 
     const msRemaining = exp.getTime() - targetDateTime.getTime();
-    const dte = Math.max(0, Math.ceil(msRemaining / (1000 * 60 * 60 * 24)));
+    const expMidnight = new Date(exp.getFullYear(), exp.getMonth(), exp.getDate());
+    const tgtMidnight = new Date(targetDateTime.getFullYear(), targetDateTime.getMonth(), targetDateTime.getDate());
+    const dte = Math.max(0, Math.round((expMidnight.getTime() - tgtMidnight.getTime()) / (1000 * 60 * 60 * 24)));
     const tYears = msRemaining <= 0 ? 0.00005 : Math.max(0.00005, msRemaining / (1000 * 60 * 60 * 24 * 365));
 
     return { timeToExpiryYears: tYears, targetDte: dte };
@@ -624,6 +626,11 @@ export default function PayoffAnalyzer({
     const isTargetMoved = Math.abs(activeTargetSpot - spotPrice) >= 0.5;
     const fmtSpot = (v) => Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 });
     const fmtBe = (v) => Math.round(v).toLocaleString('en-IN');
+    const fmtBePct = (v) => {
+      if (!v || !spotPrice) return '';
+      const pct = ((v - spotPrice) / spotPrice) * 100;
+      return ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+    };
 
     if (inRange(spotPrice)) {
       const label = `SPOT ₹${fmtSpot(spotPrice)}`;
@@ -662,12 +669,12 @@ export default function PayoffAnalyzer({
     }
 
     if (inRange(analytics.lowerBreakeven)) {
-      const label = `LOWER BE ₹${fmtBe(analytics.lowerBreakeven)}`;
+      const label = `LOWER BE ₹${fmtBe(analytics.lowerBreakeven)}${fmtBePct(analytics.lowerBreakeven)}`;
       list.push({
         key: 'lbe',
         x: scaleX(analytics.lowerBreakeven),
         label,
-        pillW: Math.max(140, Math.ceil(label.length * 9.2) + 24),
+        pillW: Math.max(150, Math.ceil(label.length * 8.6) + 24),
         stroke: '#0891b2',
         fill: '#ecfeff',
         textFill: '#0e7490',
@@ -680,12 +687,12 @@ export default function PayoffAnalyzer({
     }
 
     if (inRange(analytics.upperBreakeven)) {
-      const label = `HIGHER BE ₹${fmtBe(analytics.upperBreakeven)}`;
+      const label = `HIGHER BE ₹${fmtBe(analytics.upperBreakeven)}${fmtBePct(analytics.upperBreakeven)}`;
       list.push({
         key: 'ube',
         x: scaleX(analytics.upperBreakeven),
         label,
-        pillW: Math.max(144, Math.ceil(label.length * 9.2) + 24),
+        pillW: Math.max(154, Math.ceil(label.length * 8.6) + 24),
         stroke: '#9333ea',
         fill: '#faf5ff',
         textFill: '#7e22ce',
@@ -1071,11 +1078,15 @@ export default function PayoffAnalyzer({
             <span className="text-sm font-black text-cyan-700 tabular-nums">
               {analytics.lowerBreakeven ? `₹${formatCurrency(analytics.lowerBreakeven)}` : 'None'}
             </span>
-            {analytics.lowerBreakeven && (
-              <span className="block text-[10px] text-slate-500 tabular-nums">
-                -{Math.abs(spotPrice - analytics.lowerBreakeven).toFixed(1)} pts ({(((analytics.lowerBreakeven - spotPrice) / spotPrice) * 100).toFixed(2)}%)
-              </span>
-            )}
+            {analytics.lowerBreakeven && spotPrice > 0 && (() => {
+              const diff = analytics.lowerBreakeven - spotPrice;
+              const pct = (diff / spotPrice) * 100;
+              return (
+                <span className="block text-[10px] text-slate-500 tabular-nums">
+                  {diff >= 0 ? '+' : '-'}{Math.abs(diff).toFixed(1)} pts ({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)
+                </span>
+              );
+            })()}
           </div>
         </div>
 
@@ -1089,11 +1100,15 @@ export default function PayoffAnalyzer({
             <span className="text-sm font-black text-purple-700 tabular-nums">
               {analytics.upperBreakeven ? `₹${formatCurrency(analytics.upperBreakeven)}` : 'None'}
             </span>
-            {analytics.upperBreakeven && (
-              <span className="block text-[10px] text-slate-500 tabular-nums">
-                +{Math.abs(analytics.upperBreakeven - spotPrice).toFixed(1)} pts (+{(((analytics.upperBreakeven - spotPrice) / spotPrice) * 100).toFixed(2)}%)
-              </span>
-            )}
+            {analytics.upperBreakeven && spotPrice > 0 && (() => {
+              const diff = analytics.upperBreakeven - spotPrice;
+              const pct = (diff / spotPrice) * 100;
+              return (
+                <span className="block text-[10px] text-slate-500 tabular-nums">
+                  {diff >= 0 ? '+' : '-'}{Math.abs(diff).toFixed(1)} pts ({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)
+                </span>
+              );
+            })()}
           </div>
         </div>
 
@@ -1236,11 +1251,19 @@ export default function PayoffAnalyzer({
                   {analytics.lowerBreakeven && (
                     <span className="px-2.5 py-1 rounded-md bg-cyan-50 text-cyan-800 border border-cyan-300 font-extrabold">
                       Lower BE: ₹{formatCurrency(analytics.lowerBreakeven, 0)}
+                      {spotPrice > 0 && (() => {
+                        const pct = ((analytics.lowerBreakeven - spotPrice) / spotPrice) * 100;
+                        return ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+                      })()}
                     </span>
                   )}
                   {analytics.upperBreakeven && (
                     <span className="px-2.5 py-1 rounded-md bg-purple-50 text-purple-800 border border-purple-300 font-extrabold">
                       Higher BE: ₹{formatCurrency(analytics.upperBreakeven, 0)}
+                      {spotPrice > 0 && (() => {
+                        const pct = ((analytics.upperBreakeven - spotPrice) / spotPrice) * 100;
+                        return ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+                      })()}
                     </span>
                   )}
                   <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-50 border border-slate-200">
@@ -1657,14 +1680,14 @@ export default function PayoffAnalyzer({
                     <input
                       type="time"
                       min="09:15"
-                      max="15:30"
+                      max="15:45"
                       value={targetTime}
                       onChange={(e) => setTargetTime(e.target.value)}
                       className="w-full py-1 px-2 font-bold text-xs text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-1 focus:ring-indigo-500 cursor-pointer"
                     />
                   </div>
                   <div className="flex items-center gap-1">
-                    {['09:15', '11:30', '13:30', '15:30'].map((preset) => (
+                    {['09:15', '11:30', '13:30', '15:45'].map((preset) => (
                       <button
                         key={preset}
                         type="button"
@@ -1835,7 +1858,7 @@ export default function PayoffAnalyzer({
                             )}
                             {r.isBE && (
                               <span className="px-1.5 py-0.5 text-[8px] font-extrabold bg-purple-600 text-white rounded">
-                                BREAKEVEN
+                                BREAKEVEN ({r.changePct >= 0 ? '+' : ''}{r.changePct.toFixed(2)}%)
                               </span>
                             )}
                           </div>

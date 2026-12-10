@@ -933,6 +933,10 @@ class SensexVwapBreakdownEngine:
             if getattr(row, "pe_volume", 0) > 0:
                 live_cum_vol["PE"] = int(row.pe_volume)
 
+        # Do not form 09:15-09:24 intraday candles from 09:00-09:14 pre-open quotes
+        if now_time < "09:15:00" and not self.is_simulation:
+            return
+
         # 3. Update continuous 10-minute resampled candles and check position stops
         b_idx, time_str, close_time_str = self._get_bucket_info(now_dt)
 

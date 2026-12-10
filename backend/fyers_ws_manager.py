@@ -1,13 +1,43 @@
+import ast
+import re
 import time
 import asyncio
 import threading
-from typing import Optional, List, Dict, Any
+from datetime import datetime, date, timezone, timedelta
+from typing import Optional, List, Dict, Any, Set
 
 from fyers_apiv3.FyersWebsocket import data_ws
 from fyers_auth import auth_manager
 import fyers_http  # noqa: F401 - installs SSL-resilient & token-cached requests patch for fyers.in
 from feed_monitor import feed_monitor
 from option_chain_engine import option_chain_engine
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+_WEEKLY_SYM_RE = re.compile(r'^(?:NSE:|BSE:)?(?:NIFTY|SENSEX)(\d{2})([1-9OND])(\d{2})\d+(?:CE|PE)$')
+_FYERS_MON_MAP = {
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+    "7": 7, "8": 8, "9": 9, "O": 10, "N": 11, "D": 12,
+}
+
+
+def _is_expired_fyers_symbol(symbol: str, today_ist: Optional[date] = None) -> bool:
+    """Returns True when a FYERS weekly option symbol carries an expiry date strictly before today."""
+    if not symbol:
+        return False
+    m = _WEEKLY_SYM_RE.match(symbol.strip().upper())
+    if not m:
+        return False
+    try:
+        yr = 2000 + int(m.group(1))
+        mon = _FYERS_MON_MAP.get(m.group(2))
+        day = int(m.group(3))
+        if not mon:
+            return False
+        exp_date = date(yr, mon, day)
+        ref_today = today_ist or datetime.now(_IST).date()
+        return exp_date < ref_today
+    except ValueError:
+        return False
 
 
 class FyersWebSocketManager:
@@ -28,7 +58,10 @@ class FyersWebSocketManager:
         self._reconnecting: bool = False
         self._last_reconnect_at: float = 0.0
         self._last_quiet_sync_at: float = 0.0
+        self._connecting_since: float = 0.0
         self._conn_seq: int = 0
+        self._invalid_symbols: Set[str] = set()
+        self._invalid_symbols_date: str = ""
 
     @staticmethod
     def _close_socket_nonblocking(ws_obj: Any, wait_seconds: float = 0.8) -> None:
@@ -71,6 +104,7 @@ class FyersWebSocketManager:
         if old_ws:
             self._close_socket_nonblocking(old_ws)
 
+        self._connecting_since = time.time()
         feed_monitor.record_connection_status("CONNECTING", {"token_prefix": self.access_token[:15] + "...", "conn_id": conn_id})
         try:
             # Reset FyersDataSocket singleton so an old closing instance never clobbers this socket
@@ -164,13 +198,37 @@ class FyersWebSocketManager:
             pass
         return list(pos_symbols)
 
+    def _get_invalid_symbols_today(self) -> Set[str]:
+        today_str = datetime.now(_IST).strftime("%Y-%m-%d")
+        if self._invalid_symbols_date != today_str:
+            self._invalid_symbols.clear()
+            self._invalid_symbols_date = today_str
+        return self._invalid_symbols
+
+    def _record_invalid_symbols(self, symbols: List[str]) -> None:
+        if not symbols:
+            return
+        invalid_set = self._get_invalid_symbols_today()
+        added = [s for s in symbols if isinstance(s, str) and s not in invalid_set]
+        if not added:
+            return
+        invalid_set.update(added)
+        with self._subscribe_lock:
+            self.subscribed_symbols = [s for s in self.subscribed_symbols if s not in invalid_set]
+        print(f"[FYERS WS] Excluded {len(added)} invalid/expired symbol(s) from future WS subscriptions: {added}")
+
     def _collect_desired_symbols(self) -> List[str]:
-        """Collects spot indices + active ATM +- range (default +-10) + all open live/paper position symbols."""
+        """Collects spot indices + active ATM +- range (default +-10) + all open valid live/paper position symbols."""
         symbols = set(option_chain_engine.get_ws_priority_symbols())
         if not symbols:
             symbols = {"NSE:NIFTY50-INDEX", "BSE:SENSEX-INDEX"}
         symbols.update(self._collect_position_fyers_symbols())
-        return list(symbols)
+        invalid_set = self._get_invalid_symbols_today()
+        today_ist = datetime.now(_IST).date()
+        return [
+            s for s in symbols
+            if s not in invalid_set and not _is_expired_fyers_symbol(s, today_ist=today_ist)
+        ]
 
     def subscribe_active_symbols(self, conn_id: Optional[int] = None):
         """Subscribes priority symbols on FYERS channel 11."""
@@ -250,6 +308,16 @@ class FyersWebSocketManager:
         """Callback for WebSocket errors."""
         if conn_id is not None and conn_id != self._conn_seq:
             return
+        msg_dict = message if isinstance(message, dict) else None
+        if msg_dict is None and isinstance(message, str) and "invalid_symbols" in message:
+            try:
+                parsed = ast.literal_eval(message)
+                if isinstance(parsed, dict):
+                    msg_dict = parsed
+            except Exception:
+                msg_dict = None
+        if msg_dict and isinstance(msg_dict.get("invalid_symbols"), list):
+            self._record_invalid_symbols(msg_dict["invalid_symbols"])
         err_str = str(message)
         feed_monitor.record_error(f"FYERS WS Error: {err_str}")
         print(f"[FYERS WS ERROR] {err_str}")
@@ -295,10 +363,21 @@ class FyersWebSocketManager:
 
         threading.Thread(target=_do_reconnect, daemon=True).start()
 
+    def _trigger_rest_sync_if_due(self, now: float, min_interval: float = 2.0) -> None:
+        """Triggers non-blocking REST option-chain fallback sync at most once per min_interval."""
+        if (now - self._last_quiet_sync_at) < min_interval:
+            return
+        from fyers_client import fyers_client_wrapper
+        if fyers_client_wrapper.is_connected and (self._rest_sync_task is None or self._rest_sync_task.done()):
+            self._last_quiet_sync_at = now
+            self._rest_sync_task = asyncio.create_task(
+                asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
+            )
+
     async def run_watchdog_loop(self):
         """
-        Asynchronous Watchdog checking feed health every 2 seconds during market hours.
-        Keeps prices live via REST fallback during quiet periods and only recycles socket on >20s full stall.
+        Asynchronous Watchdog checking feed health every 1.5 seconds during market hours.
+        Keeps prices live via REST fallback during quiet/disconnected periods and auto-recovers dropped sockets.
         """
         while True:
             try:
@@ -308,9 +387,23 @@ class FyersWebSocketManager:
 
                 report = feed_monitor.get_health_report(market_open=True)
                 tick_age = report.get("seconds_since_last_tick")
+                conn_status = report.get("status")
+                now = time.time()
 
-                # Full stall (>20s no WS tick during market hours): single-owner reconnect + REST sync
-                if report.get("is_stalled"):
+                # 1. Disconnected / Error (or stuck CONNECTING > 25s) during market hours:
+                #    keep REST sync alive AND auto-recover the WebSocket without being shadowed by tick_age.
+                stuck_connecting = conn_status == "CONNECTING" and self._connecting_since > 0 and (now - self._connecting_since) > 25.0
+                if (not report.get("is_connected") and conn_status != "CONNECTING") or stuck_connecting:
+                    self._trigger_rest_sync_if_due(now)
+                    token = auth_manager.access_token or auth_manager.load_cached_token()
+                    if token and not self._reconnecting:
+                        if (now - feed_monitor.last_disconnect_time) > 6.0 and (now - self._last_reconnect_at) > 8.0:
+                            self._last_reconnect_at = now
+                            feed_monitor.record_event("WATCHDOG_AUTO_START", {"reason": f"Status {conn_status} during market hours"})
+                            await asyncio.to_thread(self.start, token, stuck_connecting)
+
+                # 2. Full stall (>20s no WS tick while connected during market hours): single-owner reconnect + REST sync
+                elif report.get("is_stalled"):
                     if not self._reconnecting:
                         elapsed = tick_age or 0
                         feed_monitor.record_stall_event(
@@ -318,34 +411,11 @@ class FyersWebSocketManager:
                             action_taken="Auto-reconnect triggered (>20s stall) & REST sync fallback",
                         )
                         self.trigger_reconnect()
+                    self._trigger_rest_sync_if_due(now)
 
-                    now = time.time()
-                    if (now - self._last_quiet_sync_at) >= 2.0:
-                        from fyers_client import fyers_client_wrapper
-                        if fyers_client_wrapper.is_connected and (self._rest_sync_task is None or self._rest_sync_task.done()):
-                            self._last_quiet_sync_at = now
-                            self._rest_sync_task = asyncio.create_task(
-                                asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
-                            )
-
-                # Quiet feed (>2.5s no WS tick, <=20s): fast REST sync WITHOUT tearing down socket
+                # 3. Quiet feed (>2.5s no WS tick, <=20s while connected): fast REST sync WITHOUT tearing down socket
                 elif report.get("is_quiet") or (tick_age is not None and tick_age > 2.5):
-                    now = time.time()
-                    if (now - self._last_quiet_sync_at) >= 2.0:
-                        from fyers_client import fyers_client_wrapper
-                        if fyers_client_wrapper.is_connected and (self._rest_sync_task is None or self._rest_sync_task.done()):
-                            self._last_quiet_sync_at = now
-                            self._rest_sync_task = asyncio.create_task(
-                                asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
-                            )
-
-                # Disconnected with valid token during market hours: auto-start non-blockingly
-                elif report.get("status") == "DISCONNECTED" and auth_manager.access_token and not self._reconnecting:
-                    now = time.time()
-                    if (now - feed_monitor.last_disconnect_time) > 6.0 and (now - self._last_reconnect_at) > 8.0:
-                        self._last_reconnect_at = now
-                        feed_monitor.record_event("WATCHDOG_AUTO_START", {"reason": "Disconnected during market hours"})
-                        await asyncio.to_thread(self.start)
+                    self._trigger_rest_sync_if_due(now)
 
             except Exception as e:
                 feed_monitor.record_error(f"Exception in watchdog loop: {str(e)}")

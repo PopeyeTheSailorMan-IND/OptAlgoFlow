@@ -1,5 +1,8 @@
 import asyncio
+import csv
+import io
 import json
+import math
 import time
 from datetime import datetime, date, timezone, timedelta
 from typing import Dict, List, Optional, Any, Tuple
@@ -40,6 +43,32 @@ WEEKDAY_RULES: Dict[int, Dict[str, Any]] = {
     3: {"day": "Thursday", "instrument": "SENSEX", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 1500, "step": 100},
     4: {"day": "Friday", "instrument": "NIFTY", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 600, "step": 50},
 }
+
+
+TRADE_LOG_CSV_COLUMNS: List[Tuple[str, str]] = [
+    ("trade_id", "Trade ID"),
+    ("date", "Date"),
+    ("time", "Time"),
+    ("instrument", "Instrument"),
+    ("symbol", "Symbol"),
+    ("strike", "Strike"),
+    ("opt_type", "Option Type"),
+    ("role", "Role"),
+    ("side", "Side"),
+    ("action_type", "Action Type"),
+    ("lots", "Lots"),
+    ("qty", "Qty"),
+    ("price", "Price (INR)"),
+    ("turnover", "Turnover (INR)"),
+    ("order_count", "Orders"),
+    ("expense_rate_pct", "Expense Rate (%)"),
+    ("total_expense", "Expenses (INR)"),
+    ("gross_pnl", "Gross P&L (INR)"),
+    ("net_pnl", "Net P&L (INR)"),
+    ("spot", "Spot"),
+    ("tag", "Tag"),
+    ("order_ids", "Order IDs"),
+]
 
 
 class DeltaNeutralStrangleEngine:
@@ -89,6 +118,7 @@ class DeltaNeutralStrangleEngine:
         self.trigger_pct: float = 90.0
         self.floor_pct_of_min_p: float = 0.30
         self.profit_lock_pct: float = 75.0
+        self.expense_rate_pct: float = 0.13935  # Total expenses = Turnover * 0.13935%
 
         # State: IDLE, ARMED_WAITING_0916, IN_TRADE, PAUSED, PROFIT_LOCKED, EOD_SQUARED_OFF, SQUARED_OFF
         self.state: str = "IDLE"
@@ -123,21 +153,30 @@ class DeltaNeutralStrangleEngine:
         self.l_ltp: float = 0.0
         self.delta_diff_pct: float = 0.0
 
-        # P&L & History
+        # P&L, Expenses & History
         self.realized_pnl: float = 0.0
         self.unrealized_pnl: float = 0.0
         self.day_net_pnl: float = 0.0
+        self.net_pnl_after_expenses: float = 0.0
+        self.expense_summary: Dict[str, Any] = self._empty_expense_summary()
         self.closed_legs: List[Dict[str, Any]] = []
+        self.trade_logs: List[Dict[str, Any]] = []
         self.adjustment_history: List[Dict[str, Any]] = []
         self.session_history: List[Dict[str, Any]] = []
+        self.calendar_history: Dict[str, Dict[str, Any]] = {}
 
         self._lock = asyncio.Lock()
         self._busy: bool = False
         self._last_ws_sync_syms: Tuple[str, ...] = ()
 
         self.state_file = BASE_DIR / "data" / "delta_neutral_state.json"
+        self.calendar_file = BASE_DIR / "data" / "delta_neutral_calendar.json"
+        self.trade_logs_csv_file = BASE_DIR / "data" / "delta_neutral_trade_logs.csv"
         self.config_updated_at: str = datetime.now(IST).isoformat()
         self._load_persisted_state()
+        self._load_calendar_history()
+        self._ensure_today_trade_logs_populated()
+        self._refresh_saved_today_expenses()
 
     # ------------------------------------------------------------------
     # Schedule & Holiday Resolution
@@ -235,6 +274,628 @@ class DeltaNeutralStrangleEngine:
         }
 
     # ------------------------------------------------------------------
+    # Expenses, Trade Logs, Calendar & CSV Persistence
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _empty_expense_summary() -> Dict[str, Any]:
+        return {
+            "total_expenses": 0.0,
+            "order_count": 0,
+            "trade_count": 0,
+            "total_turnover": 0.0,
+            "expense_rate_pct": 0.13935,
+        }
+
+    def _compute_trade_expense_dict(
+        self,
+        instrument: str,
+        side: str,
+        qty: int,
+        price: float,
+        order_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Computes execution expenses strictly as: Turnover * 0.13935% (configurable expense_rate_pct).
+        """
+        inst = (instrument or "NIFTY").upper()
+        q = max(0, int(qty or 0))
+        p = max(0.0, float(price or 0.0))
+        freeze = int(settings.FREEZE_LIMITS.get(inst, 975 if inst == "NIFTY" else 1000))
+        orders = (
+            int(order_count)
+            if order_count and int(order_count) > 0
+            else (max(1, math.ceil(q / freeze)) if q > 0 else 0)
+        )
+        turnover = round(p * q, 2)
+        rate_pct = float(self.expense_rate_pct)
+        total_expense = round(turnover * (rate_pct / 100.0), 2)
+        return {
+            "turnover": turnover,
+            "order_count": orders,
+            "expense_rate_pct": round(rate_pct, 5),
+            "total_expense": total_expense,
+        }
+
+    def _compute_day_expense_summary(self, trades: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        rows = self.trade_logs if trades is None else trades
+        rate_pct = round(float(self.expense_rate_pct), 5)
+        summary = self._empty_expense_summary()
+        summary["expense_rate_pct"] = rate_pct
+        if not rows:
+            return summary
+
+        order_count = 0
+        total_turnover = 0.0
+
+        for r in rows:
+            order_count += int(r.get("order_count") or 0)
+            total_turnover += float(r.get("turnover") or 0.0)
+
+        total_turnover = round(total_turnover, 2)
+        total_expenses = round(total_turnover * (rate_pct / 100.0), 2)
+
+        summary.update({
+            "total_expenses": total_expenses,
+            "order_count": order_count,
+            "trade_count": len(rows),
+            "total_turnover": total_turnover,
+            "expense_rate_pct": rate_pct,
+        })
+        return summary
+
+    def _refresh_saved_today_expenses(self):
+        """Ensures today's trade logs & saved calendar entry reflect current Turnover * 0.13935% rule."""
+        if self.trade_logs:
+            self._recompute_trade_log_expenses()
+            self._recompute_metrics()
+            self._save_persisted_state()
+            self._sync_trade_logs_csv()
+        if self.session_date in self.calendar_history:
+            saved = self.calendar_history[self.session_date]
+            if (
+                float(saved.get("expenses") or 0.0) != float(self.expense_summary.get("total_expenses") or 0.0)
+                or float((saved.get("expense_breakdown") or {}).get("expense_rate_pct") or 0.0) != round(float(self.expense_rate_pct), 5)
+            ):
+                self.save_day_to_calendar({"date": self.session_date, "notes": saved.get("notes", "")})
+
+    def _recompute_trade_log_expenses(self):
+        for tr in self.trade_logs:
+            exp = self._compute_trade_expense_dict(
+                instrument=tr.get("instrument", "NIFTY"),
+                side=tr.get("side", "BUY"),
+                qty=int(tr.get("qty") or 0),
+                price=float(tr.get("price") or 0.0),
+                order_count=int(tr.get("order_count") or 1),
+            )
+            tr.update(exp)
+            gross_pnl = float(tr.get("gross_pnl") or 0.0)
+            tr["net_pnl"] = round(gross_pnl - exp["total_expense"], 2)
+
+    def _record_trade_log(
+        self,
+        instrument: str,
+        symbol: str,
+        strike: int,
+        opt_type: str,
+        role: str,
+        side: str,
+        action_type: str,
+        lots: int,
+        qty: int,
+        price: float,
+        gross_pnl: float = 0.0,
+        spot: Optional[float] = None,
+        tag: str = "",
+        order_ids: Optional[List[str]] = None,
+        order_count: Optional[int] = None,
+        trade_time: Optional[str] = None,
+        trade_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        t_date = trade_date or self.session_date
+        t_time = trade_time or datetime.now(IST).strftime("%H:%M:%S")
+        seq = len(self.trade_logs) + 1
+        trade_id = f"DN-{t_date}-{seq:04d}"
+        exp = self._compute_trade_expense_dict(
+            instrument=instrument,
+            side=side,
+            qty=qty,
+            price=price,
+            order_count=order_count,
+        )
+        g_pnl = round(float(gross_pnl or 0.0), 2)
+        n_pnl = round(g_pnl - exp["total_expense"], 2)
+        spot_val = round(float(spot if spot is not None else (self.current_spot or 0.0)), 2)
+        rec = {
+            "trade_id": trade_id,
+            "date": t_date,
+            "time": t_time,
+            "instrument": (instrument or "NIFTY").upper(),
+            "symbol": symbol,
+            "strike": int(strike),
+            "opt_type": (opt_type or "CE").upper(),
+            "role": (role or "SHORT").upper(),
+            "side": (side or "BUY").upper(),
+            "action_type": action_type,
+            "lots": int(lots),
+            "qty": int(qty),
+            "price": round(float(price or 0.0), 2),
+            **exp,
+            "gross_pnl": g_pnl,
+            "net_pnl": n_pnl,
+            "spot": spot_val,
+            "tag": tag or action_type,
+            "order_ids": ",".join(str(x) for x in (order_ids or []) if x),
+        }
+        self.trade_logs.append(rec)
+        return rec
+
+    def _find_adj_context(self, t_str: str) -> Tuple[str, float]:
+        """Matches a timestamp against adjustment_history to enrich reconstructed trades."""
+        if not t_str or not self.adjustment_history:
+            return "ENTRY", float(self.entry_spot or self.current_spot or 0.0)
+        try:
+            hh, mm, ss = (int(x) for x in t_str.split(":")[:3])
+            target_sec = hh * 3600 + mm * 60 + ss
+        except Exception:
+            return "ENTRY", float(self.entry_spot or self.current_spot or 0.0)
+
+        best = None
+        best_diff = 999999
+        for item in self.adjustment_history:
+            it_time = str(item.get("time") or "")
+            try:
+                ih, im, isec = (int(x) for x in it_time.split(":")[:3])
+                item_sec = ih * 3600 + im * 60 + isec
+            except Exception:
+                continue
+            diff = abs(item_sec - target_sec)
+            if diff < best_diff:
+                best_diff = diff
+                best = item
+        if best and best_diff <= 10:
+            step = int(best.get("step") or 0)
+            typ = str(best.get("type") or "")
+            spot = float(best.get("spot") or self.entry_spot or 0.0)
+            if typ == "INITIAL_ENTRY":
+                return "INITIAL_ENTRY", spot
+            if "AGGRESSIVE" in typ:
+                return f"ADJ_{step}_AGGRESSIVE", spot
+            if "CONSERVATIVE" in typ:
+                return f"ADJ_{step}_CONSERVATIVE", spot
+            return typ or "ENTRY", spot
+        return "ENTRY", float(self.entry_spot or self.current_spot or 0.0)
+
+    def _ensure_today_trade_logs_populated(self):
+        """Backfills today's trade_logs from closed_legs & open legs if not yet recorded."""
+        if self.trade_logs or (not self.closed_legs and not self.has_open_legs()):
+            self._recompute_metrics()
+            return
+
+        reconstructed: List[Dict[str, Any]] = []
+        lot_size = int(self.active_lot_size or (20 if self.active_instrument == "SENSEX" else 65))
+
+        # Reconstruct from closed_legs (oldest first)
+        for cl in reversed(self.closed_legs):
+            qty = int(cl.get("qty") or 0)
+            inst = str(cl.get("instrument") or self.active_instrument or "NIFTY")
+            l_size = int(settings.LOT_SIZES.get(inst, lot_size))
+            lots = max(1, round(qty / l_size)) if l_size > 0 else 1
+            open_side = str(cl.get("side") or "SELL").upper()
+            close_side = "BUY" if open_side == "SELL" else "SELL"
+            entry_time = str(cl.get("entry_time") or "09:16:00")
+            exit_time = str(cl.get("exit_time") or entry_time)
+            open_action, open_spot = self._find_adj_context(entry_time)
+            close_action = str(cl.get("reason") or "EXIT")
+            _, close_spot = self._find_adj_context(exit_time)
+
+            reconstructed.append({
+                "date": self.session_date,
+                "time": entry_time,
+                "instrument": inst,
+                "symbol": str(cl.get("symbol") or ""),
+                "strike": int(cl.get("strike") or 0),
+                "opt_type": str(cl.get("opt_type") or "CE"),
+                "role": str(cl.get("role") or "SHORT"),
+                "side": open_side,
+                "action_type": open_action,
+                "lots": lots,
+                "qty": qty,
+                "price": float(cl.get("entry_price") or 0.0),
+                "gross_pnl": 0.0,
+                "spot": open_spot,
+                "tag": f"DELTA_NEUTRAL_{open_action}",
+            })
+            reconstructed.append({
+                "date": self.session_date,
+                "time": exit_time,
+                "instrument": inst,
+                "symbol": str(cl.get("symbol") or ""),
+                "strike": int(cl.get("strike") or 0),
+                "opt_type": str(cl.get("opt_type") or "CE"),
+                "role": str(cl.get("role") or "SHORT"),
+                "side": close_side,
+                "action_type": close_action,
+                "lots": lots,
+                "qty": qty,
+                "price": float(cl.get("exit_price") or 0.0),
+                "gross_pnl": float(cl.get("pnl") or 0.0),
+                "spot": close_spot,
+                "tag": f"DELTA_NEUTRAL_{close_action}",
+            })
+
+        # Add opening trades for currently open legs
+        for k in ("hedge_ce", "hedge_pe", "short_ce", "short_pe"):
+            leg = self.legs.get(k)
+            if not leg:
+                continue
+            entry_time = str(leg.get("entry_time") or "09:16:00")
+            open_action, open_spot = self._find_adj_context(entry_time)
+            reconstructed.append({
+                "date": self.session_date,
+                "time": entry_time,
+                "instrument": str(leg.get("instrument") or self.active_instrument or "NIFTY"),
+                "symbol": str(leg.get("symbol") or ""),
+                "strike": int(leg.get("strike") or 0),
+                "opt_type": str(leg.get("opt_type") or "CE"),
+                "role": str(leg.get("role") or "SHORT"),
+                "side": str(leg.get("side") or "SELL"),
+                "action_type": open_action,
+                "lots": int(leg.get("lots") or 1),
+                "qty": int(leg.get("qty") or 0),
+                "price": float(leg.get("entry_price") or 0.0),
+                "gross_pnl": 0.0,
+                "spot": open_spot,
+                "tag": f"DELTA_NEUTRAL_{open_action}",
+            })
+
+        reconstructed.sort(key=lambda r: (r["time"], 0 if "EXIT" not in r["action_type"] and "SQUARE_OFF" not in r["action_type"] else 1, r["symbol"]))
+        self.trade_logs = []
+        for item in reconstructed:
+            self._record_trade_log(
+                instrument=item["instrument"],
+                symbol=item["symbol"],
+                strike=item["strike"],
+                opt_type=item["opt_type"],
+                role=item["role"],
+                side=item["side"],
+                action_type=item["action_type"],
+                lots=item["lots"],
+                qty=item["qty"],
+                price=item["price"],
+                gross_pnl=item["gross_pnl"],
+                spot=item["spot"],
+                tag=item["tag"],
+                trade_time=item["time"],
+                trade_date=item["date"],
+            )
+        self._recompute_metrics()
+        self._save_persisted_state()
+        self._sync_trade_logs_csv()
+
+    def _read_csv_trade_logs(self) -> List[Dict[str, Any]]:
+        if not self.trade_logs_csv_file.exists():
+            return []
+        header_to_key = {hdr: key for key, hdr in TRADE_LOG_CSV_COLUMNS}
+        for key, _ in TRADE_LOG_CSV_COLUMNS:
+            header_to_key[key] = key
+
+        rows: List[Dict[str, Any]] = []
+        try:
+            with open(self.trade_logs_csv_file, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                for raw in reader:
+                    rec: Dict[str, Any] = {}
+                    for col_name, val in raw.items():
+                        key = header_to_key.get(str(col_name).strip())
+                        if not key:
+                            continue
+                        rec[key] = val
+                    if not rec.get("date") or not rec.get("symbol"):
+                        continue
+                    for int_k in ("strike", "lots", "qty", "order_count"):
+                        try:
+                            rec[int_k] = int(float(rec.get(int_k) or 0))
+                        except Exception:
+                            rec[int_k] = 0
+                    for flt_k in (
+                        "price", "turnover", "expense_rate_pct", "total_expense",
+                        "gross_pnl", "net_pnl", "spot",
+                    ):
+                        try:
+                            rec[flt_k] = round(float(rec.get(flt_k) or 0.0), 5 if flt_k == "expense_rate_pct" else 2)
+                        except Exception:
+                            rec[flt_k] = 0.0
+                    rec.setdefault("trade_id", "")
+                    rec.setdefault("time", "")
+                    rec.setdefault("instrument", "NIFTY")
+                    rec.setdefault("opt_type", "CE")
+                    rec.setdefault("role", "SHORT")
+                    rec.setdefault("side", "BUY")
+                    rec.setdefault("action_type", "")
+                    rec.setdefault("tag", "")
+                    rec.setdefault("order_ids", "")
+                    rows.append(rec)
+        except Exception as e:
+            print(f"[DeltaNeutral] Error reading trade logs CSV: {e}")
+        return rows
+
+    def _write_csv_trade_logs(self, rows: List[Dict[str, Any]]) -> None:
+        self.trade_logs_csv_file.parent.mkdir(parents=True, exist_ok=True)
+        sorted_rows = sorted(
+            rows,
+            key=lambda r: (str(r.get("date") or ""), str(r.get("time") or ""), str(r.get("trade_id") or "")),
+        )
+        with open(self.trade_logs_csv_file, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([hdr for _, hdr in TRADE_LOG_CSV_COLUMNS])
+            for r in sorted_rows:
+                writer.writerow([r.get(key, "") for key, _ in TRADE_LOG_CSV_COLUMNS])
+
+    def _sync_trade_logs_csv(self, target_date: Optional[str] = None, rows_for_date: Optional[List[Dict[str, Any]]] = None) -> int:
+        """Upserts target_date's trades into persistent delta_neutral_trade_logs.csv without disturbing other dates."""
+        t_date = target_date or self.session_date
+        t_rows = self.trade_logs if rows_for_date is None else rows_for_date
+        try:
+            existing = self._read_csv_trade_logs()
+            preserved = [r for r in existing if r.get("date") != t_date]
+            combined = preserved + list(t_rows)
+            self._write_csv_trade_logs(combined)
+            return len(combined)
+        except Exception as e:
+            print(f"[DeltaNeutral] Error syncing trade logs CSV: {e}")
+            return 0
+
+    def save_trade_logs_csv(self) -> Dict[str, Any]:
+        total = self._sync_trade_logs_csv()
+        return {
+            "success": True,
+            "date": self.session_date,
+            "today_count": len(self.trade_logs),
+            "total_historical_count": total,
+            "file_path": str(self.trade_logs_csv_file),
+        }
+
+    def get_historical_trade_logs(self, date_filter: Optional[str] = None) -> Dict[str, Any]:
+        existing = self._read_csv_trade_logs()
+        # Overlay current in-memory today's trades so live unsaved ticks are always visible
+        merged = [r for r in existing if r.get("date") != self.session_date] + list(self.trade_logs)
+        dates = sorted({str(r.get("date")) for r in merged if r.get("date")}, reverse=True)
+
+        if date_filter and date_filter not in ("ALL", ""):
+            filtered = [r for r in merged if r.get("date") == date_filter]
+        else:
+            filtered = merged
+
+        filtered.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("time") or ""), str(r.get("trade_id") or "")), reverse=True)
+        summary = self._compute_day_expense_summary(filtered)
+        gross_pnl = round(sum(float(r.get("gross_pnl") or 0.0) for r in filtered), 2)
+        summary["gross_pnl"] = gross_pnl
+        summary["net_pnl_after_expenses"] = round(gross_pnl - summary["total_expenses"], 2)
+        return {
+            "trades": filtered,
+            "dates": dates,
+            "summary": summary,
+            "csv_path": str(self.trade_logs_csv_file),
+        }
+
+    def export_trade_logs_csv_text(self, scope: str = "all", date_str: Optional[str] = None) -> Tuple[str, str]:
+        existing = self._read_csv_trade_logs()
+        merged = [r for r in existing if r.get("date") != self.session_date] + list(self.trade_logs)
+
+        if date_str:
+            rows = [r for r in merged if r.get("date") == date_str]
+            filename = f"delta_neutral_trade_logs_{date_str}.csv"
+        elif str(scope).lower() == "today":
+            rows = list(self.trade_logs)
+            filename = f"delta_neutral_trade_logs_{self.session_date}.csv"
+        else:
+            rows = merged
+            filename = "delta_neutral_trade_logs_all.csv"
+
+        rows.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("time") or ""), str(r.get("trade_id") or "")))
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([hdr for _, hdr in TRADE_LOG_CSV_COLUMNS])
+        for r in rows:
+            writer.writerow([r.get(key, "") for key, _ in TRADE_LOG_CSV_COLUMNS])
+        return buf.getvalue(), filename
+
+    def _load_calendar_history(self):
+        try:
+            if self.calendar_file.exists():
+                with open(self.calendar_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                entries = data.get("entries", data) if isinstance(data, dict) else {}
+                if isinstance(entries, dict):
+                    self.calendar_history = {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+                elif isinstance(entries, list):
+                    self.calendar_history = {str(item["date"]): item for item in entries if isinstance(item, dict) and item.get("date")}
+                return
+
+            # First-time initialization: seed past completed session_history dates (excluding today)
+            seeded: Dict[str, Dict[str, Any]] = {}
+            for s in self.session_history:
+                d = str(s.get("date") or "")
+                if not d or d == self.session_date:
+                    continue
+                gross = round(float(s.get("net_pnl") or 0.0), 2)
+                seeded[d] = {
+                    "date": d,
+                    "instrument": s.get("instrument") or "NIFTY",
+                    "lots": int(s.get("lots") or 1),
+                    "qty": int(s.get("qty") or 0),
+                    "entry_spot": None,
+                    "initial_credit": 0.0,
+                    "adjustments": int(s.get("adjustments") or 0),
+                    "trade_count": 0,
+                    "order_count": 0,
+                    "gross_pnl": gross,
+                    "realized_pnl": gross,
+                    "unrealized_pnl": 0.0,
+                    "expenses": 0.0,
+                    "expense_breakdown": self._empty_expense_summary(),
+                    "net_pnl_after_expenses": gross,
+                    "exit_reason": s.get("exit_reason") or "SESSION_CLOSED",
+                    "exit_time": s.get("exit_time") or "",
+                    "notes": "Imported from session history (expenses not logged pre-upgrade)",
+                    "saved_at": datetime.now(IST).isoformat(),
+                }
+            if seeded:
+                self.calendar_history = seeded
+                self._save_calendar_history()
+        except Exception as e:
+            print(f"[DeltaNeutral] Error loading calendar history: {e}")
+
+    def _save_calendar_history(self):
+        try:
+            self.calendar_file.parent.mkdir(parents=True, exist_ok=True)
+            ordered = dict(sorted(self.calendar_history.items(), key=lambda kv: kv[0], reverse=True))
+            with open(self.calendar_file, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "entries": ordered}, f, indent=2)
+        except Exception as e:
+            print(f"[DeltaNeutral] Error saving calendar history: {e}")
+
+    def _compute_calendar_summary(self) -> Dict[str, Any]:
+        entries = list(self.calendar_history.values())
+        total_days = len(entries)
+        total_gross = round(sum(float(e.get("gross_pnl") or 0.0) for e in entries), 2)
+        total_exp = round(sum(float(e.get("expenses") or 0.0) for e in entries), 2)
+        total_net = round(sum(float(e.get("net_pnl_after_expenses") if e.get("net_pnl_after_expenses") is not None else (float(e.get("gross_pnl") or 0.0) - float(e.get("expenses") or 0.0))) for e in entries), 2)
+        win_days = sum(1 for e in entries if float(e.get("net_pnl_after_expenses") or 0.0) > 0)
+        loss_days = sum(1 for e in entries if float(e.get("net_pnl_after_expenses") or 0.0) < 0)
+        total_trades = sum(int(e.get("trade_count") or 0) for e in entries)
+        win_rate = round((win_days / total_days) * 100.0, 1) if total_days > 0 else 0.0
+
+        best_day = None
+        worst_day = None
+        if entries:
+            best_e = max(entries, key=lambda e: float(e.get("net_pnl_after_expenses") or 0.0))
+            worst_e = min(entries, key=lambda e: float(e.get("net_pnl_after_expenses") or 0.0))
+            best_day = {"date": best_e["date"], "net_pnl": round(float(best_e.get("net_pnl_after_expenses") or 0.0), 2)}
+            worst_day = {"date": worst_e["date"], "net_pnl": round(float(worst_e.get("net_pnl_after_expenses") or 0.0), 2)}
+
+        today_entry = self.calendar_history.get(self.session_date)
+        return {
+            "total_days": total_days,
+            "win_days": win_days,
+            "loss_days": loss_days,
+            "win_rate_pct": win_rate,
+            "total_gross_pnl": total_gross,
+            "total_expenses": total_exp,
+            "total_net_pnl": total_net,
+            "total_trades": total_trades,
+            "best_day": best_day,
+            "worst_day": worst_day,
+            "today_saved": today_entry is not None,
+            "today_saved_at": today_entry.get("saved_at") if today_entry else None,
+        }
+
+    def save_day_to_calendar(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = payload or {}
+        target_date = str(body.get("date") or self.session_date).strip()
+        is_manual_override = bool(body.get("manual")) or (target_date != self.session_date)
+
+        if not is_manual_override:
+            self._recompute_metrics()
+            schedule = self.resolve_schedule()
+            exp_sum = dict(self.expense_summary)
+            gross_pnl = round(float(self.day_net_pnl), 2)
+            expenses = round(float(exp_sum.get("total_expenses") or 0.0), 2)
+            net_after = round(gross_pnl - expenses, 2)
+            exit_reason = self.state
+            exit_time = ""
+            if self.adjustment_history:
+                latest = self.adjustment_history[0]
+                if latest.get("type") in ("MANUAL_SQUARE_OFF", "PROFIT_LOCK_75", "EOD_1520"):
+                    exit_reason = str(latest.get("type"))
+                    exit_time = str(latest.get("time") or "")
+            if not exit_time:
+                exit_time = datetime.now(IST).strftime("%H:%M:%S")
+
+            entry = {
+                "date": target_date,
+                "instrument": self.active_instrument or schedule.get("instrument") or "NIFTY",
+                "lots": int(self.active_lots or self.lots),
+                "qty": int(self.active_qty or (self.lots * int(schedule.get("lot_size") or 65))),
+                "entry_spot": self.entry_spot,
+                "initial_credit": round(float(self.initial_credit), 2),
+                "adjustments": int(self.adjustment_count),
+                "trade_count": int(exp_sum.get("trade_count") or len(self.trade_logs)),
+                "order_count": int(exp_sum.get("order_count") or 0),
+                "gross_pnl": gross_pnl,
+                "realized_pnl": round(float(self.realized_pnl), 2),
+                "unrealized_pnl": round(float(self.unrealized_pnl), 2),
+                "expenses": expenses,
+                "expense_breakdown": exp_sum,
+                "net_pnl_after_expenses": net_after,
+                "exit_reason": exit_reason,
+                "exit_time": exit_time,
+                "notes": str(body.get("notes") or self.calendar_history.get(target_date, {}).get("notes") or ""),
+                "saved_at": datetime.now(IST).isoformat(),
+            }
+            self.calendar_history[target_date] = entry
+            self._save_calendar_history()
+            self._sync_trade_logs_csv()
+            return {
+                "success": True,
+                "message": f"Saved {target_date} Delta Neutral P&L (Net ₹{net_after:+,.2f}) to Calendar & synced CSV.",
+                "entry": entry,
+                "calendar": self.get_calendar_data(),
+            }
+
+        # Manual / past date save or note edit
+        existing = dict(self.calendar_history.get(target_date, {}))
+        gross_pnl = round(float(body.get("gross_pnl", existing.get("gross_pnl", 0.0))), 2)
+        expenses = round(float(body.get("expenses", existing.get("expenses", 0.0))), 2)
+        net_after = round(gross_pnl - expenses, 2)
+        entry = {
+            "date": target_date,
+            "instrument": str(body.get("instrument") or existing.get("instrument") or "NIFTY").upper(),
+            "lots": int(body.get("lots", existing.get("lots", 1))),
+            "qty": int(body.get("qty", existing.get("qty", 0))),
+            "entry_spot": body.get("entry_spot", existing.get("entry_spot")),
+            "initial_credit": round(float(body.get("initial_credit", existing.get("initial_credit", 0.0))), 2),
+            "adjustments": int(body.get("adjustments", existing.get("adjustments", 0))),
+            "trade_count": int(body.get("trade_count", existing.get("trade_count", 0))),
+            "order_count": int(body.get("order_count", existing.get("order_count", 0))),
+            "gross_pnl": gross_pnl,
+            "realized_pnl": round(float(body.get("realized_pnl", gross_pnl)), 2),
+            "unrealized_pnl": 0.0,
+            "expenses": expenses,
+            "expense_breakdown": existing.get("expense_breakdown") or self._empty_expense_summary(),
+            "net_pnl_after_expenses": net_after,
+            "exit_reason": str(body.get("exit_reason") or existing.get("exit_reason") or "MANUAL_LOG"),
+            "exit_time": str(body.get("exit_time") or existing.get("exit_time") or ""),
+            "notes": str(body.get("notes", existing.get("notes", ""))),
+            "saved_at": datetime.now(IST).isoformat(),
+        }
+        self.calendar_history[target_date] = entry
+        self._save_calendar_history()
+        return {
+            "success": True,
+            "message": f"Saved {target_date} P&L entry to Calendar.",
+            "entry": entry,
+            "calendar": self.get_calendar_data(),
+        }
+
+    def delete_calendar_entry(self, date_str: str) -> Dict[str, Any]:
+        removed = self.calendar_history.pop(date_str, None)
+        if removed:
+            self._save_calendar_history()
+        return {
+            "success": bool(removed),
+            "message": f"Deleted {date_str} from calendar." if removed else f"No calendar entry for {date_str}.",
+            "calendar": self.get_calendar_data(),
+        }
+
+    def get_calendar_data(self) -> Dict[str, Any]:
+        entries = sorted(self.calendar_history.values(), key=lambda e: str(e.get("date") or ""), reverse=True)
+        return {
+            "entries": entries,
+            "summary": self._compute_calendar_summary(),
+        }
+
+    # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
     def _save_persisted_state(self):
@@ -245,6 +906,7 @@ class DeltaNeutralStrangleEngine:
                 "session_date": self.session_date,
                 "is_active": self.is_active,
                 "lots": self.lots,
+                "expense_rate_pct": self.expense_rate_pct,
                 "tomorrow_is_holiday": self.tomorrow_is_holiday,
                 "custom_holidays": self.custom_holidays,
                 "state": self.state,
@@ -265,6 +927,7 @@ class DeltaNeutralStrangleEngine:
                 "unrealized_pnl": self.unrealized_pnl,
                 "day_net_pnl": self.day_net_pnl,
                 "closed_legs": self.closed_legs,
+                "trade_logs": self.trade_logs,
                 "adjustment_history": self.adjustment_history,
                 "session_history": self.session_history[:50],
                 "config_updated_at": self.config_updated_at,
@@ -282,6 +945,8 @@ class DeltaNeutralStrangleEngine:
                 data = json.load(f)
 
             self.lots = max(1, int(data.get("lots", 1)))
+            if "expense_rate_pct" in data:
+                self.expense_rate_pct = max(0.0, float(data.get("expense_rate_pct", 0.13935)))
             self.tomorrow_is_holiday = bool(data.get("tomorrow_is_holiday", False))
             self.custom_holidays = list(data.get("custom_holidays", []))
             self.session_history = list(data.get("session_history", []))
@@ -310,6 +975,7 @@ class DeltaNeutralStrangleEngine:
                 self.unrealized_pnl = float(data.get("unrealized_pnl", 0.0))
                 self.day_net_pnl = float(data.get("day_net_pnl", 0.0))
                 self.closed_legs = list(data.get("closed_legs", []))
+                self.trade_logs = list(data.get("trade_logs", []))
                 self.adjustment_history = list(data.get("adjustment_history", []))
                 self._recompute_metrics()
                 print(
@@ -323,6 +989,11 @@ class DeltaNeutralStrangleEngine:
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         if self.session_date == today_str:
             return
+        # Archive previous day's trades & P&L before resetting counters
+        if self.trade_logs or self.entry_done_today:
+            self._sync_trade_logs_csv(target_date=self.session_date, rows_for_date=self.trade_logs)
+            if self.session_date not in self.calendar_history:
+                self.save_day_to_calendar({"date": self.session_date})
         # Reset day-specific counters on date rollover; preserve user lots & holidays
         self.session_date = today_str
         self.entry_done_today = False
@@ -341,7 +1012,10 @@ class DeltaNeutralStrangleEngine:
         self.realized_pnl = 0.0
         self.unrealized_pnl = 0.0
         self.day_net_pnl = 0.0
+        self.net_pnl_after_expenses = 0.0
+        self.expense_summary = self._empty_expense_summary()
         self.closed_legs = []
+        self.trade_logs = []
         self.adjustment_history = []
         self.last_error = None
         if self.is_active:
@@ -689,6 +1363,8 @@ class DeltaNeutralStrangleEngine:
                 "message": res.get("message", "XTS order rejected"),
                 "fill_price": ltp_ref,
                 "filled_qty": 0,
+                "order_count": 0,
+                "order_ids": [],
                 "raw": res,
             }
 
@@ -703,12 +1379,16 @@ class DeltaNeutralStrangleEngine:
         fill_price = float(fill_info.get("avg_fill_price") or ltp_ref)
         if fill_price <= 0:
             fill_price = ltp_ref
+        order_ids = [str(s.get("order_id")) for s in slices if isinstance(s, dict) and s.get("order_id")]
+        order_count = max(1, len(slices)) if slices else 1
 
         return {
             "success": True,
             "message": res.get("message", "Order executed"),
             "fill_price": round(fill_price, 2),
             "filled_qty": filled_qty,
+            "order_count": order_count,
+            "order_ids": order_ids,
             "raw": res,
         }
 
@@ -783,6 +1463,10 @@ class DeltaNeutralStrangleEngine:
 
         self.unrealized_pnl = round(unrl, 2)
         self.day_net_pnl = round(self.realized_pnl + self.unrealized_pnl, 2)
+        self.expense_summary = self._compute_day_expense_summary()
+        self.net_pnl_after_expenses = round(
+            self.day_net_pnl - float(self.expense_summary.get("total_expenses") or 0.0), 2
+        )
 
         sce = self.legs.get("short_ce")
         spe = self.legs.get("short_pe")
@@ -864,15 +1548,41 @@ class DeltaNeutralStrangleEngine:
         if not hce_res["success"] or not hpe_res["success"]:
             err_parts = []
             if hce_res["success"]:
-                await self._place_xts_leg_and_resolve(
+                self._record_trade_log(
+                    inst, hedge_ce_info["symbol"], hedge_ce_info["strike"], "CE", "HEDGE", "BUY",
+                    "INITIAL_ENTRY_HEDGE", lots, qty, hce_res["fill_price"], spot=spot,
+                    tag="DELTA_NEUTRAL_HEDGE_BUY", order_ids=hce_res.get("order_ids"), order_count=hce_res.get("order_count"),
+                )
+                rb_ce = await self._place_xts_leg_and_resolve(
                     hedge_ce_info, "SELL", qty, lots, "DELTA_NEUTRAL_HEDGE_ROLLBACK_EXIT", hce_res["fill_price"]
                 )
+                if rb_ce.get("success"):
+                    rb_pnl = round((rb_ce["fill_price"] - hce_res["fill_price"]) * qty, 2)
+                    self.realized_pnl = round(self.realized_pnl + rb_pnl, 2)
+                    self._record_trade_log(
+                        inst, hedge_ce_info["symbol"], hedge_ce_info["strike"], "CE", "HEDGE", "SELL",
+                        "HEDGE_ROLLBACK_EXIT", lots, qty, rb_ce["fill_price"], gross_pnl=rb_pnl, spot=spot,
+                        tag="DELTA_NEUTRAL_HEDGE_ROLLBACK_EXIT", order_ids=rb_ce.get("order_ids"), order_count=rb_ce.get("order_count"),
+                    )
             else:
                 err_parts.append(f"CE Hedge: {hce_res['message']}")
             if hpe_res["success"]:
-                await self._place_xts_leg_and_resolve(
+                self._record_trade_log(
+                    inst, hedge_pe_info["symbol"], hedge_pe_info["strike"], "PE", "HEDGE", "BUY",
+                    "INITIAL_ENTRY_HEDGE", lots, qty, hpe_res["fill_price"], spot=spot,
+                    tag="DELTA_NEUTRAL_HEDGE_BUY", order_ids=hpe_res.get("order_ids"), order_count=hpe_res.get("order_count"),
+                )
+                rb_pe = await self._place_xts_leg_and_resolve(
                     hedge_pe_info, "SELL", qty, lots, "DELTA_NEUTRAL_HEDGE_ROLLBACK_EXIT", hpe_res["fill_price"]
                 )
+                if rb_pe.get("success"):
+                    rb_pnl = round((rb_pe["fill_price"] - hpe_res["fill_price"]) * qty, 2)
+                    self.realized_pnl = round(self.realized_pnl + rb_pnl, 2)
+                    self._record_trade_log(
+                        inst, hedge_pe_info["symbol"], hedge_pe_info["strike"], "PE", "HEDGE", "SELL",
+                        "HEDGE_ROLLBACK_EXIT", lots, qty, rb_pe["fill_price"], gross_pnl=rb_pnl, spot=spot,
+                        tag="DELTA_NEUTRAL_HEDGE_ROLLBACK_EXIT", order_ids=rb_pe.get("order_ids"), order_count=rb_pe.get("order_count"),
+                    )
             else:
                 err_parts.append(f"PE Hedge: {hpe_res['message']}")
 
@@ -880,7 +1590,9 @@ class DeltaNeutralStrangleEngine:
             self.last_status_message = self.last_error
             self.is_active = False
             self.state = "PAUSED"
+            self._recompute_metrics()
             self._save_persisted_state()
+            self._sync_trade_logs_csv()
             return
 
         # 2. SELL INITIAL CE & PE SHORT LEGS
@@ -901,11 +1613,31 @@ class DeltaNeutralStrangleEngine:
 
         self.legs["hedge_ce"] = self._build_leg_record(hedge_ce_info, "HEDGE", "BUY", qty, lots, hce_res["fill_price"])
         self.legs["hedge_pe"] = self._build_leg_record(hedge_pe_info, "HEDGE", "BUY", qty, lots, hpe_res["fill_price"])
+        self._record_trade_log(
+            inst, hedge_ce_info["symbol"], hedge_ce_info["strike"], "CE", "HEDGE", "BUY",
+            "INITIAL_ENTRY", lots, qty, hce_res["fill_price"], spot=spot,
+            tag="DELTA_NEUTRAL_HEDGE_BUY", order_ids=hce_res.get("order_ids"), order_count=hce_res.get("order_count"),
+        )
+        self._record_trade_log(
+            inst, hedge_pe_info["symbol"], hedge_pe_info["strike"], "PE", "HEDGE", "BUY",
+            "INITIAL_ENTRY", lots, qty, hpe_res["fill_price"], spot=spot,
+            tag="DELTA_NEUTRAL_HEDGE_BUY", order_ids=hpe_res.get("order_ids"), order_count=hpe_res.get("order_count"),
+        )
 
         if sce_res["success"]:
             self.legs["short_ce"] = self._build_leg_record(short_ce_info, "SHORT", "SELL", qty, lots, sce_res["fill_price"])
+            self._record_trade_log(
+                inst, short_ce_info["symbol"], short_ce_info["strike"], "CE", "SHORT", "SELL",
+                "INITIAL_ENTRY", lots, qty, sce_res["fill_price"], spot=spot,
+                tag="DELTA_NEUTRAL_SHORT_SELL", order_ids=sce_res.get("order_ids"), order_count=sce_res.get("order_count"),
+            )
         if spe_res["success"]:
             self.legs["short_pe"] = self._build_leg_record(short_pe_info, "SHORT", "SELL", qty, lots, spe_res["fill_price"])
+            self._record_trade_log(
+                inst, short_pe_info["symbol"], short_pe_info["strike"], "PE", "SHORT", "SELL",
+                "INITIAL_ENTRY", lots, qty, spe_res["fill_price"], spot=spot,
+                tag="DELTA_NEUTRAL_SHORT_SELL", order_ids=spe_res.get("order_ids"), order_count=spe_res.get("order_count"),
+            )
 
         if not sce_res["success"] or not spe_res["success"]:
             errs = []
@@ -920,6 +1652,7 @@ class DeltaNeutralStrangleEngine:
             self._recompute_metrics()
             self._ensure_ws_subscribed()
             self._save_persisted_state()
+            self._sync_trade_logs_csv()
             return
 
         self.initial_credit = round((sce_res["fill_price"] + spe_res["fill_price"]) * qty, 2)
@@ -939,12 +1672,19 @@ class DeltaNeutralStrangleEngine:
             "type": "INITIAL_ENTRY",
             "time": datetime.now(IST).strftime("%H:%M:%S"),
             "spot": round(spot, 2),
+            "actions": [
+                {"side": "BUY", "text": f"BUY {hedge_ce_info['strike']}CE (Hedge) @ ₹{hce_res['fill_price']:.2f}"},
+                {"side": "BUY", "text": f"BUY {hedge_pe_info['strike']}PE (Hedge) @ ₹{hpe_res['fill_price']:.2f}"},
+                {"side": "SELL", "text": f"SELL {short_ce_info['strike']}CE @ ₹{sce_res['fill_price']:.2f}"},
+                {"side": "SELL", "text": f"SELL {short_pe_info['strike']}PE @ ₹{spe_res['fill_price']:.2f}"},
+            ],
             "details": self.last_status_message,
             "realized_pnl_after": self.realized_pnl,
         })
         self._recompute_metrics()
         self._ensure_ws_subscribed()
         self._save_persisted_state()
+        self._sync_trade_logs_csv()
 
     async def _execute_aggressive_adjustment(self, chain: Dict[int, Any], spot: float):
         """Adjustment #1 (AGGRESSIVE): Close lower short leg, roll to OTM strike closest to H (inside morning hedge)."""
@@ -1008,6 +1748,11 @@ class DeltaNeutralStrangleEngine:
             return
 
         booked_pnl = self._record_closed_leg(old_lower_leg, close_res["fill_price"], "ADJ_1_AGGRESSIVE")
+        self._record_trade_log(
+            inst, old_lower_leg["symbol"], old_lower_leg["strike"], lower_side, "SHORT", "BUY",
+            "ADJ_1_AGGRESSIVE", lots, qty, close_res["fill_price"], gross_pnl=booked_pnl, spot=spot,
+            tag=f"DELTA_NEUTRAL_ADJ1_EXIT_{lower_side}", order_ids=close_res.get("order_ids"), order_count=close_res.get("order_count"),
+        )
         self.legs[lower_key] = None
 
         # 2. Sell fresh lower-side OTM short leg closest to H
@@ -1028,9 +1773,15 @@ class DeltaNeutralStrangleEngine:
             self.state = "PAUSED"
             self._recompute_metrics()
             self._save_persisted_state()
+            self._sync_trade_logs_csv()
             return
 
         self.legs[lower_key] = self._build_leg_record(new_short_info, "SHORT", "SELL", qty, lots, open_res["fill_price"])
+        self._record_trade_log(
+            inst, new_short_info["symbol"], new_short_info["strike"], lower_side, "SHORT", "SELL",
+            "ADJ_1_AGGRESSIVE", lots, qty, open_res["fill_price"], spot=spot,
+            tag=f"DELTA_NEUTRAL_ADJ1_SELL_{lower_side}", order_ids=open_res.get("order_ids"), order_count=open_res.get("order_count"),
+        )
         self.adjustment_count = 1
         self.last_error = None
         msg = (
@@ -1048,12 +1799,17 @@ class DeltaNeutralStrangleEngine:
             "trigger_diff_pct": self.delta_diff_pct,
             "h_ltp": self.h_ltp,
             "l_ltp": self.l_ltp,
+            "actions": [
+                {"side": "BUY", "text": f"BUY {old_lower_leg['strike']}{lower_side} (Close) @ ₹{close_res['fill_price']:.2f}"},
+                {"side": "SELL", "text": f"SELL {new_short_info['strike']}{lower_side} @ ₹{open_res['fill_price']:.2f}"},
+            ],
             "details": msg,
             "realized_pnl_after": self.realized_pnl,
         })
         self._recompute_metrics()
         self._ensure_ws_subscribed()
         self._save_persisted_state()
+        self._sync_trade_logs_csv()
 
     async def _execute_conservative_adjustment(self, chain: Dict[int, Any], spot: float):
         """
@@ -1179,6 +1935,12 @@ class DeltaNeutralStrangleEngine:
             self.legs[high_hedge_key] = self._build_leg_record(
                 new_high_hedge_info, "HEDGE", "BUY", qty, lots, buy_hedge_res["fill_price"]
             )
+            self._record_trade_log(
+                inst, new_high_hedge_info["symbol"], new_high_hedge_info["strike"], higher_side, "HEDGE", "BUY",
+                f"ADJ_{next_step}_HEDGE_SHIFT", lots, qty, buy_hedge_res["fill_price"], spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_HEDGE_SHIFT_BUY_{higher_side}",
+                order_ids=buy_hedge_res.get("order_ids"), order_count=buy_hedge_res.get("order_count"),
+            )
 
         # 4B. Close old higher short leg (and lower short leg ONLY if its strike changed; plus old shifted hedge if applicable)
         close_tasks = [
@@ -1218,13 +1980,34 @@ class DeltaNeutralStrangleEngine:
 
         booked_total = 0.0
         if close_high_res["success"]:
-            booked_total += self._record_closed_leg(old_high_leg, close_high_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
+            p_high = self._record_closed_leg(old_high_leg, close_high_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
+            booked_total += p_high
+            self._record_trade_log(
+                inst, old_high_leg["symbol"], old_high_leg["strike"], higher_side, "SHORT", "BUY",
+                f"ADJ_{next_step}_CONSERVATIVE", lots, qty, close_high_res["fill_price"], gross_pnl=p_high, spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{higher_side}",
+                order_ids=close_high_res.get("order_ids"), order_count=close_high_res.get("order_count"),
+            )
             self.legs[high_key] = None
         if close_low_res and close_low_res["success"]:
-            booked_total += self._record_closed_leg(old_low_leg, close_low_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
+            p_low = self._record_closed_leg(old_low_leg, close_low_res["fill_price"], f"ADJ_{next_step}_CONSERVATIVE")
+            booked_total += p_low
+            self._record_trade_log(
+                inst, old_low_leg["symbol"], old_low_leg["strike"], lower_side, "SHORT", "BUY",
+                f"ADJ_{next_step}_CONSERVATIVE", lots, qty, close_low_res["fill_price"], gross_pnl=p_low, spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}",
+                order_ids=close_low_res.get("order_ids"), order_count=close_low_res.get("order_count"),
+            )
             self.legs[low_key] = None
         if close_old_hedge_res and close_old_hedge_res["success"]:
-            booked_total += self._record_closed_leg(old_high_hedge, close_old_hedge_res["fill_price"], f"ADJ_{next_step}_HEDGE_SHIFT")
+            p_hdg = self._record_closed_leg(old_high_hedge, close_old_hedge_res["fill_price"], f"ADJ_{next_step}_HEDGE_SHIFT")
+            booked_total += p_hdg
+            self._record_trade_log(
+                inst, old_high_hedge["symbol"], old_high_hedge["strike"], higher_side, "HEDGE", "SELL",
+                f"ADJ_{next_step}_HEDGE_SHIFT", lots, qty, close_old_hedge_res["fill_price"], gross_pnl=p_hdg, spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_OLD_HEDGE_EXIT_{higher_side}",
+                order_ids=close_old_hedge_res.get("order_ids"), order_count=close_old_hedge_res.get("order_count"),
+            )
 
         if not close_high_res["success"] or (close_low_res is not None and not close_low_res["success"]):
             errs = []
@@ -1238,6 +2021,7 @@ class DeltaNeutralStrangleEngine:
             self.state = "PAUSED"
             self._recompute_metrics()
             self._save_persisted_state()
+            self._sync_trade_logs_csv()
             return
 
         # 4C. Sell fresh short leg(s)
@@ -1261,8 +2045,20 @@ class DeltaNeutralStrangleEngine:
 
         if open_high_res["success"]:
             self.legs[high_key] = self._build_leg_record(new_high_info, "SHORT", "SELL", qty, lots, open_high_res["fill_price"])
+            self._record_trade_log(
+                inst, new_high_info["symbol"], new_high_info["strike"], higher_side, "SHORT", "SELL",
+                f"ADJ_{next_step}_CONSERVATIVE", lots, qty, open_high_res["fill_price"], spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
+                order_ids=open_high_res.get("order_ids"), order_count=open_high_res.get("order_count"),
+            )
         if open_low_res and open_low_res["success"]:
             self.legs[low_key] = self._build_leg_record(new_low_info, "SHORT", "SELL", qty, lots, open_low_res["fill_price"])
+            self._record_trade_log(
+                inst, new_low_info["symbol"], new_low_info["strike"], lower_side, "SHORT", "SELL",
+                f"ADJ_{next_step}_CONSERVATIVE", lots, qty, open_low_res["fill_price"], spot=spot,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
+                order_ids=open_low_res.get("order_ids"), order_count=open_low_res.get("order_count"),
+            )
 
         if not open_high_res["success"] or (open_low_res is not None and not open_low_res["success"]):
             errs = []
@@ -1277,6 +2073,7 @@ class DeltaNeutralStrangleEngine:
             self._recompute_metrics()
             self._ensure_ws_subscribed()
             self._save_persisted_state()
+            self._sync_trade_logs_csv()
             return
 
         self.adjustment_count = next_step
@@ -1299,6 +2096,19 @@ class DeltaNeutralStrangleEngine:
             f"{lower_note}. {hedge_note}"
         )
         self.last_status_message = msg
+        cons_actions = [
+            {"side": "BUY", "text": f"BUY {old_high_leg['strike']}{higher_side} (Close) @ ₹{close_high_res['fill_price']:.2f}"},
+        ]
+        if not same_lower_strike and close_low_res:
+            cons_actions.append({"side": "BUY", "text": f"BUY {old_low_leg['strike']}{lower_side} (Close) @ ₹{close_low_res['fill_price']:.2f}"})
+        if hedge_shift_needed and new_high_hedge_info:
+            cons_actions.append({"side": "BUY", "text": f"BUY {new_high_hedge_info['strike']}{higher_side} (New Hedge) @ ₹{self.legs[high_hedge_key]['entry_price']:.2f}"})
+            if close_old_hedge_res and close_old_hedge_res.get("success"):
+                cons_actions.append({"side": "SELL", "text": f"SELL {old_hedge_strike}{higher_side} (Close Hedge) @ ₹{close_old_hedge_res['fill_price']:.2f}"})
+        cons_actions.append({"side": "SELL", "text": f"SELL {new_high_info['strike']}{higher_side} @ ₹{open_high_res['fill_price']:.2f}"})
+        if not same_lower_strike and open_low_res:
+            cons_actions.append({"side": "SELL", "text": f"SELL {new_low_info['strike']}{lower_side} @ ₹{open_low_res['fill_price']:.2f}"})
+
         self.adjustment_history.insert(0, {
             "step": next_step,
             "type": "CONSERVATIVE_STEP_H_ONLY" if same_lower_strike else "CONSERVATIVE_STEP_1_OTM",
@@ -1311,12 +2121,14 @@ class DeltaNeutralStrangleEngine:
             "lower_target": round(lower_target, 2),
             "same_lower_skipped": same_lower_strike,
             "hedge_shifted": hedge_shift_needed,
+            "actions": cons_actions,
             "details": msg,
             "realized_pnl_after": self.realized_pnl,
         })
         self._recompute_metrics()
         self._ensure_ws_subscribed()
         self._save_persisted_state()
+        self._sync_trade_logs_csv()
 
     async def square_off_all(self, reason: str = "MANUAL_SQUARE_OFF", disable_automation: bool = True) -> Dict[str, Any]:
         """Squares off Short legs FIRST, then Buy Hedges, via pure XTS."""
@@ -1345,6 +2157,7 @@ class DeltaNeutralStrangleEngine:
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 # 1. Close active SHORT legs FIRST
+                exit_actions: List[Dict[str, str]] = []
                 short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None]
                 short_errs: List[str] = []
                 if short_keys:
@@ -1361,7 +2174,15 @@ class DeltaNeutralStrangleEngine:
                     short_results = await asyncio.gather(*short_tasks)
                     for k, res in zip(short_keys, short_results):
                         if res["success"]:
-                            self._record_closed_leg(self.legs[k], res["fill_price"], reason)
+                            leg_ref = self.legs[k]
+                            exit_actions.append({"side": "BUY", "text": f"BUY {leg_ref['strike']}{leg_ref['opt_type']} (Close Short) @ ₹{res['fill_price']:.2f}"})
+                            p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                            self._record_trade_log(
+                                leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                                "SHORT", "BUY", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                                gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_EXIT_{reason}",
+                                order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                            )
                             self.legs[k] = None
                         else:
                             short_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
@@ -1371,6 +2192,7 @@ class DeltaNeutralStrangleEngine:
                     self.last_status_message = self.last_error
                     self._recompute_metrics()
                     self._save_persisted_state()
+                    self._sync_trade_logs_csv()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 # 2. Close active BUY HEDGES SECOND
@@ -1390,7 +2212,15 @@ class DeltaNeutralStrangleEngine:
                     hedge_results = await asyncio.gather(*hedge_tasks)
                     for k, res in zip(hedge_keys, hedge_results):
                         if res["success"]:
-                            self._record_closed_leg(self.legs[k], res["fill_price"], reason)
+                            leg_ref = self.legs[k]
+                            exit_actions.append({"side": "SELL", "text": f"SELL {leg_ref['strike']}{leg_ref['opt_type']} (Close Hedge) @ ₹{res['fill_price']:.2f}"})
+                            p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                            self._record_trade_log(
+                                leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                                "HEDGE", "SELL", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                                gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}",
+                                order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                            )
                             self.legs[k] = None
                         else:
                             hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
@@ -1401,6 +2231,7 @@ class DeltaNeutralStrangleEngine:
                     self.last_error = f"Shorts closed, hedge exit partial failure ({' | '.join(hedge_errs)})."
                     self.last_status_message = self.last_error
                     self._save_persisted_state()
+                    self._sync_trade_logs_csv()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 self.last_error = None
@@ -1422,6 +2253,7 @@ class DeltaNeutralStrangleEngine:
                     "type": reason,
                     "time": datetime.now(IST).strftime("%H:%M:%S"),
                     "spot": round(self.current_spot, 2),
+                    "actions": exit_actions,
                     "details": self.last_status_message,
                     "realized_pnl_after": self.realized_pnl,
                 })
@@ -1438,6 +2270,7 @@ class DeltaNeutralStrangleEngine:
                 })
                 self.session_history = self.session_history[:50]
                 self._save_persisted_state()
+                self._sync_trade_logs_csv()
                 return {"success": True, "message": self.last_status_message, "data": self.get_status()}
             finally:
                 self._busy = False
@@ -1642,6 +2475,16 @@ class DeltaNeutralStrangleEngine:
     def update_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if "lots" in payload and not self.has_open_legs():
             self.lots = max(1, int(payload["lots"]))
+        if "expense_rate_pct" in payload:
+            try:
+                self.expense_rate_pct = max(0.0, round(float(payload["expense_rate_pct"]), 5))
+                self._recompute_trade_log_expenses()
+                self._recompute_metrics()
+                self._sync_trade_logs_csv()
+                if self.session_date in self.calendar_history:
+                    self.save_day_to_calendar({"date": self.session_date})
+            except Exception:
+                pass
         if "tomorrow_is_holiday" in payload:
             self.tomorrow_is_holiday = bool(payload["tomorrow_is_holiday"])
         if "custom_holidays" in payload and isinstance(payload["custom_holidays"], list):
@@ -1700,11 +2543,17 @@ class DeltaNeutralStrangleEngine:
                 "realized_pnl": round(self.realized_pnl, 2),
                 "unrealized_pnl": round(self.unrealized_pnl, 2),
                 "day_net_pnl": round(self.day_net_pnl, 2),
+                "total_expenses": round(float(self.expense_summary.get("total_expenses") or 0.0), 2),
+                "net_after_expenses": round(self.net_pnl_after_expenses, 2),
                 "initial_credit": round(self.initial_credit, 2),
                 "profit_lock_pct": self.profit_lock_pct,
                 "profit_lock_target": round(self.profit_lock_target, 2),
                 "profit_lock_progress_pct": profit_lock_progress,
             },
+            "expense_rate_pct": round(float(self.expense_rate_pct), 5),
+            "expenses": self.expense_summary,
+            "trade_logs": list(reversed(self.trade_logs))[:120],
+            "calendar_summary": self._compute_calendar_summary(),
             "closed_legs": self.closed_legs[:40],
             "adjustment_history": self.adjustment_history[:30],
             "session_history": self.session_history[:20],

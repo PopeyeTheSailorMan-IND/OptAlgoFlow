@@ -46,7 +46,11 @@ export default function TickerBar({
       strike: best.strike,
       straddle_ltp: Math.round(bestPrice * 100) / 100,
       ce_ltp: Number(best.ce_ltp),
-      pe_ltp: Number(best.pe_ltp)
+      pe_ltp: Number(best.pe_ltp),
+      straddle_3m_change_pts: Number(best.straddle_3m_change_pts || 0),
+      straddle_3m_change_pct: Number(best.straddle_3m_change_pct || 0),
+      straddle_3m_ref_ltp: Number(best.straddle_3m_ref_ltp || 0),
+      straddle_3m_window_sec: Number(best.straddle_3m_window_sec || 0)
     };
   }, [strikes, isSensex, spotLtp]);
 
@@ -77,6 +81,36 @@ export default function TickerBar({
   const atmPeLtp = hasBackendLowest
     ? current.lowest_atm_pe_ltp
     : (lowestStrikeRow?.pe_ltp ?? (typeof current?.atm_pe_ltp === 'number' ? current.atm_pe_ltp : atmRow?.pe_ltp));
+
+  const matchedDisplayRow = Array.isArray(strikes)
+    ? strikes.find((r) => r && r.strike === displayAtmStrike)
+    : null;
+  const atm3mPts = Number(
+    matchedDisplayRow?.straddle_3m_change_pts ??
+      (hasBackendLowest
+        ? current?.lowest_atm_straddle_3m_change_pts
+        : lowestStrikeRow?.straddle_3m_change_pts) ??
+      0
+  );
+  const atm3mPct = Number(
+    matchedDisplayRow?.straddle_3m_change_pct ??
+      (hasBackendLowest
+        ? current?.lowest_atm_straddle_3m_change_pct
+        : lowestStrikeRow?.straddle_3m_change_pct) ??
+      0
+  );
+  const atm3mWinSec = Number(
+    matchedDisplayRow?.straddle_3m_window_sec ??
+      (hasBackendLowest
+        ? current?.lowest_atm_straddle_3m_window_sec
+        : lowestStrikeRow?.straddle_3m_window_sec) ??
+      0
+  );
+  const atm3mRefLtp = Number(matchedDisplayRow?.straddle_3m_ref_ltp ?? lowestStrikeRow?.straddle_3m_ref_ltp ?? 0);
+  const atm3mWinLabel =
+    atm3mWinSec >= 150 ? '3m' : atm3mWinSec >= 60 ? `${Math.round(atm3mWinSec / 60)}m` : atm3mWinSec > 0 ? `${atm3mWinSec}s` : '3m';
+  const isAtm3mDown = atm3mPts < -0.05;
+  const isAtm3mUp = atm3mPts > 0.05;
   const isWsStreaming =
     feedHealth?.feed_mode === 'WS_LIVE' ||
     (feedHealth?.is_connected && typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5);
@@ -145,6 +179,36 @@ export default function TickerBar({
                   : '---'}
               </span>
             </span>
+            {typeof atmPrice === 'number' && atmPrice > 0 && (
+              <span
+                title={
+                  atm3mRefLtp > 0
+                    ? `Straddle Price Change (${atm3mWinLabel}): ₹${atm3mRefLtp.toFixed(2)} → ₹${atmPrice.toFixed(2)} (${atm3mPts >= 0 ? '+' : ''}₹${atm3mPts.toFixed(2)} / ${atm3mPct >= 0 ? '+' : ''}${atm3mPct.toFixed(2)}%)`
+                    : `Straddle Price Change (${atm3mWinLabel}): tracking live`
+                }
+                className={`inline-flex items-center gap-1 tabular-nums font-extrabold px-2 py-0.5 rounded-full border text-[11px] shadow-2xs ${
+                  isAtm3mDown
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : isAtm3mUp
+                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                }`}
+              >
+                {isAtm3mDown ? (
+                  <TrendingDown className="w-3 h-3 text-emerald-600" />
+                ) : isAtm3mUp ? (
+                  <TrendingUp className="w-3 h-3 text-rose-600" />
+                ) : null}
+                <span>
+                  {isAtm3mDown
+                    ? `DOWN -₹${Math.abs(atm3mPts).toFixed(2)} (${atm3mPct.toFixed(2)}%)`
+                    : isAtm3mUp
+                      ? `UP +₹${atm3mPts.toFixed(2)} (+${atm3mPct.toFixed(2)}%)`
+                      : `FLAT ₹0.00`}
+                </span>
+                <span className="text-[9px] font-bold opacity-75 uppercase">· {atm3mWinLabel}</span>
+              </span>
+            )}
           </div>
         </div>
       </div>

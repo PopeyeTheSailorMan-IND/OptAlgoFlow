@@ -104,13 +104,13 @@ export function getUpcomingExpiry(instrument) {
   const currentDay = d.getDay();
   let daysToAdd = (targetDay - currentDay + 7) % 7;
   if (daysToAdd === 0) {
-    if (d.getHours() > 15 || (d.getHours() === 15 && d.getMinutes() >= 30)) {
+    if (d.getHours() > 15 || (d.getHours() === 15 && d.getMinutes() >= 45)) {
       daysToAdd = 7;
     }
   }
   const exp = new Date(d);
   exp.setDate(d.getDate() + daysToAdd);
-  exp.setHours(15, 30, 0, 0);
+  exp.setHours(15, 45, 0, 0);
   return exp;
 }
 
@@ -121,7 +121,7 @@ export function resolveExpiryDate(expiryStr, symbol, instrument) {
       const day = parseInt(m[1], 10);
       const month = parseInt(m[2], 10) - 1;
       const year = parseInt(m[3], 10);
-      const exp = new Date(year, month, day, 15, 30, 0, 0);
+      const exp = new Date(year, month, day, 15, 45, 0, 0);
       if (!Number.isNaN(exp.getTime()) && exp.getTime() >= Date.now() - 24 * 3600 * 1000) {
         return exp;
       }
@@ -166,7 +166,7 @@ export function extractExpiryFromPositions(positions, instrument) {
         let yr = parseInt(m1[3], 10);
         if (yr < 100) yr += 2000;
         if (monthMap[monStr] !== undefined) {
-          const exp = new Date(yr, monthMap[monStr], day, 15, 30, 0, 0);
+          const exp = new Date(yr, monthMap[monStr], day, 15, 45, 0, 0);
           if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
         }
       }
@@ -176,7 +176,7 @@ export function extractExpiryFromPositions(positions, instrument) {
         const monCode = m2[2];
         const day = parseInt(m2[3], 10);
         if (fyersMonthMap[monCode] !== undefined) {
-          const exp = new Date(yr, fyersMonthMap[monCode], day, 15, 30, 0, 0);
+          const exp = new Date(yr, fyersMonthMap[monCode], day, 15, 45, 0, 0);
           if (exp.getTime() >= Date.now() - 24 * 3600 * 1000) return exp;
         }
       }

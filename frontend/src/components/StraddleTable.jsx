@@ -176,7 +176,7 @@ export default function StraddleTable({
             <th colSpan={5} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
               PUT OPTIONS (PE)
             </th>
-            <th colSpan={3} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
+            <th colSpan={4} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
               STRADDLE (CE + PE)
             </th>
           </tr>
@@ -202,6 +202,9 @@ export default function StraddleTable({
 
             {/* Straddle Side */}
             <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/70">Straddle LTP</th>
+            <th className="py-2 px-3 text-indigo-800 font-bold bg-indigo-50/70 border-r border-indigo-100" title="Straddle price change over the last 3 minutes">
+              3m Chg
+            </th>
             <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/70 border-r border-indigo-100">Decay (%)</th>
             <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/90">1-Click Straddle</th>
           </tr>
@@ -225,6 +228,7 @@ export default function StraddleTable({
                 <td className="py-2.5 px-2 bg-rose-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-2 bg-rose-50/20 border-r border-slate-300"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-3 bg-indigo-50/30"><div className="h-4 bg-indigo-200/70 rounded mx-auto w-16" /></td>
+                <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2 px-3 bg-indigo-50/50"><div className="h-6 bg-indigo-200/60 rounded mx-auto w-28" /></td>
               </tr>
@@ -493,6 +497,57 @@ export default function StraddleTable({
                     )}
                     </div>
                   </td>
+
+                  {/* 10b. 3-Minute Straddle Price Change */}
+                  {(() => {
+                    const chgPts = Number(row.straddle_3m_change_pts || 0);
+                    const chgPct = Number(row.straddle_3m_change_pct || 0);
+                    const refLtp = Number(row.straddle_3m_ref_ltp || 0);
+                    const winSec = Number(row.straddle_3m_window_sec || 0);
+                    const winLabel =
+                      winSec >= 150 ? '3m' : winSec >= 60 ? `${Math.round(winSec / 60)}m` : winSec > 0 ? `${winSec}s` : '3m';
+                    const isDown = chgPts < -0.05;
+                    const isUp = chgPts > 0.05;
+
+                    return (
+                      <td className="py-2 px-2.5 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30">
+                        <span
+                          title={
+                            refLtp > 0
+                              ? `Last ${winLabel}: ₹${refLtp.toFixed(2)} → ₹${row.straddle_ltp.toFixed(2)} (${chgPts >= 0 ? '+' : ''}₹${chgPts.toFixed(2)} / ${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
+                              : `Tracking last ${winLabel} straddle movement`
+                          }
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold transition-all whitespace-nowrap ${
+                            isDown
+                              ? 'text-emerald-700 bg-emerald-100/80 border border-emerald-200/80'
+                              : isUp
+                                ? 'text-rose-700 bg-rose-100/80 border border-rose-200/80'
+                                : 'text-slate-500 bg-slate-100/80 border border-slate-200/70'
+                          }`}
+                        >
+                          {isDown ? (
+                            <>
+                              <span>▼</span>
+                              <span>−₹{Math.abs(chgPts).toFixed(2)}</span>
+                              <span className="text-[10px] font-semibold opacity-80">({chgPct.toFixed(2)}%)</span>
+                            </>
+                          ) : isUp ? (
+                            <>
+                              <span>▲</span>
+                              <span>+₹{chgPts.toFixed(2)}</span>
+                              <span className="text-[10px] font-semibold opacity-80">(+{chgPct.toFixed(2)}%)</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>•</span>
+                              <span>₹0.00</span>
+                              <span className="text-[10px] font-normal opacity-75">({winLabel})</span>
+                            </>
+                          )}
+                        </span>
+                      </td>
+                    );
+                  })()}
 
                   {/* 11. Straddle Decay (%) */}
                   <td className="py-2 px-3 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30">

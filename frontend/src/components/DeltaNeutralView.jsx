@@ -1,16 +1,25 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Activity,
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Clock,
+  Download,
+  Edit3,
+  FileSpreadsheet,
   FileText,
   Lock,
   Play,
   Pause,
   Plus,
   Power,
+  Receipt,
+  Save,
   Shield,
   Sliders,
   Trash2,
@@ -21,6 +30,7 @@ import {
 
 export default function DeltaNeutralView({
   deltaNeutralData,
+  apiBase = '',
   onStartAutomation,
   onStopAutomation,
   onSquareOffAll,
@@ -33,7 +43,25 @@ export default function DeltaNeutralView({
   const schedule = dn.schedule || {};
   const legs = dn.legs || {};
   const metrics = dn.metrics || { h_ltp: 0, l_ltp: 0, higher_side: null, lower_side: null, delta_diff_pct: 0, trigger_pct: 90 };
-  const pnl = dn.pnl || { realized_pnl: 0, unrealized_pnl: 0, day_net_pnl: 0 };
+  const pnl = dn.pnl || { realized_pnl: 0, unrealized_pnl: 0, day_net_pnl: 0, total_expenses: 0, net_after_expenses: 0 };
+  const expenses = dn.expenses || {
+    total_expenses: 0,
+    order_count: 0,
+    trade_count: 0,
+    total_turnover: 0,
+    expense_rate_pct: dn.expense_rate_pct ?? 0.13935
+  };
+  const todayTradeLogs = dn.trade_logs || [];
+  const calendarSummary = dn.calendar_summary || {
+    total_days: 0,
+    win_days: 0,
+    loss_days: 0,
+    win_rate_pct: 0,
+    total_gross_pnl: 0,
+    total_expenses: 0,
+    total_net_pnl: 0,
+    today_saved: false
+  };
   const closedLegs = dn.closed_legs || [];
   const adjustmentHistory = dn.adjustment_history || [];
   const sessionHistory = dn.session_history || [];
@@ -43,19 +71,95 @@ export default function DeltaNeutralView({
   const hasOpenLegs = Boolean(legs.short_ce || legs.short_pe || legs.hedge_ce || legs.hedge_pe);
   const inst = schedule.instrument || 'NIFTY';
   const lotSize = schedule.lot_size || (inst === 'SENSEX' ? 20 : 65);
+  const sessionDate = dn.session_date || new Date().toISOString().slice(0, 10);
 
   const [lotsInput, setLotsInput] = useState(dn.lots || 1);
-  const [historyTab, setHistoryTab] = useState('adjustments'); // 'adjustments' | 'closed' | 'sessions'
+  const [expenseRateInput, setExpenseRateInput] = useState(
+    dn.expense_rate_pct !== undefined ? dn.expense_rate_pct : 0.13935
+  );
+  const [showExpenseDetails, setShowExpenseDetails] = useState(false);
+  const [historyTab, setHistoryTab] = useState('adjustments'); // 'adjustments' | 'trades' | 'calendar' | 'closed' | 'sessions'
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showHolidayModal, setShowHolidayModal] = useState(false);
   const [newHolidayDate, setNewHolidayDate] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Calendar & Historical Trade Logs state
+  const [calendarData, setCalendarData] = useState({ entries: [], summary: calendarSummary });
+  const [calendarMonth, setCalendarMonth] = useState(() => {
+    const parts = sessionDate.split('-');
+    return {
+      year: parseInt(parts[0], 10) || new Date().getFullYear(),
+      month: (parseInt(parts[1], 10) || (new Date().getMonth() + 1)) - 1
+    };
+  });
+  const [selectedCalDate, setSelectedCalDate] = useState(sessionDate);
+  const [savingCalendar, setSavingCalendar] = useState(false);
+  const [showManualCalModal, setShowManualCalModal] = useState(false);
+  const [manualCalForm, setManualCalForm] = useState({
+    date: sessionDate,
+    instrument: inst,
+    lots: 1,
+    qty: lotSize,
+    gross_pnl: 0,
+    expenses: 0,
+    adjustments: 0,
+    notes: ''
+  });
+
+  const [historicalTrades, setHistoricalTrades] = useState([]);
+  const [tradeDates, setTradeDates] = useState([]);
+  const [tradeSummary, setTradeSummary] = useState(null);
+  const [tradeDateFilter, setTradeDateFilter] = useState('ALL');
+  const [loadingTrades, setLoadingTrades] = useState(false);
+  const [savingCsv, setSavingCsv] = useState(false);
 
   useEffect(() => {
     if (dn.lots !== undefined) {
       setLotsInput(dn.lots);
     }
   }, [dn.lots, dn.config_updated_at]);
+
+  useEffect(() => {
+    if (dn.expense_rate_pct !== undefined) {
+      setExpenseRateInput(dn.expense_rate_pct);
+    }
+  }, [dn.expense_rate_pct, dn.config_updated_at]);
+
+  const fetchCalendarData = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar`);
+      const json = await res.json();
+      if (json.success) {
+        setCalendarData({ entries: json.entries || [], summary: json.summary || calendarSummary });
+      }
+    } catch (err) {
+      console.error('Failed to fetch Delta Neutral calendar:', err);
+    }
+  }, [apiBase]);
+
+  const fetchTradeLogs = useCallback(async (dateFilterVal = tradeDateFilter) => {
+    setLoadingTrades(true);
+    try {
+      const q = dateFilterVal && dateFilterVal !== 'ALL' ? `?date=${encodeURIComponent(dateFilterVal)}` : '';
+      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs${q}`);
+      const json = await res.json();
+      if (json.success) {
+        setHistoricalTrades(json.trades || []);
+        setTradeDates(json.dates || []);
+        setTradeSummary(json.summary || null);
+      }
+    } catch (err) {
+      console.error('Failed to fetch Delta Neutral trade logs:', err);
+    } finally {
+      setLoadingTrades(false);
+    }
+  }, [apiBase, tradeDateFilter]);
+
+  useEffect(() => {
+    fetchCalendarData();
+    fetchTradeLogs(tradeDateFilter);
+  }, [fetchCalendarData, fetchTradeLogs, todayTradeLogs.length, calendarSummary.today_saved_at, dn.expense_rate_pct]);
 
   const formatInr = (val) => {
     const num = Number(val) || 0;
@@ -165,13 +269,209 @@ export default function DeltaNeutralView({
     onUpdateConfig?.({ custom_holidays: customHolidays.filter((d) => d !== dateStr) });
   };
 
+  const handleSaveExpenseRate = async () => {
+    const val = Math.max(0, Number(expenseRateInput) || 0);
+    await onUpdateConfig?.({ expense_rate_pct: val });
+    await fetchCalendarData();
+    await fetchTradeLogs(tradeDateFilter);
+    showToast?.('Expense Rate Updated', `Expenses recalculated as Turnover × ${val}%.`, 'success');
+  };
+
+  const handleSaveDayToCalendar = async (customPayload = null) => {
+    setSavingCalendar(true);
+    try {
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(customPayload || { date: sessionDate })
+      });
+      const json = await res.json();
+      if (json.success) {
+        if (json.calendar) setCalendarData(json.calendar);
+        await fetchTradeLogs(tradeDateFilter);
+        showToast?.('Saved to Calendar', json.message || 'Day P&L saved to Delta Neutral calendar.', 'success');
+      } else {
+        showToast?.('Save Failed', json.message || 'Could not save day P&L.', 'error');
+      }
+    } catch (err) {
+      showToast?.('Save Error', err.message, 'error');
+    } finally {
+      setSavingCalendar(false);
+    }
+  };
+
+  const handleDeleteCalendarEntry = async (dateStr) => {
+    try {
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/${encodeURIComponent(dateStr)}`, {
+        method: 'DELETE'
+      });
+      const json = await res.json();
+      if (json.success) {
+        if (json.calendar) setCalendarData(json.calendar);
+        showToast?.('Entry Removed', `Removed ${dateStr} from calendar.`, 'info');
+      }
+    } catch (err) {
+      showToast?.('Delete Error', err.message, 'error');
+    }
+  };
+
+  const handleSaveTradeLogsCsv = async () => {
+    setSavingCsv(true);
+    try {
+      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs/save-csv`, { method: 'POST' });
+      const json = await res.json();
+      if (json.success) {
+        await fetchTradeLogs(tradeDateFilter);
+        showToast?.(
+          'CSV Saved',
+          `Saved ${json.today_count} trades for ${json.date} (${json.total_historical_count} total in CSV).`,
+          'success'
+        );
+      }
+    } catch (err) {
+      showToast?.('CSV Save Error', err.message, 'error');
+    } finally {
+      setSavingCsv(false);
+    }
+  };
+
+  const handleDownloadCsv = (scope = 'all', specificDate = null) => {
+    const params = new URLSearchParams();
+    if (specificDate && specificDate !== 'ALL') {
+      params.set('date', specificDate);
+    } else {
+      params.set('scope', scope);
+    }
+    const url = `${apiBase}/api/delta-neutral/trade-logs/csv?${params.toString()}`;
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute(
+      'download',
+      specificDate && specificDate !== 'ALL'
+        ? `delta_neutral_trade_logs_${specificDate}.csv`
+        : scope === 'today'
+          ? `delta_neutral_trade_logs_${sessionDate}.csv`
+          : 'delta_neutral_trade_logs_all.csv'
+    );
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const openManualCalendarModal = (dateStr) => {
+    const existing = (calendarData.entries || []).find((e) => e.date === dateStr);
+    if (existing) {
+      setManualCalForm({
+        date: existing.date,
+        instrument: existing.instrument || inst,
+        lots: existing.lots || 1,
+        qty: existing.qty || lotSize,
+        gross_pnl: existing.gross_pnl ?? 0,
+        expenses: existing.expenses ?? 0,
+        adjustments: existing.adjustments ?? 0,
+        notes: existing.notes || ''
+      });
+    } else {
+      setManualCalForm({
+        date: dateStr || sessionDate,
+        instrument: inst,
+        lots: lotsInput || 1,
+        qty: (lotsInput || 1) * lotSize,
+        gross_pnl: dateStr === sessionDate ? Number(pnl.day_net_pnl || 0) : 0,
+        expenses: dateStr === sessionDate ? Number(expenses.total_expenses || 0) : 0,
+        adjustments: dateStr === sessionDate ? adjCount : 0,
+        notes: ''
+      });
+    }
+    setShowManualCalModal(true);
+  };
+
+  const calendarEntryMap = useMemo(() => {
+    const map = {};
+    (calendarData.entries || []).forEach((e) => {
+      if (e?.date) map[e.date] = e;
+    });
+    return map;
+  }, [calendarData.entries]);
+
+  const monthStats = useMemo(() => {
+    const ymPrefix = `${calendarMonth.year}-${String(calendarMonth.month + 1).padStart(2, '0')}`;
+    const monthEntries = (calendarData.entries || []).filter((e) => String(e.date || '').startsWith(ymPrefix));
+    const gross = monthEntries.reduce((a, e) => a + (Number(e.gross_pnl) || 0), 0);
+    const exp = monthEntries.reduce((a, e) => a + (Number(e.expenses) || 0), 0);
+    const net = monthEntries.reduce((a, e) => a + (Number(e.net_pnl_after_expenses ?? (Number(e.gross_pnl || 0) - Number(e.expenses || 0)))), 0);
+    const wins = monthEntries.filter((e) => Number(e.net_pnl_after_expenses || 0) > 0).length;
+    const losses = monthEntries.filter((e) => Number(e.net_pnl_after_expenses || 0) < 0).length;
+    return {
+      label: new Date(calendarMonth.year, calendarMonth.month, 1).toLocaleString('en-IN', { month: 'long', year: 'numeric' }),
+      days: monthEntries.length,
+      gross,
+      expenses: exp,
+      net,
+      wins,
+      losses
+    };
+  }, [calendarData.entries, calendarMonth]);
+
+  const calendarCells = useMemo(() => {
+    const firstDay = new Date(calendarMonth.year, calendarMonth.month, 1);
+    const daysInMonth = new Date(calendarMonth.year, calendarMonth.month + 1, 0).getDate();
+    // Monday-first grid (0 = Mon ... 6 = Sun)
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const cells = [];
+    for (let i = 0; i < startOffset; i += 1) {
+      cells.push(null);
+    }
+    for (let day = 1; day <= daysInMonth; day += 1) {
+      const dateStr = `${calendarMonth.year}-${String(calendarMonth.month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      cells.push({ day, dateStr, entry: calendarEntryMap[dateStr] || null });
+    }
+    return cells;
+  }, [calendarMonth, calendarEntryMap]);
+
+  const selectedCalEntry = calendarEntryMap[selectedCalDate] || null;
+
+  const renderColoredLogDetails = (text) => {
+    const raw = String(text || '');
+    if (!raw) return null;
+    // Highlight SELLING segments in Red and BUYING segments in Green
+    const pattern = /(SELL\s+\d+(?:CE|PE)\s+₹[\d,.]+(?:\s*&\s*\d+(?:CE|PE)\s+₹[\d,.]+)?|Sold\s+\d+(?:CE|PE)\s+@\s*₹[\d,.]+|Stepped\s+\d+(?:CE|PE)\s+1\s+strike\s+OTM\s+to\s+\d+(?:CE|PE)\s+@\s*₹[\d,.]+|matched\s+\d+(?:CE|PE)\s+@\s*₹[\d,.]+|BUY\s+\d+(?:CE|PE)(?:\s*\([^)]+\))?(?:\s*@\s*₹[\d,.]+)?|Bought\s+\d+(?:CE|PE)\s+@\s*₹[\d,.]+|Closed\s+(?:\d+(?:CE|PE)\s+@\s*₹[\d,.]+|higher\s+short|both\s+shorts)|Hedges\s+\d+(?:CE|PE)\s*\/\s*\d+(?:CE|PE))/gi;
+    const parts = raw.split(pattern);
+    return parts.map((part, i) => {
+      if (!part) return null;
+      const isSell = /^(SELL|Sold|Stepped|matched)\b/i.test(part);
+      const isBuy = /^(BUY|Bought|Closed|Hedges)\b/i.test(part);
+      if (isSell) {
+        return (
+          <span
+            key={i}
+            className="inline-block px-1.5 py-0.5 mx-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-extrabold"
+          >
+            {part}
+          </span>
+        );
+      }
+      if (isBuy) {
+        return (
+          <span
+            key={i}
+            className="inline-block px-1.5 py-0.5 mx-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-extrabold"
+          >
+            {part}
+          </span>
+        );
+      }
+      return <span key={i}>{part}</span>;
+    });
+  };
+
   const renderLegCard = (title, leg, isHedge = false) => {
     const isHigher = !isHedge && leg && metrics.higher_side === leg.opt_type;
     const isLower = !isHedge && leg && metrics.lower_side === leg.opt_type;
 
     return (
       <div
-        className={`rounded-xl border p-3.5 transition-all ${
+        className={`rounded-xl border p-4 transition-all ${
           leg
             ? isHedge
               ? 'bg-sky-50/70 border-sky-200 shadow-xs'
@@ -181,12 +481,12 @@ export default function DeltaNeutralView({
             : 'bg-slate-50/70 border-dashed border-slate-200'
         }`}
       >
-        <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
           <div className="flex items-center gap-2">
             <span
-              className={`text-[10px] font-black px-2 py-0.5 rounded uppercase tracking-wide ${
+              className={`text-[11px] font-black px-2.5 py-0.5 rounded uppercase tracking-wide ${
                 isHedge
-                  ? 'bg-sky-600 text-white'
+                  ? 'bg-emerald-600 text-white'
                   : 'bg-rose-600 text-white'
               }`}
             >
@@ -213,40 +513,56 @@ export default function DeltaNeutralView({
 
         {leg ? (
           <>
-            <div className="flex items-baseline justify-between mb-2">
+            <div className="flex items-baseline justify-between mb-3">
               <div>
-                <div className="text-base font-black text-slate-900">
+                <div className="text-lg font-black text-slate-900 tracking-tight">
                   {leg.instrument} {leg.strike} {leg.opt_type}
                 </div>
-                <div className="text-[11px] font-mono text-slate-500 truncate max-w-[240px]">
+                <div className="text-xs font-mono text-slate-500 truncate max-w-[260px]">
                   {leg.symbol}
                 </div>
               </div>
-              <div className={`text-base font-black font-mono ${pnlColor(leg.pnl)}`}>
+              <div className={`text-lg font-black font-mono ${pnlColor(leg.pnl)}`}>
                 {formatInr(leg.pnl)}
               </div>
             </div>
-            <div className="grid grid-cols-4 gap-2 pt-2 border-t border-slate-200/70 text-[11px]">
-              <div>
-                <div className="text-slate-400 font-semibold">Qty</div>
-                <div className="font-bold text-slate-800">{leg.qty} ({leg.lots}L)</div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2.5 border-t border-slate-200/80">
+              <div className="rounded-lg bg-white/95 border border-slate-200/90 px-3 py-2 shadow-2xs">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 mb-0.5">
+                  Qty
+                </div>
+                <div className="text-[15px] font-black font-mono text-slate-900 leading-tight whitespace-nowrap">
+                  {leg.qty} <span className="text-xs font-bold text-slate-500">({leg.lots}L)</span>
+                </div>
               </div>
-              <div>
-                <div className="text-slate-400 font-semibold">Entry</div>
-                <div className="font-bold font-mono text-slate-800">₹{Number(leg.entry_price || 0).toFixed(2)}</div>
+              <div className="rounded-lg bg-white/95 border border-slate-200/90 px-3 py-2 shadow-2xs">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 mb-0.5">
+                  Entry
+                </div>
+                <div className="text-[15px] font-black font-mono text-slate-900 leading-tight whitespace-nowrap">
+                  ₹{Number(leg.entry_price || 0).toFixed(2)}
+                </div>
               </div>
-              <div>
-                <div className="text-slate-400 font-semibold">Live LTP</div>
-                <div className="font-bold font-mono text-slate-900">₹{Number(leg.current_ltp || 0).toFixed(2)}</div>
+              <div className="rounded-lg bg-white/95 border border-indigo-200/90 px-3 py-2 shadow-2xs">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-600 mb-0.5">
+                  Live LTP
+                </div>
+                <div className="text-[15px] font-black font-mono text-indigo-700 leading-tight whitespace-nowrap">
+                  ₹{Number(leg.current_ltp || 0).toFixed(2)}
+                </div>
               </div>
-              <div>
-                <div className="text-slate-400 font-semibold">Time</div>
-                <div className="font-semibold font-mono text-slate-600">{leg.entry_time || '--'}</div>
+              <div className="rounded-lg bg-white/95 border border-slate-200/90 px-3 py-2 shadow-2xs">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 mb-0.5">
+                  Time
+                </div>
+                <div className="text-[15px] font-black font-mono text-slate-800 leading-tight whitespace-nowrap">
+                  {leg.entry_time || '--'}
+                </div>
               </div>
             </div>
           </>
         ) : (
-          <div className="py-4 text-center text-xs text-slate-400 font-medium">
+          <div className="py-5 text-center text-sm text-slate-400 font-medium">
             No active {title.toLowerCase()} leg
           </div>
         )}
@@ -370,6 +686,41 @@ export default function DeltaNeutralView({
             >
               <Power className="w-3.5 h-3.5" />
               Square Off All
+            </button>
+
+            {/* Quick Save Day P&L to Calendar */}
+            <button
+              type="button"
+              disabled={savingCalendar}
+              onClick={() => handleSaveDayToCalendar()}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black border shadow-xs transition-all disabled:opacity-50 ${
+                calendarSummary.today_saved
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
+                  : 'bg-indigo-600 text-white border-indigo-700 hover:bg-indigo-700'
+              }`}
+              title="Save today's Delta Neutral Gross P&L, Expenses & Net Profit into P&L Calendar & CSV"
+            >
+              {calendarSummary.today_saved ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {savingCalendar
+                ? 'Saving...'
+                : calendarSummary.today_saved
+                  ? 'Day Saved ✓'
+                  : 'Save Day P&L'}
+            </button>
+
+            {/* Quick Download CSV */}
+            <button
+              type="button"
+              onClick={() => handleDownloadCsv('all')}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-bold shadow-2xs"
+              title="Download Historical Delta Neutral Trade Logs CSV"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+              CSV
             </button>
 
             {/* Rules & Holiday Buttons */}
@@ -509,13 +860,13 @@ export default function DeltaNeutralView({
           </div>
         </div>
 
-        {/* Card 3: P&L Accounting & Session Clock */}
+        {/* Card 3: P&L Accounting, Expenses & Net After Charges */}
         <div className="glass-panel rounded-2xl p-4 border border-slate-200/80">
           <div className="flex items-center justify-between mb-2">
             <div className="flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-emerald-600" />
               <span className="text-xs font-black uppercase tracking-wider text-slate-700">
-                Day Net P&L
+                Day P&amp;L &amp; Expenses
               </span>
             </div>
             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-500">
@@ -523,19 +874,92 @@ export default function DeltaNeutralView({
             </span>
           </div>
 
-          <div className="flex items-baseline justify-between gap-2 my-1.5">
-            <div className={`text-2xl font-black font-mono ${pnlColor(pnl.day_net_pnl)}`}>
-              {formatInr(pnl.day_net_pnl)}
-            </div>
-            {profitLockTarget > 0 && (
-              <div className="text-right text-[11px] font-mono">
-                <span className="font-bold text-emerald-700">75% Lock: {formatInr(profitLockTarget)}</span>
-                <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
+          <div className="flex items-start justify-between gap-2 my-1">
+            <div>
+              <div className="text-[10px] font-bold uppercase text-slate-400">Net After Expenses</div>
+              <div className={`text-2xl font-black font-mono leading-tight ${pnlColor(pnl.net_after_expenses)}`}>
+                {formatInr(pnl.net_after_expenses)}
               </div>
-            )}
+              <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                Gross:{' '}
+                <span className={`font-extrabold ${pnlColor(pnl.day_net_pnl)}`}>
+                  {formatInr(pnl.day_net_pnl)}
+                </span>
+                <span className="text-slate-300 mx-1.5">|</span>
+                Exp:{' '}
+                <span className="font-extrabold text-rose-600">
+                  −₹{Number(expenses.total_expenses || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+            </div>
+            <div className="text-right space-y-1">
+              {profitLockTarget > 0 && (
+                <div className="text-[11px] font-mono">
+                  <span className="font-bold text-emerald-700">75% Lock: {formatInr(profitLockTarget)}</span>
+                  <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowExpenseDetails((v) => !v)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-extrabold transition-colors"
+              >
+                <Receipt className="w-3 h-3" />
+                {expenses.expense_rate_pct ?? 0.13935}% Turnover Exp
+                {showExpenseDetails ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-4 gap-2 pt-2.5 border-t border-slate-200/70 text-xs">
+          {showExpenseDetails && (
+            <div className="mt-2 mb-2 rounded-xl bg-slate-50 border border-slate-200 p-2.5 text-[11px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
+                <span className="font-extrabold text-slate-700">
+                  Formula: Total Turnover × {expenses.expense_rate_pct ?? 0.13935}%
+                </span>
+                <div className="flex items-center gap-1">
+                  <span className="text-[10px] font-bold text-slate-500">Rate %</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.00001"
+                    value={expenseRateInput}
+                    onChange={(e) => setExpenseRateInput(e.target.value)}
+                    className="w-20 px-1.5 py-0.5 text-[11px] font-mono font-bold bg-white border border-slate-300 rounded-md text-right"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveExpenseRate}
+                    className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700"
+                  >
+                    Set
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 font-mono">
+                <div className="bg-white rounded-lg p-1.5 border border-slate-200">
+                  <div className="text-[9px] font-sans font-bold text-slate-400 uppercase">Trades / Orders</div>
+                  <div className="font-bold text-slate-800">
+                    {expenses.trade_count || 0} ({expenses.order_count || 0} ord)
+                  </div>
+                </div>
+                <div className="bg-white rounded-lg p-1.5 border border-slate-200">
+                  <div className="text-[9px] font-sans font-bold text-slate-400 uppercase">Total Turnover</div>
+                  <div className="font-bold text-slate-800">
+                    ₹{Number(expenses.total_turnover || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                </div>
+                <div className="bg-white rounded-lg p-1.5 border border-slate-200">
+                  <div className="text-[9px] font-sans font-bold text-slate-400 uppercase">Expenses ({expenses.expense_rate_pct ?? 0.13935}%)</div>
+                  <div className="font-bold text-rose-600">
+                    ₹{Number(expenses.total_expenses || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-4 gap-2 pt-2 border-t border-slate-200/70 text-xs">
             <div>
               <div className="text-[10px] font-bold text-slate-400 uppercase">Realized</div>
               <div className={`font-black font-mono ${pnlColor(pnl.realized_pnl)}`}>
@@ -585,12 +1009,14 @@ export default function DeltaNeutralView({
         </div>
       </div>
 
-      {/* History & Audit Tables */}
+      {/* History, P&L Calendar & CSV Trade Logs */}
       <div className="glass-panel rounded-2xl p-4 border border-slate-200/80">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-slate-200/80 pb-2">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {[
               { id: 'adjustments', label: `Adjustment Log (${adjustmentHistory.length})` },
+              { id: 'trades', label: `Trade Logs · CSV (${historicalTrades.length || todayTradeLogs.length})` },
+              { id: 'calendar', label: `P&L Calendar (${(calendarData.entries || []).length})` },
               { id: 'closed', label: `Closed Legs (${closedLegs.length})` },
               { id: 'sessions', label: `Session History (${sessionHistory.length})` }
             ].map((t) => (
@@ -608,7 +1034,473 @@ export default function DeltaNeutralView({
               </button>
             ))}
           </div>
+          <div className="flex items-center gap-2 text-[11px] font-mono">
+            <span className="text-slate-500 font-sans font-bold">Strategy Total Net:</span>
+            <span className={`font-black ${pnlColor(calendarData.summary?.total_net_pnl)}`}>
+              {formatInr(calendarData.summary?.total_net_pnl || 0)}
+            </span>
+          </div>
         </div>
+
+        {historyTab === 'trades' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50/90 border border-slate-200 rounded-xl p-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="font-bold text-slate-600">Date Filter:</label>
+                <select
+                  value={tradeDateFilter}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setTradeDateFilter(next);
+                    fetchTradeLogs(next);
+                  }}
+                  className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-mono font-bold text-slate-800"
+                >
+                  <option value="ALL">All Historical Dates ({tradeDates.length} days)</option>
+                  {tradeDates.map((d) => (
+                    <option key={d} value={d}>
+                      {d} {d === sessionDate ? '(Today)' : ''}
+                    </option>
+                  ))}
+                </select>
+                {tradeSummary && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono ml-1">
+                    <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 font-bold">
+                      {tradeSummary.trade_count || 0} Trades ({tradeSummary.order_count || 0} Ord)
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-rose-700 font-bold">
+                      Exp: −₹{Number(tradeSummary.total_expenses || 0).toFixed(2)}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded bg-white border border-slate-200 font-black ${pnlColor(tradeSummary.gross_pnl)}`}>
+                      Gross: {formatInr(tradeSummary.gross_pnl || 0)}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded bg-white border border-slate-200 font-black ${pnlColor(tradeSummary.net_pnl_after_expenses)}`}>
+                      Net: {formatInr(tradeSummary.net_pnl_after_expenses || 0)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingCsv}
+                  onClick={handleSaveTradeLogsCsv}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs disabled:opacity-50"
+                  title="Save & sync today's trades into backend/data/delta_neutral_trade_logs.csv"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {savingCsv ? 'Saving CSV...' : 'Save CSV to Disk'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadCsv('all', tradeDateFilter)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs"
+                  title="Download formatted CSV for Excel / Google Sheets"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download {tradeDateFilter === 'ALL' ? 'All History CSV' : `${tradeDateFilter} CSV`}
+                </button>
+              </div>
+            </div>
+
+            {loadingTrades && historicalTrades.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">Loading historical trade logs...</div>
+            ) : historicalTrades.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">
+                No Delta Neutral trades logged yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-96 border border-slate-200 rounded-xl">
+                <table className="w-full text-[11px] text-left">
+                  <thead className="text-[10px] uppercase text-slate-500 bg-slate-50 border-b border-slate-200 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-2.5">Date &amp; Time</th>
+                      <th className="py-2 px-2.5">Symbol</th>
+                      <th className="py-2 px-2.5">Side / Role</th>
+                      <th className="py-2 px-2.5">Action</th>
+                      <th className="py-2 px-2.5 text-right">Qty</th>
+                      <th className="py-2 px-2.5 text-right">Price</th>
+                      <th className="py-2 px-2.5 text-right">Turnover</th>
+                      <th className="py-2 px-2.5 text-right">Rate</th>
+                      <th className="py-2 px-2.5 text-right">Expenses</th>
+                      <th className="py-2 px-2.5 text-right">Gross P&amp;L</th>
+                      <th className="py-2 px-2.5 text-right">Spot</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white">
+                    {historicalTrades.map((tr, idx) => {
+                      const isSell = String(tr.side || '').toUpperCase() === 'SELL';
+                      return (
+                        <tr key={tr.trade_id || idx} className="hover:bg-slate-50/70">
+                          <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">
+                            <span className="font-bold text-slate-800">{tr.date}</span>{' '}
+                            <span className="text-slate-500">{tr.time}</span>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {tr.symbol}
+                          </td>
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                            <span
+                              className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-black mr-1 ${
+                                isSell ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                              }`}
+                            >
+                              {tr.side}
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-500">{tr.role}</span>
+                          </td>
+                          <td className="py-1.5 px-2.5 text-slate-600 font-semibold whitespace-nowrap">
+                            {tr.action_type}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono">
+                            {tr.qty} <span className="text-slate-400">({tr.lots}L)</span>
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold">
+                            ₹{Number(tr.price || 0).toFixed(2)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-700">
+                            ₹{Number(tr.turnover || 0).toFixed(2)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">
+                            {Number(tr.expense_rate_pct ?? 0.13935)}%
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-rose-600">
+                            ₹{Number(tr.total_expense || 0).toFixed(2)}
+                          </td>
+                          <td className={`py-1.5 px-2.5 text-right font-mono font-black ${pnlColor(tr.gross_pnl)}`}>
+                            {Number(tr.gross_pnl || 0) !== 0 ? formatInr(tr.gross_pnl) : '--'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">
+                            {tr.spot ? Number(tr.spot).toFixed(1) : '--'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {historyTab === 'calendar' && (
+          <div className="space-y-4">
+            {/* Lifetime & Month Strategy Totals */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Lifetime Net Profit</div>
+                <div className={`text-lg font-black font-mono ${pnlColor(calendarData.summary?.total_net_pnl)}`}>
+                  {formatInr(calendarData.summary?.total_net_pnl || 0)}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  After all expenses ({calendarData.summary?.total_days || 0} days)
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Lifetime Gross P&amp;L</div>
+                <div className={`text-lg font-black font-mono ${pnlColor(calendarData.summary?.total_gross_pnl)}`}>
+                  {formatInr(calendarData.summary?.total_gross_pnl || 0)}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  Before brokerage &amp; taxes
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Total Expenses Paid</div>
+                <div className="text-lg font-black font-mono text-rose-600">
+                  −₹{Number(calendarData.summary?.total_expenses || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  {calendarData.summary?.total_trades || 0} logged trades
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Win Rate (Net)</div>
+                <div className="text-lg font-black font-mono text-slate-900">
+                  {Number(calendarData.summary?.win_rate_pct || 0).toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  {calendarData.summary?.win_days || 0}W / {calendarData.summary?.loss_days || 0}L
+                </div>
+              </div>
+              <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 p-3">
+                <div className="text-[10px] font-bold uppercase text-indigo-700">{monthStats.label}</div>
+                <div className={`text-lg font-black font-mono ${pnlColor(monthStats.net)}`}>
+                  {formatInr(monthStats.net)}
+                </div>
+                <div className="text-[10px] text-indigo-700/80 mt-0.5">
+                  G: {formatInr(monthStats.gross)} · E: ₹{monthStats.expenses.toFixed(0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              {/* Interactive Monthly Grid */}
+              <div className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCalendarMonth((prev) =>
+                          prev.month === 0
+                            ? { year: prev.year - 1, month: 11 }
+                            : { year: prev.year, month: prev.month - 1 }
+                        )
+                      }
+                      className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="text-sm font-black text-slate-900 min-w-[140px] text-center">
+                      {monthStats.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCalendarMonth((prev) =>
+                          prev.month === 11
+                            ? { year: prev.year + 1, month: 0 }
+                            : { year: prev.year, month: prev.month + 1 }
+                        )
+                      }
+                      className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parts = sessionDate.split('-');
+                        setCalendarMonth({
+                          year: parseInt(parts[0], 10),
+                          month: parseInt(parts[1], 10) - 1
+                        });
+                        setSelectedCalDate(sessionDate);
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCalendar}
+                      onClick={() => handleSaveDayToCalendar()}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {calendarSummary.today_saved ? 'Update Today' : 'Save Today'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-7 gap-1.5 text-center text-[10px] font-black uppercase text-slate-400 mb-1.5">
+                  {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
+                    <div key={d} className="py-1">
+                      {d}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-7 gap-1.5">
+                  {calendarCells.map((cell, idx) => {
+                    if (!cell) {
+                      return <div key={`empty-${idx}`} className="h-20 rounded-xl bg-slate-50/40" />;
+                    }
+                    const e = cell.entry;
+                    const isSelected = selectedCalDate === cell.dateStr;
+                    const isToday = cell.dateStr === sessionDate;
+                    const netVal = e ? Number(e.net_pnl_after_expenses ?? (Number(e.gross_pnl || 0) - Number(e.expenses || 0))) : 0;
+                    const grossVal = e ? Number(e.gross_pnl || 0) : 0;
+
+                    let cardCls = 'bg-slate-50/70 border-slate-200/80 hover:border-slate-300';
+                    if (e) {
+                      if (netVal > 0) {
+                        cardCls = 'bg-emerald-50/90 border-emerald-300 hover:border-emerald-400';
+                      } else if (netVal < 0 && grossVal > 0) {
+                        cardCls = 'bg-amber-50/90 border-amber-300 hover:border-amber-400';
+                      } else if (netVal < 0) {
+                        cardCls = 'bg-rose-50/90 border-rose-300 hover:border-rose-400';
+                      } else {
+                        cardCls = 'bg-slate-100 border-slate-300';
+                      }
+                    }
+
+                    return (
+                      <button
+                        key={cell.dateStr}
+                        type="button"
+                        onClick={() => setSelectedCalDate(cell.dateStr)}
+                        className={`h-20 rounded-xl border p-1.5 text-left flex flex-col justify-between transition-all ${cardCls} ${
+                          isSelected ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between w-full">
+                          <span
+                            className={`text-[11px] font-black ${
+                              isToday
+                                ? 'px-1.5 py-0.2 rounded bg-indigo-600 text-white'
+                                : 'text-slate-700'
+                            }`}
+                          >
+                            {cell.day}
+                          </span>
+                          {e && (
+                            <span className="text-[9px] font-extrabold px-1 rounded bg-white/80 text-slate-600 border border-slate-200">
+                              {e.instrument}
+                            </span>
+                          )}
+                        </div>
+                        {e ? (
+                          <div className="space-y-0.5">
+                            <div className={`text-[11px] font-black font-mono leading-tight truncate ${pnlColor(netVal)}`}>
+                              {netVal >= 0 ? '+' : '-'}₹{Math.abs(netVal).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                            </div>
+                            <div className="text-[9px] font-mono text-slate-500 truncate">
+                              G:{grossVal >= 0 ? '+' : ''}{grossVal.toFixed(0)} E:{Number(e.expenses || 0).toFixed(0)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-[9px] text-slate-300 font-medium">--</div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Selected Day Inspector */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col justify-between space-y-3">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                    <div>
+                      <div className="text-[10px] font-bold uppercase text-slate-400">Selected Date</div>
+                      <div className="text-base font-black font-mono text-slate-900">
+                        {selectedCalDate} {selectedCalDate === sessionDate ? '(Today)' : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openManualCalendarModal(selectedCalDate)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      {selectedCalEntry ? 'Edit' : 'Add Entry'}
+                    </button>
+                  </div>
+
+                  {selectedCalEntry ? (
+                    <div className="space-y-2 text-xs">
+                      <div className="flex items-baseline justify-between bg-white rounded-xl p-2.5 border border-slate-200">
+                        <div>
+                          <div className="text-[10px] font-bold text-slate-400 uppercase">Net After Expenses</div>
+                          <div className={`text-xl font-black font-mono ${pnlColor(selectedCalEntry.net_pnl_after_expenses)}`}>
+                            {formatInr(selectedCalEntry.net_pnl_after_expenses)}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono text-[11px]">
+                          <div>
+                            Gross:{' '}
+                            <span className={`font-black ${pnlColor(selectedCalEntry.gross_pnl)}`}>
+                              {formatInr(selectedCalEntry.gross_pnl)}
+                            </span>
+                          </div>
+                          <div className="text-rose-600 font-bold">
+                            Exp: −₹{Number(selectedCalEntry.expenses || 0).toFixed(2)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="bg-white rounded-lg p-2 border border-slate-200">
+                          <div className="text-[9px] font-bold uppercase text-slate-400">Instrument &amp; Size</div>
+                          <div className="font-black text-slate-800">
+                            {selectedCalEntry.instrument} · {selectedCalEntry.lots}L ({selectedCalEntry.qty}q)
+                          </div>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-200">
+                          <div className="text-[9px] font-bold uppercase text-slate-400">Adjustments / Trades</div>
+                          <div className="font-black text-slate-800">
+                            {selectedCalEntry.adjustments || 0} Adj · {selectedCalEntry.trade_count || 0} Trades
+                          </div>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-200">
+                          <div className="text-[9px] font-bold uppercase text-slate-400">Exit Reason</div>
+                          <div className="font-bold text-slate-700 truncate">{selectedCalEntry.exit_reason || '--'}</div>
+                        </div>
+                        <div className="bg-white rounded-lg p-2 border border-slate-200">
+                          <div className="text-[9px] font-bold uppercase text-slate-400">Exit Time</div>
+                          <div className="font-mono font-bold text-slate-700">{selectedCalEntry.exit_time || '--'}</div>
+                        </div>
+                      </div>
+
+                      {selectedCalEntry.notes && (
+                        <div className="bg-white rounded-lg p-2 border border-slate-200 text-[11px] text-slate-600">
+                          <span className="font-bold text-slate-700">Notes: </span>
+                          {selectedCalEntry.notes}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="py-6 text-center space-y-2">
+                      <div className="text-xs text-slate-500">
+                        No P&amp;L saved in calendar for <strong>{selectedCalDate}</strong>.
+                      </div>
+                      {selectedCalDate === sessionDate && (
+                        <button
+                          type="button"
+                          disabled={savingCalendar}
+                          onClick={() => handleSaveDayToCalendar()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          Save Today ({formatInr(pnl.net_after_expenses)} Net)
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {selectedCalEntry && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTradeDateFilter(selectedCalDate);
+                          fetchTradeLogs(selectedCalDate);
+                          setHistoryTab('trades');
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50"
+                      >
+                        View Trades
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadCsv('date', selectedCalDate)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50"
+                      >
+                        <Download className="w-3 h-3" /> CSV
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCalendarEntry(selectedCalDate)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold text-rose-600 hover:bg-rose-50"
+                      title="Delete calendar entry"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {historyTab === 'adjustments' && (
           adjustmentHistory.length === 0 ? (
@@ -616,24 +1508,50 @@ export default function DeltaNeutralView({
               No entries or adjustments recorded today yet.
             </div>
           ) : (
-            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
               {adjustmentHistory.map((item, idx) => (
-                <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2">
                       <span className="font-black px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px]">
                         {item.type}
                       </span>
-                      <span className="font-mono font-bold text-slate-600">{item.time}</span>
+                      <span className="font-mono font-bold text-slate-700">{item.time}</span>
                       {item.spot && (
-                        <span className="text-slate-500">Spot: {item.spot}</span>
+                        <span className="text-slate-600 font-semibold">Spot: {item.spot}</span>
                       )}
                     </div>
                     <span className={`font-mono font-black ${pnlColor(item.realized_pnl_after)}`}>
                       Realized: {formatInr(item.realized_pnl_after)}
                     </span>
                   </div>
-                  <p className="text-slate-700 leading-relaxed">{item.details}</p>
+                  {Array.isArray(item.actions) && item.actions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+                      {item.actions.map((act, aIdx) => {
+                        const isSell = String(act?.side || '').toUpperCase() === 'SELL';
+                        return (
+                          <span
+                            key={aIdx}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-mono text-[11px] font-extrabold ${
+                              isSell
+                                ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                : 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                            }`}
+                          >
+                            <span
+                              className={`px-1 py-0.2 rounded text-[9px] font-black text-white ${
+                                isSell ? 'bg-rose-600' : 'bg-emerald-600'
+                              }`}
+                            >
+                              {isSell ? 'SELL' : 'BUY'}
+                            </span>
+                            <span>{String(act?.text || '').replace(/^(BUY|SELL)\s+/i, '')}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <p className="text-slate-700 leading-relaxed">{renderColoredLogDetails(item.details)}</p>
                 </div>
               ))}
             </div>
@@ -663,7 +1581,16 @@ export default function DeltaNeutralView({
                 <tbody className="divide-y divide-slate-100">
                   {closedLegs.map((cl, idx) => (
                     <tr key={idx}>
-                      <td className="py-2 pr-3 font-bold">{cl.side} ({cl.role})</td>
+                      <td className="py-2 pr-3 font-bold">
+                        <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-black mr-1.5 ${
+                          String(cl.side || '').toUpperCase() === 'SELL'
+                            ? 'bg-rose-100 text-rose-700'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}>
+                          {cl.side}
+                        </span>
+                        <span className="text-slate-600">({cl.role})</span>
+                      </td>
                       <td className="py-2 pr-3 font-mono font-semibold text-slate-800">{cl.symbol}</td>
                       <td className="py-2 pr-3">{cl.qty}</td>
                       <td className="py-2 pr-3 font-mono">₹{Number(cl.entry_price).toFixed(2)}</td>
@@ -831,6 +1758,151 @@ export default function DeltaNeutralView({
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual / Edit Calendar Entry Modal */}
+      {showManualCalModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 mb-3">
+              <h3 className="text-base font-black text-slate-900">
+                Save / Edit Calendar P&amp;L ({manualCalForm.date})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowManualCalModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Date</label>
+                  <input
+                    type="date"
+                    value={manualCalForm.date}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, date: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Instrument</label>
+                  <select
+                    value={manualCalForm.instrument}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, instrument: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold"
+                  >
+                    <option value="NIFTY">NIFTY</option>
+                    <option value="SENSEX">SENSEX</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Lots</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={manualCalForm.lots}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, lots: parseInt(e.target.value, 10) || 1 }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Qty</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={manualCalForm.qty}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, qty: parseInt(e.target.value, 10) || 0 }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Adjustments</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={manualCalForm.adjustments}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, adjustments: parseInt(e.target.value, 10) || 0 }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Gross P&amp;L (₹)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={manualCalForm.gross_pnl}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, gross_pnl: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">Expenses (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={manualCalForm.expenses}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, expenses: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between">
+                <span className="font-bold text-slate-600">Net After Expenses:</span>
+                <span
+                  className={`font-mono font-black ${pnlColor(
+                    (Number(manualCalForm.gross_pnl) || 0) - (Number(manualCalForm.expenses) || 0)
+                  )}`}
+                >
+                  {formatInr((Number(manualCalForm.gross_pnl) || 0) - (Number(manualCalForm.expenses) || 0))}
+                </span>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 mb-1">Notes</label>
+                <textarea
+                  rows={2}
+                  value={manualCalForm.notes}
+                  onChange={(e) => setManualCalForm((p) => ({ ...p, notes: e.target.value }))}
+                  placeholder="Optional trade notes for this session..."
+                  className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowManualCalModal(false)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCalendar}
+                  onClick={async () => {
+                    await handleSaveDayToCalendar({
+                      ...manualCalForm,
+                      manual: true,
+                      gross_pnl: Number(manualCalForm.gross_pnl) || 0,
+                      expenses: Number(manualCalForm.expenses) || 0
+                    });
+                    setSelectedCalDate(manualCalForm.date);
+                    setShowManualCalModal(false);
+                  }}
+                  className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                >
+                  Save Entry
+                </button>
               </div>
             </div>
           </div>
