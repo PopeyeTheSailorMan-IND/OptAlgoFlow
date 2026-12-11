@@ -101,8 +101,9 @@ class DeltaNeutralStrangleEngine:
        - Adjustments #2, #3... (CONSERVATIVE): Step Higher side 1 strike further OTM -> new_high_ltp;
          pick Lower-side OTM short leg closest to new_high_ltp (tie: higher premium).
          Skip Same Lower Strike: if new_low_strike == old_low_strike, keep existing Lower leg open and only roll Higher leg.
-    5. Daily 75% Profit-Lock & 15:20:00 EOD Exit:
-       - If day_net_pnl >= 0.75 * initial_credit: Square Off All immediately (shorts first, then hedges) and stop for day.
+    5. Daily 0.75% Margin Profit-Lock & 15:20:00 EOD Exit:
+       - Margin per lot = ₹1,00,000. Target = 0.75% of deployed margin (₹750/lot).
+       - If day_net_pnl >= profit_lock_target: Square Off All immediately (shorts first, then hedges) and stop for day.
        - At 15:20:00 IST: unconditionally square off Short legs FIRST, then Buy Hedges.
     """
 
@@ -117,7 +118,8 @@ class DeltaNeutralStrangleEngine:
         self.eod_exit_time: str = "15:20:00"
         self.trigger_pct: float = 90.0
         self.floor_pct_of_min_p: float = 0.30
-        self.profit_lock_pct: float = 75.0
+        self.margin_per_lot: float = 100000.0
+        self.profit_lock_margin_pct: float = 0.75  # 0.75% of deployed margin (₹750 per ₹1,00,000 lot)
         self.expense_rate_pct: float = 0.13935  # Total expenses = Turnover * 0.13935%
 
         # State: IDLE, ARMED_WAITING_0916, IN_TRADE, PAUSED, PROFIT_LOCKED, EOD_SQUARED_OFF, SQUARED_OFF
@@ -158,6 +160,11 @@ class DeltaNeutralStrangleEngine:
         self.unrealized_pnl: float = 0.0
         self.day_net_pnl: float = 0.0
         self.net_pnl_after_expenses: float = 0.0
+        self.day_max_profit: Optional[float] = None
+        self.day_max_loss: Optional[float] = None
+        self.day_max_profit_time: str = ""
+        self.day_max_loss_time: str = ""
+        self._last_extrema_save_ts: float = 0.0
         self.expense_summary: Dict[str, Any] = self._empty_expense_summary()
         self.closed_legs: List[Dict[str, Any]] = []
         self.trade_logs: List[Dict[str, Any]] = []
@@ -300,7 +307,7 @@ class DeltaNeutralStrangleEngine:
         inst = (instrument or "NIFTY").upper()
         q = max(0, int(qty or 0))
         p = max(0.0, float(price or 0.0))
-        freeze = int(settings.FREEZE_LIMITS.get(inst, 975 if inst == "NIFTY" else 1000))
+        freeze = int(settings.FREEZE_LIMITS.get(inst, 1625 if inst == "NIFTY" else 1000))
         orders = (
             int(order_count)
             if order_count and int(order_count) > 0
@@ -732,6 +739,10 @@ class DeltaNeutralStrangleEngine:
                     "gross_pnl": gross,
                     "realized_pnl": gross,
                     "unrealized_pnl": 0.0,
+                    "max_profit": None,
+                    "max_loss": None,
+                    "max_profit_time": "",
+                    "max_loss_time": "",
                     "expenses": 0.0,
                     "expense_breakdown": self._empty_expense_summary(),
                     "net_pnl_after_expenses": gross,
@@ -768,11 +779,22 @@ class DeltaNeutralStrangleEngine:
 
         best_day = None
         worst_day = None
+        peak_intraday_day = None
+        worst_intraday_day = None
         if entries:
             best_e = max(entries, key=lambda e: float(e.get("net_pnl_after_expenses") or 0.0))
             worst_e = min(entries, key=lambda e: float(e.get("net_pnl_after_expenses") or 0.0))
             best_day = {"date": best_e["date"], "net_pnl": round(float(best_e.get("net_pnl_after_expenses") or 0.0), 2)}
             worst_day = {"date": worst_e["date"], "net_pnl": round(float(worst_e.get("net_pnl_after_expenses") or 0.0), 2)}
+
+            with_max_p = [e for e in entries if e.get("max_profit") is not None]
+            if with_max_p:
+                pk = max(with_max_p, key=lambda e: float(e.get("max_profit")))
+                peak_intraday_day = {"date": pk["date"], "max_profit": round(float(pk["max_profit"]), 2)}
+            with_max_l = [e for e in entries if e.get("max_loss") is not None]
+            if with_max_l:
+                tr = min(with_max_l, key=lambda e: float(e.get("max_loss")))
+                worst_intraday_day = {"date": tr["date"], "max_loss": round(float(tr["max_loss"]), 2)}
 
         today_entry = self.calendar_history.get(self.session_date)
         return {
@@ -786,6 +808,8 @@ class DeltaNeutralStrangleEngine:
             "total_trades": total_trades,
             "best_day": best_day,
             "worst_day": worst_day,
+            "peak_intraday_day": peak_intraday_day,
+            "worst_intraday_day": worst_intraday_day,
             "today_saved": today_entry is not None,
             "today_saved_at": today_entry.get("saved_at") if today_entry else None,
         }
@@ -806,11 +830,33 @@ class DeltaNeutralStrangleEngine:
             exit_time = ""
             if self.adjustment_history:
                 latest = self.adjustment_history[0]
-                if latest.get("type") in ("MANUAL_SQUARE_OFF", "PROFIT_LOCK_75", "EOD_1520"):
+                if latest.get("type") in ("MANUAL_SQUARE_OFF", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75", "EOD_1520"):
                     exit_reason = str(latest.get("type"))
                     exit_time = str(latest.get("time") or "")
             if not exit_time:
                 exit_time = datetime.now(IST).strftime("%H:%M:%S")
+
+            existing_today = self.calendar_history.get(target_date, {})
+            max_profit_val = (
+                round(float(self.day_max_profit), 2)
+                if self.day_max_profit is not None
+                else existing_today.get("max_profit")
+            )
+            max_loss_val = (
+                round(float(self.day_max_loss), 2)
+                if self.day_max_loss is not None
+                else existing_today.get("max_loss")
+            )
+            max_profit_time_val = (
+                self.day_max_profit_time
+                if self.day_max_profit is not None
+                else str(existing_today.get("max_profit_time") or "")
+            )
+            max_loss_time_val = (
+                self.day_max_loss_time
+                if self.day_max_loss is not None
+                else str(existing_today.get("max_loss_time") or "")
+            )
 
             entry = {
                 "date": target_date,
@@ -825,12 +871,16 @@ class DeltaNeutralStrangleEngine:
                 "gross_pnl": gross_pnl,
                 "realized_pnl": round(float(self.realized_pnl), 2),
                 "unrealized_pnl": round(float(self.unrealized_pnl), 2),
+                "max_profit": max_profit_val,
+                "max_loss": max_loss_val,
+                "max_profit_time": max_profit_time_val,
+                "max_loss_time": max_loss_time_val,
                 "expenses": expenses,
                 "expense_breakdown": exp_sum,
                 "net_pnl_after_expenses": net_after,
                 "exit_reason": exit_reason,
                 "exit_time": exit_time,
-                "notes": str(body.get("notes") or self.calendar_history.get(target_date, {}).get("notes") or ""),
+                "notes": str(body.get("notes") or existing_today.get("notes") or ""),
                 "saved_at": datetime.now(IST).isoformat(),
             }
             self.calendar_history[target_date] = entry
@@ -848,6 +898,32 @@ class DeltaNeutralStrangleEngine:
         gross_pnl = round(float(body.get("gross_pnl", existing.get("gross_pnl", 0.0))), 2)
         expenses = round(float(body.get("expenses", existing.get("expenses", 0.0))), 2)
         net_after = round(gross_pnl - expenses, 2)
+
+        def _parse_opt_float(val, fallback):
+            if val is None or val == "":
+                return None if val == "" else fallback
+            try:
+                return round(float(val), 2)
+            except (TypeError, ValueError):
+                return fallback
+
+        max_profit_val = (
+            _parse_opt_float(body.get("max_profit"), existing.get("max_profit"))
+            if "max_profit" in body
+            else existing.get("max_profit")
+        )
+        max_loss_val = (
+            _parse_opt_float(body.get("max_loss"), existing.get("max_loss"))
+            if "max_loss" in body
+            else existing.get("max_loss")
+        )
+        max_profit_time_val = str(
+            body.get("max_profit_time") if "max_profit_time" in body else existing.get("max_profit_time") or ""
+        )
+        max_loss_time_val = str(
+            body.get("max_loss_time") if "max_loss_time" in body else existing.get("max_loss_time") or ""
+        )
+
         entry = {
             "date": target_date,
             "instrument": str(body.get("instrument") or existing.get("instrument") or "NIFTY").upper(),
@@ -861,6 +937,10 @@ class DeltaNeutralStrangleEngine:
             "gross_pnl": gross_pnl,
             "realized_pnl": round(float(body.get("realized_pnl", gross_pnl)), 2),
             "unrealized_pnl": 0.0,
+            "max_profit": max_profit_val,
+            "max_loss": max_loss_val,
+            "max_profit_time": max_profit_time_val,
+            "max_loss_time": max_loss_time_val,
             "expenses": expenses,
             "expense_breakdown": existing.get("expense_breakdown") or self._empty_expense_summary(),
             "net_pnl_after_expenses": net_after,
@@ -926,6 +1006,10 @@ class DeltaNeutralStrangleEngine:
                 "realized_pnl": self.realized_pnl,
                 "unrealized_pnl": self.unrealized_pnl,
                 "day_net_pnl": self.day_net_pnl,
+                "day_max_profit": self.day_max_profit,
+                "day_max_loss": self.day_max_loss,
+                "day_max_profit_time": self.day_max_profit_time,
+                "day_max_loss_time": self.day_max_loss_time,
                 "closed_legs": self.closed_legs,
                 "trade_logs": self.trade_logs,
                 "adjustment_history": self.adjustment_history,
@@ -971,9 +1055,19 @@ class DeltaNeutralStrangleEngine:
                 loaded_legs = data.get("legs", {})
                 for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
                     self.legs[k] = loaded_legs.get(k)
+                if self.has_open_legs() or self.entry_done_today:
+                    self.profit_lock_target = self._compute_profit_lock_target(self.active_lots)
                 self.realized_pnl = float(data.get("realized_pnl", 0.0))
                 self.unrealized_pnl = float(data.get("unrealized_pnl", 0.0))
                 self.day_net_pnl = float(data.get("day_net_pnl", 0.0))
+                self.day_max_profit = (
+                    float(data["day_max_profit"]) if data.get("day_max_profit") is not None else None
+                )
+                self.day_max_loss = (
+                    float(data["day_max_loss"]) if data.get("day_max_loss") is not None else None
+                )
+                self.day_max_profit_time = str(data.get("day_max_profit_time") or "")
+                self.day_max_loss_time = str(data.get("day_max_loss_time") or "")
                 self.closed_legs = list(data.get("closed_legs", []))
                 self.trade_logs = list(data.get("trade_logs", []))
                 self.adjustment_history = list(data.get("adjustment_history", []))
@@ -1013,6 +1107,11 @@ class DeltaNeutralStrangleEngine:
         self.unrealized_pnl = 0.0
         self.day_net_pnl = 0.0
         self.net_pnl_after_expenses = 0.0
+        self.day_max_profit = None
+        self.day_max_loss = None
+        self.day_max_profit_time = ""
+        self.day_max_loss_time = ""
+        self._last_extrema_save_ts = 0.0
         self.expense_summary = self._empty_expense_summary()
         self.closed_legs = []
         self.trade_logs = []
@@ -1029,6 +1128,30 @@ class DeltaNeutralStrangleEngine:
     # ------------------------------------------------------------------
     # Symbol / Chain / Contract Helpers
     # ------------------------------------------------------------------
+    def _compute_profit_lock_target(self, lots: Optional[int] = None) -> float:
+        effective_lots = max(
+            1,
+            int(lots if lots is not None else (self.active_lots if (self.has_open_legs() or self.entry_done_today) else self.lots)),
+        )
+        return round(effective_lots * float(self.margin_per_lot) * (float(self.profit_lock_margin_pct) / 100.0), 2)
+
+    def seconds_until_next_boundary(self, ref_dt: Optional[datetime] = None) -> Optional[float]:
+        """Returns seconds until next scheduled 09:16:00 entry or 15:20:00 EOD exit if active today."""
+        if not self.is_active:
+            return None
+        now = ref_dt or datetime.now(IST)
+        target_str = None
+        if not self.entry_done_today and not self.has_open_legs():
+            target_str = self.entry_time
+        elif self.has_open_legs():
+            target_str = self.eod_exit_time
+        if not target_str:
+            return None
+        hh, mm, ss = (int(x) for x in target_str.split(":"))
+        target_dt = now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        diff = (target_dt - now).total_seconds()
+        return diff if diff > 0 else 0.0
+
     def has_open_legs(self) -> bool:
         return any(self.legs.get(k) is not None for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"))
 
@@ -1339,6 +1462,7 @@ class DeltaNeutralStrangleEngine:
         lots: int,
         tag: str,
         fallback_ltp: Optional[float] = None,
+        wait_seconds: float = 2.5,
     ) -> Dict[str, Any]:
         """Places a pure XTS live order (`is_paper=False`) and resolves actual fill price."""
         ltp_ref = float(fallback_ltp if fallback_ltp is not None else info.get("ltp") or 1.0)
@@ -1373,7 +1497,7 @@ class DeltaNeutralStrangleEngine:
             slices,
             fallback_ltp=ltp_ref,
             is_paper=False,
-            wait_seconds=2.5,
+            wait_seconds=wait_seconds,
         )
         filled_qty = int(fill_info.get("filled_qty") or qty)
         fill_price = float(fill_info.get("avg_fill_price") or ltp_ref)
@@ -1445,7 +1569,7 @@ class DeltaNeutralStrangleEngine:
         })
         return pnl
 
-    def _recompute_metrics(self):
+    def _recompute_metrics(self, record_extrema: Optional[bool] = None):
         unrl = 0.0
         for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
             leg = self.legs.get(k)
@@ -1467,6 +1591,23 @@ class DeltaNeutralStrangleEngine:
         self.net_pnl_after_expenses = round(
             self.day_net_pnl - float(self.expense_summary.get("total_expenses") or 0.0), 2
         )
+
+        should_record_extrema = self.has_open_legs() if record_extrema is None else bool(record_extrema)
+        if should_record_extrema:
+            gross_now = round(float(self.day_net_pnl), 2)
+            now_hms = datetime.now(IST).strftime("%H:%M:%S")
+            extrema_updated = False
+            if self.day_max_profit is None or gross_now > self.day_max_profit:
+                self.day_max_profit = gross_now
+                self.day_max_profit_time = now_hms
+                extrema_updated = True
+            if self.day_max_loss is None or gross_now < self.day_max_loss:
+                self.day_max_loss = gross_now
+                self.day_max_loss_time = now_hms
+                extrema_updated = True
+            if extrema_updated and (time.time() - self._last_extrema_save_ts) >= 5.0:
+                self._last_extrema_save_ts = time.time()
+                self._save_persisted_state()
 
         sce = self.legs.get("short_ce")
         spe = self.legs.get("short_pe")
@@ -1656,7 +1797,7 @@ class DeltaNeutralStrangleEngine:
             return
 
         self.initial_credit = round((sce_res["fill_price"] + spe_res["fill_price"]) * qty, 2)
-        self.profit_lock_target = round(self.initial_credit * (self.profit_lock_pct / 100.0), 2)
+        self.profit_lock_target = self._compute_profit_lock_target(lots)
 
         self.last_error = None
         self.state = "IN_TRADE"
@@ -1664,7 +1805,7 @@ class DeltaNeutralStrangleEngine:
             f"Entered {inst} Strangle ({lots}L={qty}q) @ Spot {spot:.2f}: "
             f"SELL {short_ce_info['strike']}CE ₹{sce_res['fill_price']:.2f} & "
             f"{short_pe_info['strike']}PE ₹{spe_res['fill_price']:.2f} | "
-            f"Credit ₹{self.initial_credit:,.2f} (75% Lock ₹{self.profit_lock_target:,.2f}) | "
+            f"Credit ₹{self.initial_credit:,.2f} (0.75% Margin Lock ₹{self.profit_lock_target:,.2f}) | "
             f"Hedges {hedge_ce_info['strike']}CE / {hedge_pe_info['strike']}PE."
         )
         self.adjustment_history.insert(0, {
@@ -2139,7 +2280,7 @@ class DeltaNeutralStrangleEngine:
                     self.is_active = False
 
                 if not self.has_open_legs():
-                    if reason == "PROFIT_LOCK_75":
+                    if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
                         self.state = "PROFIT_LOCKED"
                     elif reason == "EOD_1520":
                         self.state = "EOD_SQUARED_OFF"
@@ -2156,6 +2297,8 @@ class DeltaNeutralStrangleEngine:
                     self._save_persisted_state()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
+                fill_wait = 1.2 if reason in ("EOD_1520", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75") else 2.5
+
                 # 1. Close active SHORT legs FIRST
                 exit_actions: List[Dict[str, str]] = []
                 short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None]
@@ -2168,7 +2311,7 @@ class DeltaNeutralStrangleEngine:
                         short_tasks.append(
                             self._place_xts_leg_and_resolve(
                                 leg, action="BUY", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp,
+                                tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp, wait_seconds=fill_wait,
                             )
                         )
                     short_results = await asyncio.gather(*short_tasks)
@@ -2206,7 +2349,7 @@ class DeltaNeutralStrangleEngine:
                         hedge_tasks.append(
                             self._place_xts_leg_and_resolve(
                                 leg, action="SELL", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp,
+                                tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp, wait_seconds=fill_wait,
                             )
                         )
                     hedge_results = await asyncio.gather(*hedge_tasks)
@@ -2225,7 +2368,7 @@ class DeltaNeutralStrangleEngine:
                         else:
                             hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
 
-                self._recompute_metrics()
+                self._recompute_metrics(record_extrema=True)
 
                 if hedge_errs:
                     self.last_error = f"Shorts closed, hedge exit partial failure ({' | '.join(hedge_errs)})."
@@ -2235,9 +2378,9 @@ class DeltaNeutralStrangleEngine:
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 self.last_error = None
-                if reason == "PROFIT_LOCK_75":
+                if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
                     self.state = "PROFIT_LOCKED"
-                    exit_label = f"75% Profit-Lock (Target ₹{self.profit_lock_target:,.2f})"
+                    exit_label = f"0.75% Margin Profit-Lock (Target ₹{self.profit_lock_target:,.2f})"
                 elif reason == "EOD_1520":
                     self.state = "EOD_SQUARED_OFF"
                     exit_label = "15:20 EOD Exit"
@@ -2265,12 +2408,18 @@ class DeltaNeutralStrangleEngine:
                     "qty": self.active_qty,
                     "adjustments": self.adjustment_count,
                     "net_pnl": self.day_net_pnl,
+                    "max_profit": self.day_max_profit,
+                    "max_loss": self.day_max_loss,
+                    "max_profit_time": self.day_max_profit_time,
+                    "max_loss_time": self.day_max_loss_time,
                     "exit_reason": reason,
                     "exit_time": datetime.now(IST).strftime("%H:%M:%S"),
                 })
                 self.session_history = self.session_history[:50]
                 self._save_persisted_state()
                 self._sync_trade_logs_csv()
+                if self.session_date in self.calendar_history:
+                    self.save_day_to_calendar({"date": self.session_date})
                 return {"success": True, "message": self.last_status_message, "data": self.get_status()}
             finally:
                 self._busy = False
@@ -2325,7 +2474,7 @@ class DeltaNeutralStrangleEngine:
                     return
 
         if profit_lock_triggered:
-            await self.square_off_all(reason="PROFIT_LOCK_75", disable_automation=True)
+            await self.square_off_all(reason="PROFIT_LOCK_MARGIN", disable_automation=True)
             return
 
         # Perform async EOD square off outside self._lock (square_off_all acquires self._lock)
@@ -2500,9 +2649,16 @@ class DeltaNeutralStrangleEngine:
         active_min_p = float(self.active_min_p or schedule.get("min_p") or 0.0)
         premium_floor = round(active_min_p * self.floor_pct_of_min_p, 2)
         floor_active = bool(self.state == "IN_TRADE" and self.h_ltp > 0 and premium_floor > 0 and self.h_ltp < premium_floor)
-        profit_lock_progress = (
-            round(max(0.0, min(100.0, (self.day_net_pnl / self.profit_lock_target) * 100.0)), 1)
+        effective_lots = max(1, int(self.active_lots if (self.has_open_legs() or self.entry_done_today) else self.lots))
+        deployed_margin = round(effective_lots * float(self.margin_per_lot), 2)
+        active_lock_target = (
+            round(self.profit_lock_target, 2)
             if self.profit_lock_target > 0
+            else self._compute_profit_lock_target(effective_lots)
+        )
+        profit_lock_progress = (
+            round(max(0.0, min(100.0, (self.day_net_pnl / active_lock_target) * 100.0)), 1)
+            if active_lock_target > 0
             else 0.0
         )
         return {
@@ -2543,11 +2699,17 @@ class DeltaNeutralStrangleEngine:
                 "realized_pnl": round(self.realized_pnl, 2),
                 "unrealized_pnl": round(self.unrealized_pnl, 2),
                 "day_net_pnl": round(self.day_net_pnl, 2),
+                "max_profit": round(self.day_max_profit, 2) if self.day_max_profit is not None else None,
+                "max_loss": round(self.day_max_loss, 2) if self.day_max_loss is not None else None,
+                "max_profit_time": self.day_max_profit_time,
+                "max_loss_time": self.day_max_loss_time,
                 "total_expenses": round(float(self.expense_summary.get("total_expenses") or 0.0), 2),
                 "net_after_expenses": round(self.net_pnl_after_expenses, 2),
                 "initial_credit": round(self.initial_credit, 2),
-                "profit_lock_pct": self.profit_lock_pct,
-                "profit_lock_target": round(self.profit_lock_target, 2),
+                "margin_per_lot": round(float(self.margin_per_lot), 2),
+                "deployed_margin": deployed_margin,
+                "profit_lock_margin_pct": round(float(self.profit_lock_margin_pct), 4),
+                "profit_lock_target": active_lock_target,
                 "profit_lock_progress_pct": profit_lock_progress,
             },
             "expense_rate_pct": round(float(self.expense_rate_pct), 5),

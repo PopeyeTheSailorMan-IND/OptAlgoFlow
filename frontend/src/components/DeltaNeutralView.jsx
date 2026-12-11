@@ -103,6 +103,10 @@ export default function DeltaNeutralView({
     qty: lotSize,
     gross_pnl: 0,
     expenses: 0,
+    max_profit: '',
+    max_loss: '',
+    max_profit_time: '',
+    max_loss_time: '',
     adjustments: 0,
     notes: ''
   });
@@ -183,7 +187,7 @@ export default function DeltaNeutralView({
       case 'PAUSED':
         return { cls: 'bg-amber-100 text-amber-800 border-amber-300', label: 'PAUSED (OPEN LEGS)' };
       case 'PROFIT_LOCKED':
-        return { cls: 'bg-emerald-100 text-emerald-800 border-emerald-300', label: '75% PROFIT LOCKED' };
+        return { cls: 'bg-emerald-100 text-emerald-800 border-emerald-300', label: '0.75% MARGIN LOCKED' };
       case 'EOD_SQUARED_OFF':
         return { cls: 'bg-indigo-100 text-indigo-800 border-indigo-300', label: '15:20 EOD EXIT' };
       case 'SQUARED_OFF':
@@ -200,6 +204,8 @@ export default function DeltaNeutralView({
   const premiumFloor = Number(metrics.premium_floor || 0);
   const floorActive = Boolean(metrics.floor_active);
   const profitLockTarget = Number(pnl.profit_lock_target || 0);
+  const deployedMargin = Number(pnl.deployed_margin || (lotsInput * 100000));
+  const profitLockMarginPct = Number(pnl.profit_lock_margin_pct ?? 0.75);
   const initialCredit = Number(pnl.initial_credit || 0);
   const profitLockProgress = Number(pnl.profit_lock_progress_pct || 0);
 
@@ -368,6 +374,10 @@ export default function DeltaNeutralView({
         qty: existing.qty || lotSize,
         gross_pnl: existing.gross_pnl ?? 0,
         expenses: existing.expenses ?? 0,
+        max_profit: existing.max_profit ?? '',
+        max_loss: existing.max_loss ?? '',
+        max_profit_time: existing.max_profit_time || '',
+        max_loss_time: existing.max_loss_time || '',
         adjustments: existing.adjustments ?? 0,
         notes: existing.notes || ''
       });
@@ -379,6 +389,10 @@ export default function DeltaNeutralView({
         qty: (lotsInput || 1) * lotSize,
         gross_pnl: dateStr === sessionDate ? Number(pnl.day_net_pnl || 0) : 0,
         expenses: dateStr === sessionDate ? Number(expenses.total_expenses || 0) : 0,
+        max_profit: dateStr === sessionDate && pnl.max_profit != null ? pnl.max_profit : '',
+        max_loss: dateStr === sessionDate && pnl.max_loss != null ? pnl.max_loss : '',
+        max_profit_time: dateStr === sessionDate ? (pnl.max_profit_time || '') : '',
+        max_loss_time: dateStr === sessionDate ? (pnl.max_loss_time || '') : '',
         adjustments: dateStr === sessionDate ? adjCount : 0,
         notes: ''
       });
@@ -891,11 +905,35 @@ export default function DeltaNeutralView({
                   −₹{Number(expenses.total_expenses || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
+              {(pnl.max_profit != null || pnl.max_loss != null) && (
+                <div className="text-[10px] font-mono text-slate-600 mt-1 flex flex-wrap items-center gap-x-2">
+                  <span>
+                    Max P:{' '}
+                    <span className={`font-extrabold ${pnlColor(pnl.max_profit)}`}>
+                      {pnl.max_profit != null ? formatInr(pnl.max_profit) : '--'}
+                    </span>
+                    {pnl.max_profit_time ? <span className="text-slate-400 ml-0.5">({pnl.max_profit_time.slice(0, 5)})</span> : null}
+                  </span>
+                  <span className="text-slate-300">|</span>
+                  <span>
+                    Max L:{' '}
+                    <span className={`font-extrabold ${pnlColor(pnl.max_loss)}`}>
+                      {pnl.max_loss != null ? formatInr(pnl.max_loss) : '--'}
+                    </span>
+                    {pnl.max_loss_time ? <span className="text-slate-400 ml-0.5">({pnl.max_loss_time.slice(0, 5)})</span> : null}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="text-right space-y-1">
               {profitLockTarget > 0 && (
-                <div className="text-[11px] font-mono">
-                  <span className="font-bold text-emerald-700">75% Lock: {formatInr(profitLockTarget)}</span>
+                <div
+                  className="text-[11px] font-mono"
+                  title={`${profitLockMarginPct}% of ₹${deployedMargin.toLocaleString('en-IN')} Margin (₹1,00,000/Lot)`}
+                >
+                  <span className="font-bold text-emerald-700">
+                    {profitLockMarginPct}% Margin Lock: {formatInr(profitLockTarget)}
+                  </span>
                   <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
                 </div>
               )}
@@ -1309,13 +1347,16 @@ export default function DeltaNeutralView({
                 <div className="grid grid-cols-7 gap-1.5">
                   {calendarCells.map((cell, idx) => {
                     if (!cell) {
-                      return <div key={`empty-${idx}`} className="h-20 rounded-xl bg-slate-50/40" />;
+                      return <div key={`empty-${idx}`} className="h-[5.75rem] rounded-xl bg-slate-50/40" />;
                     }
                     const e = cell.entry;
                     const isSelected = selectedCalDate === cell.dateStr;
                     const isToday = cell.dateStr === sessionDate;
                     const netVal = e ? Number(e.net_pnl_after_expenses ?? (Number(e.gross_pnl || 0) - Number(e.expenses || 0))) : 0;
                     const grossVal = e ? Number(e.gross_pnl || 0) : 0;
+                    const hasExtrema = Boolean(e && (e.max_profit != null || e.max_loss != null));
+                    const maxPVal = e && e.max_profit != null ? Number(e.max_profit) : null;
+                    const maxLVal = e && e.max_loss != null ? Number(e.max_loss) : null;
 
                     let cardCls = 'bg-slate-50/70 border-slate-200/80 hover:border-slate-300';
                     if (e) {
@@ -1335,7 +1376,12 @@ export default function DeltaNeutralView({
                         key={cell.dateStr}
                         type="button"
                         onClick={() => setSelectedCalDate(cell.dateStr)}
-                        className={`h-20 rounded-xl border p-1.5 text-left flex flex-col justify-between transition-all ${cardCls} ${
+                        title={
+                          hasExtrema
+                            ? `${cell.dateStr} | Net: ${formatInr(netVal)} | Max Profit: ${maxPVal != null ? formatInr(maxPVal) : '--'} | Max Loss: ${maxLVal != null ? formatInr(maxLVal) : '--'}`
+                            : undefined
+                        }
+                        className={`h-[5.75rem] rounded-xl border p-1.5 text-left flex flex-col justify-between transition-all ${cardCls} ${
                           isSelected ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
                         }`}
                       >
@@ -1363,6 +1409,16 @@ export default function DeltaNeutralView({
                             <div className="text-[9px] font-mono text-slate-500 truncate">
                               G:{grossVal >= 0 ? '+' : ''}{grossVal.toFixed(0)} E:{Number(e.expenses || 0).toFixed(0)}
                             </div>
+                            {hasExtrema && (
+                              <div className="text-[8.5px] font-mono font-bold truncate flex items-center gap-1">
+                                <span className={maxPVal != null ? (maxPVal >= 0 ? 'text-emerald-700' : 'text-rose-600') : 'text-slate-400'}>
+                                  ▲{maxPVal != null ? `${maxPVal >= 0 ? '+' : '-'}${Math.abs(maxPVal).toFixed(0)}` : '--'}
+                                </span>
+                                <span className={maxLVal != null ? (maxLVal < 0 ? 'text-rose-600' : 'text-emerald-700') : 'text-slate-400'}>
+                                  ▼{maxLVal != null ? `${maxLVal >= 0 ? '+' : '-'}${Math.abs(maxLVal).toFixed(0)}` : '--'}
+                                </span>
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <div className="text-[9px] text-slate-300 font-medium">--</div>
@@ -1412,6 +1468,35 @@ export default function DeltaNeutralView({
                           <div className="text-rose-600 font-bold">
                             Exp: −₹{Number(selectedCalEntry.expenses || 0).toFixed(2)}
                           </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="bg-emerald-50/60 rounded-lg p-2 border border-emerald-200">
+                          <div className="text-[9px] font-bold uppercase text-emerald-700">
+                            Day Max Profit (Gross)
+                          </div>
+                          <div className={`font-black font-mono ${selectedCalEntry.max_profit != null ? pnlColor(selectedCalEntry.max_profit) : 'text-slate-400'}`}>
+                            {selectedCalEntry.max_profit != null ? formatInr(selectedCalEntry.max_profit) : '--'}
+                          </div>
+                          {selectedCalEntry.max_profit_time && (
+                            <div className="text-[9px] font-mono text-slate-500 mt-0.5">
+                              @ {selectedCalEntry.max_profit_time}
+                            </div>
+                          )}
+                        </div>
+                        <div className="bg-rose-50/60 rounded-lg p-2 border border-rose-200">
+                          <div className="text-[9px] font-bold uppercase text-rose-700">
+                            Day Max Loss (Gross)
+                          </div>
+                          <div className={`font-black font-mono ${selectedCalEntry.max_loss != null ? pnlColor(selectedCalEntry.max_loss) : 'text-slate-400'}`}>
+                            {selectedCalEntry.max_loss != null ? formatInr(selectedCalEntry.max_loss) : '--'}
+                          </div>
+                          {selectedCalEntry.max_loss_time && (
+                            <div className="text-[9px] font-mono text-slate-500 mt-0.5">
+                              @ {selectedCalEntry.max_loss_time}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1691,8 +1776,8 @@ export default function DeltaNeutralView({
                 </ul>
               </div>
               <div>
-                <div className="font-black text-slate-900 mb-1">4. 75% Daily Profit-Lock &amp; 15:20:00 IST EOD Exit (Pure XTS Live)</div>
-                <p><strong>75% Profit-Lock:</strong> If <code>day_net_pnl ≥ 0.75 × initial_credit</code> at any time, automatically squares off all legs (Short legs first, then Hedges) and stops for the day. <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
+                <div className="font-black text-slate-900 mb-1">4. 0.75% Margin Profit-Lock &amp; 15:20:00 IST EOD Exit (Pure XTS Live)</div>
+                <p><strong>0.75% Margin Profit-Lock:</strong> Margin is calculated at <strong>₹1,00,000 per lot</strong>. If <code>day_net_pnl ≥ 0.75% × (Lots × ₹1,00,000)</code> (₹750 per lot) at any time, automatically squares off all legs (Short legs first, then Hedges) and stops for the day. <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
               </div>
             </div>
           </div>
@@ -1858,6 +1943,52 @@ export default function DeltaNeutralView({
                   />
                 </div>
               </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-emerald-700 mb-1">Max Profit (₹)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    placeholder="Intraday high"
+                    value={manualCalForm.max_profit}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, max_profit: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-rose-700 mb-1">Max Loss (₹)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    placeholder="Intraday low"
+                    value={manualCalForm.max_loss}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, max_loss: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">Max Profit Time</label>
+                  <input
+                    type="text"
+                    placeholder="HH:MM:SS"
+                    value={manualCalForm.max_profit_time}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, max_profit_time: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">Max Loss Time</label>
+                  <input
+                    type="text"
+                    placeholder="HH:MM:SS"
+                    value={manualCalForm.max_loss_time}
+                    onChange={(e) => setManualCalForm((p) => ({ ...p, max_loss_time: e.target.value }))}
+                    className="w-full border border-slate-200 rounded-xl px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
               <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between">
                 <span className="font-bold text-slate-600">Net After Expenses:</span>
                 <span
@@ -1894,7 +2025,11 @@ export default function DeltaNeutralView({
                       ...manualCalForm,
                       manual: true,
                       gross_pnl: Number(manualCalForm.gross_pnl) || 0,
-                      expenses: Number(manualCalForm.expenses) || 0
+                      expenses: Number(manualCalForm.expenses) || 0,
+                      max_profit: manualCalForm.max_profit === '' ? '' : Number(manualCalForm.max_profit),
+                      max_loss: manualCalForm.max_loss === '' ? '' : Number(manualCalForm.max_loss),
+                      max_profit_time: manualCalForm.max_profit_time || '',
+                      max_loss_time: manualCalForm.max_loss_time || ''
                     });
                     setSelectedCalDate(manualCalForm.date);
                     setShowManualCalModal(false);

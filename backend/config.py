@@ -42,8 +42,8 @@ class Settings(BaseSettings):
     }
     
     FREEZE_LIMITS: dict = {
-        "NIFTY": 975,    # Auto-slicing threshold: orders sliced in multiples of 65 (max 975 = 15 lots)
-        "SENSEX": 1000   # Auto-slicing threshold: orders sliced in multiples of 20 (max 1000 = 50 lots)
+        "NIFTY": 1625,   # Auto-slicing threshold: single order up to 1625 qty (25 lots * 65); sliced only above 1625
+        "SENSEX": 1000   # Auto-slicing threshold: single order up to 1000 qty (50 lots * 20); sliced only above 1000
     }
     
     # Product Types requested by user

@@ -50,6 +50,7 @@ export default function TickerBar({
       straddle_3m_change_pts: Number(best.straddle_3m_change_pts || 0),
       straddle_3m_change_pct: Number(best.straddle_3m_change_pct || 0),
       straddle_3m_ref_ltp: Number(best.straddle_3m_ref_ltp || 0),
+      straddle_3m_ref_time: best.straddle_3m_ref_time || '',
       straddle_3m_window_sec: Number(best.straddle_3m_window_sec || 0)
     };
   }, [strikes, isSensex, spotLtp]);
@@ -106,9 +107,20 @@ export default function TickerBar({
         : lowestStrikeRow?.straddle_3m_window_sec) ??
       0
   );
-  const atm3mRefLtp = Number(matchedDisplayRow?.straddle_3m_ref_ltp ?? lowestStrikeRow?.straddle_3m_ref_ltp ?? 0);
-  const atm3mWinLabel =
-    atm3mWinSec >= 150 ? '3m' : atm3mWinSec >= 60 ? `${Math.round(atm3mWinSec / 60)}m` : atm3mWinSec > 0 ? `${atm3mWinSec}s` : '3m';
+  const atm3mRefLtp = Number(
+    matchedDisplayRow?.straddle_3m_ref_ltp ??
+      (hasBackendLowest
+        ? current?.lowest_atm_straddle_3m_ref_ltp
+        : lowestStrikeRow?.straddle_3m_ref_ltp) ??
+      0
+  );
+  const atm3mRefTime =
+    matchedDisplayRow?.straddle_3m_ref_time ||
+    (hasBackendLowest ? current?.lowest_atm_straddle_3m_ref_time : lowestStrikeRow?.straddle_3m_ref_time) ||
+    '';
+  const atm3mWinLabel = atm3mRefTime
+    ? `vs ${atm3mRefTime}`
+    : atm3mWinSec >= 150 ? '3m' : atm3mWinSec >= 60 ? `${Math.round(atm3mWinSec / 60)}m` : atm3mWinSec > 0 ? `${atm3mWinSec}s` : '3m';
   const isAtm3mDown = atm3mPts < -0.05;
   const isAtm3mUp = atm3mPts > 0.05;
   const isWsStreaming =
@@ -183,7 +195,7 @@ export default function TickerBar({
               <span
                 title={
                   atm3mRefLtp > 0
-                    ? `Straddle Price Change (${atm3mWinLabel}): ₹${atm3mRefLtp.toFixed(2)} → ₹${atmPrice.toFixed(2)} (${atm3mPts >= 0 ? '+' : ''}₹${atm3mPts.toFixed(2)} / ${atm3mPct >= 0 ? '+' : ''}${atm3mPct.toFixed(2)}%)`
+                    ? `Straddle Price Change (${atm3mRefTime ? `saved @ ${atm3mRefTime}` : atm3mWinLabel}): ₹${atm3mRefLtp.toFixed(2)} → ₹${atmPrice.toFixed(2)} (${atm3mPts >= 0 ? '+' : ''}₹${atm3mPts.toFixed(2)} / ${atm3mPct >= 0 ? '+' : ''}${atm3mPct.toFixed(2)}%)`
                     : `Straddle Price Change (${atm3mWinLabel}): tracking live`
                 }
                 className={`inline-flex items-center gap-1 tabular-nums font-extrabold px-2 py-0.5 rounded-full border text-[11px] shadow-2xs ${

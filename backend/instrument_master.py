@@ -37,9 +37,11 @@ class InstrumentMaster:
         except Exception:
             return False
 
-    def load_from_disk(self) -> bool:
+    def load_from_disk(self, allow_stale: bool = False) -> bool:
         """Loads master catalog from JSON cache file."""
-        if not self.is_cache_valid():
+        if not CACHE_FILE.exists():
+            return False
+        if not allow_stale and not self.is_cache_valid():
             return False
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
@@ -54,7 +56,7 @@ class InstrumentMaster:
             return False
 
     def save_to_disk(self):
-        """Saves current catalog to JSON cache file."""
+        """Saves current catalog to JSON cache file atomically."""
         try:
             payload = {
                 "timestamp": time.time(),
@@ -62,8 +64,10 @@ class InstrumentMaster:
                 "catalog": self.catalog,
                 "exact_map": self.exact_map
             }
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+            tmp_file = CACHE_FILE.with_suffix(".tmp")
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_file, CACHE_FILE)
             print(f"[InstrumentMaster] Saved {len(self.catalog)} strike series to {CACHE_FILE}.")
         except Exception as e:
             print(f"[InstrumentMaster] Failed to save cache: {e}")
@@ -164,10 +168,22 @@ class InstrumentMaster:
                     pass
             return False
 
-    def ensure_loaded(self):
-        """Ensures the master data is loaded into memory."""
-        if not self._is_loaded:
+    def ensure_loaded(self, non_blocking: bool = False):
+        """Ensures the master data is loaded into memory. When non_blocking=True, never performs network I/O."""
+        if self._is_loaded:
+            return
+        if self.load_from_disk(allow_stale=True):
+            return
+        if not non_blocking:
             self.sync_master(force=False)
+
+    def refresh_if_stale(self) -> bool:
+        """Loads disk cache immediately for instant orders, then refreshes from network in background if stale."""
+        if not self._is_loaded:
+            self.load_from_disk(allow_stale=True)
+        if self.is_cache_valid() and self._is_loaded:
+            return True
+        return self.sync_master(force=True)
 
     def find_contract(
         self,
@@ -180,7 +196,7 @@ class InstrumentMaster:
         Finds the active nearest weekly contract for given underlying, strike, and option type.
         Returns contract dict with 'token', 'tsym', 'TradingSymbol', 'segment', 'strike', 'opt_type', 'expiry'.
         """
-        self.ensure_loaded()
+        self.ensure_loaded(non_blocking=True)
         und = underlying.upper()
         opt = opt_type.upper()
         key = f"{und}_{strike}_{opt}"
@@ -248,7 +264,7 @@ class InstrumentMaster:
         Returns (token: int, segment: str).
         Returns (0, '') if not found.
         """
-        self.ensure_loaded()
+        self.ensure_loaded(non_blocking=True)
         sym_clean = symbol.strip().upper() if symbol else ""
 
         # 1. Extract or use explicit components

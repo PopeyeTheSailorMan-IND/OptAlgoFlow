@@ -6,7 +6,7 @@ import time
 from collections import deque
 from datetime import datetime, date, time as dt_time, timezone, timedelta
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any
 
 from config import settings
 from models import StrikeRow, MarketOverview
@@ -57,7 +57,11 @@ class OptionChainEngine:
         self._last_ws_tick_at: Dict[str, float] = {}
         self._last_ws_spot_at: Dict[str, float] = {}
         self._straddle_history: Dict[Tuple[str, int], deque] = {}
-        self._straddle_window_sec: float = 180.0  # 3-minute rolling lookback window
+        self._straddle_window_sec: float = 180.0  # 3-minute checkpoint interval
+        self._straddle_checkpoints: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self._straddle_checkpoints_date: str = datetime.now(IST).strftime("%Y-%m-%d")
+        self._checkpoints_dirty: bool = False
+        self._last_checkpoints_save_ts: float = 0.0
         self._tick_seq: int = 0
         self._tick_loop = None
         self._tick_event = None
@@ -70,8 +74,10 @@ class OptionChainEngine:
         self.data_dir = BASE_DIR / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.saved_market_file = self.data_dir / "last_saved_market_data.json"
+        self.checkpoints_file = self.data_dir / "straddle_3m_checkpoints.json"
         self.last_saved_time: Optional[str] = None
 
+        self._load_straddle_checkpoints()
         # Attempt to load last saved market state from disk
         loaded = self.load_saved_market_state()
         if not loaded:
@@ -119,6 +125,7 @@ class OptionChainEngine:
                 temp_file.replace(self.saved_market_file)
 
             self.last_saved_time = display_str
+            self.save_straddle_checkpoints()
             n_count = len(data["chains"].get("NIFTY", {}))
             s_count = len(data["chains"].get("SENSEX", {}))
             print(f"[OptionChainEngine] 💾 Saved market data snapshot at {display_str} ({n_count} NIFTY strikes, {s_count} SENSEX strikes)")
@@ -158,9 +165,10 @@ class OptionChainEngine:
                     row.straddle_3m_change_pts = 0.0
                     row.straddle_3m_change_pct = 0.0
                     row.straddle_3m_ref_ltp = row.straddle_ltp
+                    row.straddle_3m_ref_time = ""
                     row.straddle_3m_window_sec = 0
                     self.chain_cache[inst][strike] = row
-                    self._record_straddle_3m_sample(inst, row)
+                    self._record_straddle_3m_sample(inst, row, record=False)
                     self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                     self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
 
@@ -170,45 +178,131 @@ class OptionChainEngine:
             print(f"[OptionChainEngine] ⚠️ Error loading saved market state: {e}")
             return False
 
+    @staticmethod
+    def _is_dt_market_open(dt: datetime) -> bool:
+        if dt.weekday() >= 5:
+            return False
+        return dt_time(9, 0) <= dt.time() <= dt_time(15, 45)
+
+    @staticmethod
+    def _get_3m_bucket_info(now_ts: float) -> Tuple[str, str, float, str]:
+        """Returns (date_str, bucket_label 'HH:MM', bucket_ts, exact_hms 'HH:MM:SS') aligned to 3-min IST marks (09:15, 09:18, 09:21...)."""
+        dt = datetime.fromtimestamp(now_ts, IST)
+        date_str = dt.strftime("%Y-%m-%d")
+        bucket_minute = (dt.minute // 3) * 3
+        bucket_dt = dt.replace(minute=bucket_minute, second=0, microsecond=0)
+        return date_str, bucket_dt.strftime("%H:%M"), bucket_dt.timestamp(), dt.strftime("%H:%M:%S")
+
+    def _load_straddle_checkpoints(self) -> None:
+        if not self.checkpoints_file.exists():
+            return
+        try:
+            with open(self.checkpoints_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            saved_date = str(data.get("date") or "")
+            items = data.get("checkpoints") or {}
+            restored: Dict[Tuple[str, int], Dict[str, Any]] = {}
+            for k_str, val in items.items():
+                if not isinstance(val, dict) or "|" not in str(k_str):
+                    continue
+                inst, stk_str = str(k_str).split("|", 1)
+                try:
+                    stk = int(stk_str)
+                except ValueError:
+                    continue
+                restored[(inst.upper(), stk)] = val
+            if restored:
+                self._straddle_checkpoints = restored
+                if saved_date:
+                    self._straddle_checkpoints_date = saved_date
+                print(f"[OptionChainEngine] Loaded {len(restored)} straddle 3m checkpoints for {self._straddle_checkpoints_date}")
+        except Exception as e:
+            print(f"[OptionChainEngine] Error loading straddle 3m checkpoints: {e}")
+
+    def save_straddle_checkpoints(self) -> bool:
+        try:
+            with self._sync_lock:
+                date_copy = self._straddle_checkpoints_date
+                snapshot = {
+                    f"{inst}|{strike}": dict(val)
+                    for (inst, strike), val in self._straddle_checkpoints.items()
+                }
+                self._checkpoints_dirty = False
+                self._last_checkpoints_save_ts = time.time()
+            with self._save_lock:
+                temp_file = self.checkpoints_file.with_suffix(".tmp")
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump({"date": date_copy, "checkpoints": snapshot}, f)
+                temp_file.replace(self.checkpoints_file)
+            return True
+        except Exception as e:
+            print(f"[OptionChainEngine] Error saving straddle 3m checkpoints: {e}")
+            return False
+
+    def flush_straddle_checkpoints_if_dirty(self) -> None:
+        if self._checkpoints_dirty and (time.time() - self._last_checkpoints_save_ts) >= 15.0:
+            self.save_straddle_checkpoints()
+
     def _record_straddle_3m_sample(self, instrument: str, row: StrikeRow, now_ts: Optional[float] = None, record: bool = True) -> None:
         """
-        Records straddle_ltp samples per (instrument, strike) and computes rolling 3-minute change.
-        Keeps one anchor sample at or just before (now - 180s) so memory stays bounded (~180 pts/strike).
+        Saves straddle_ltp checkpoints at fixed 3-minute IST intervals (09:15, 09:18, 09:21, ...)
+        and computes live change against the latest saved checkpoint level.
         """
         ltp = float(row.straddle_ltp or 0.0)
         if ltp <= 0:
             row.straddle_3m_change_pts = 0.0
             row.straddle_3m_change_pct = 0.0
             row.straddle_3m_ref_ltp = 0.0
+            row.straddle_3m_ref_time = ""
             row.straddle_3m_window_sec = 0
             return
 
         now = float(now_ts if now_ts is not None else time.time())
+        dt_now = datetime.fromtimestamp(now, IST)
+        date_str, bucket_label, bucket_ts, exact_hms = self._get_3m_bucket_info(now)
+        is_open_at_ts = self._is_dt_market_open(dt_now)
+
+        if date_str != self._straddle_checkpoints_date and (record or is_open_at_ts):
+            self._straddle_checkpoints.clear()
+            self._straddle_checkpoints_date = date_str
+            self._checkpoints_dirty = True
+
         key = (instrument.upper(), int(row.strike))
-        dq = self._straddle_history.get(key)
-        if dq is None:
-            dq = deque()
-            self._straddle_history[key] = dq
+        entry = self._straddle_checkpoints.get(key)
 
-        if record:
-            if not dq or (now - dq[-1][0]) >= 1.0:
-                dq.append((now, ltp))
-            else:
-                # Update latest sub-second tick price in place
-                dq[-1] = (dq[-1][0], ltp)
+        if entry is None:
+            entry = {
+                "latest_bucket": bucket_label,
+                "latest_ts": bucket_ts,
+                "latest_ltp": round(ltp, 2),
+                "captured_time": exact_hms,
+                "history": {
+                    bucket_label: {
+                        "ts": bucket_ts,
+                        "ltp": round(ltp, 2),
+                        "captured_time": exact_hms,
+                    }
+                },
+            }
+            self._straddle_checkpoints[key] = entry
+            self._checkpoints_dirty = True
+        elif entry.get("latest_bucket") != bucket_label and (record or is_open_at_ts):
+            # Crossed into a new 3-minute mark (e.g. 09:15 -> 09:18 -> 09:21): save new anchor level
+            entry["latest_bucket"] = bucket_label
+            entry["latest_ts"] = bucket_ts
+            entry["latest_ltp"] = round(ltp, 2)
+            entry["captured_time"] = exact_hms
+            hist = entry.setdefault("history", {})
+            hist[bucket_label] = {
+                "ts": bucket_ts,
+                "ltp": round(ltp, 2),
+                "captured_time": exact_hms,
+            }
+            self._checkpoints_dirty = True
 
-        if not dq:
-            row.straddle_3m_change_pts = 0.0
-            row.straddle_3m_change_pct = 0.0
-            row.straddle_3m_ref_ltp = ltp
-            row.straddle_3m_window_sec = 0
-            return
-
-        cutoff = now - self._straddle_window_sec
-        while len(dq) >= 2 and dq[1][0] <= cutoff:
-            dq.popleft()
-
-        ref_ts, ref_ltp = dq[0]
+        ref_ltp = float(entry.get("latest_ltp") or ltp)
+        ref_ts = float(entry.get("latest_ts") or bucket_ts)
+        ref_time = str(entry.get("latest_bucket") or bucket_label)
         diff_pts = round(ltp - ref_ltp, 2)
         diff_pct = round((diff_pts / ref_ltp) * 100.0, 2) if ref_ltp > 0 else 0.0
         win_sec = int(max(0, round(now - ref_ts)))
@@ -216,6 +310,7 @@ class OptionChainEngine:
         row.straddle_3m_change_pts = diff_pts
         row.straddle_3m_change_pct = diff_pct
         row.straddle_3m_ref_ltp = round(ref_ltp, 2)
+        row.straddle_3m_ref_time = ref_time
         row.straddle_3m_window_sec = win_sec
 
     def set_tick_notifier(self, loop, event) -> None:
@@ -700,6 +795,8 @@ class OptionChainEngine:
                 lowest_atm_pe_ltp = round(float(best_row.pe_ltp), 2)
                 lowest_atm_3m_pts = round(float(best_row.straddle_3m_change_pts or 0.0), 2)
                 lowest_atm_3m_pct = round(float(best_row.straddle_3m_change_pct or 0.0), 2)
+                lowest_atm_3m_ref_ltp = round(float(best_row.straddle_3m_ref_ltp or 0.0), 2)
+                lowest_atm_3m_ref_time = str(best_row.straddle_3m_ref_time or "")
                 lowest_atm_3m_win = int(best_row.straddle_3m_window_sec or 0)
             else:
                 lowest_atm_strike = atm
@@ -708,6 +805,8 @@ class OptionChainEngine:
                 lowest_atm_pe_ltp = atm_pe_ltp
                 lowest_atm_3m_pts = 0.0
                 lowest_atm_3m_pct = 0.0
+                lowest_atm_3m_ref_ltp = 0.0
+                lowest_atm_3m_ref_time = ""
                 lowest_atm_3m_win = 0
 
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
@@ -734,6 +833,8 @@ class OptionChainEngine:
             lowest_atm_pe_ltp=lowest_atm_pe_ltp,
             lowest_atm_straddle_3m_change_pts=lowest_atm_3m_pts,
             lowest_atm_straddle_3m_change_pct=lowest_atm_3m_pct,
+            lowest_atm_straddle_3m_ref_ltp=lowest_atm_3m_ref_ltp,
+            lowest_atm_straddle_3m_ref_time=lowest_atm_3m_ref_time,
             lowest_atm_straddle_3m_window_sec=lowest_atm_3m_win,
             expiry=expiry,
             available_expiries=["Current Weekly", "Next Weekly", "Monthly"],

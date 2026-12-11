@@ -248,6 +248,8 @@ async def _init_broker_connections():
 
 @app.on_event("startup")
 async def startup_event():
+    # Immediately load cached InstrumentMaster from disk (0 network wait) so first order is instant
+    instrument_master.ensure_loaded(non_blocking=True)
     # Start streaming & watchdog immediately so UI never waits 30-40s on cold boot
     asyncio.create_task(background_tick_stream())
     asyncio.create_task(background_xts_sync())
@@ -256,14 +258,14 @@ async def startup_event():
     async def _boot_tasks():
         await asyncio.sleep(0.05)
         await asyncio.gather(
-            asyncio.to_thread(instrument_master.ensure_loaded),
+            asyncio.to_thread(instrument_master.refresh_if_stale),
             _init_broker_connections(),
             return_exceptions=True,
         )
     asyncio.create_task(_boot_tasks())
 
 async def background_xts_sync():
-    """Synchronizes XTS balance and positions every 3 seconds independently of tick streaming."""
+    """Synchronizes XTS balance and positions every 3 seconds and keeps order HTTP socket warm."""
     import time
     last_login_retry = 0.0
     last_pos_syms: set = set()
@@ -273,6 +275,7 @@ async def background_xts_sync():
                 await asyncio.gather(
                     xts_client.get_balance(force=True),
                     xts_client.get_positions(force=True),
+                    xts_client.warm_order_client(),
                     return_exceptions=True,
                 )
                 cur_syms = {
@@ -288,7 +291,7 @@ async def background_xts_sync():
                             await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_fyers)
                         if pos_fyers:
                             await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
-            elif xts_client.app_key and xts_client.secret_key and (time.time() - last_login_retry) >= 20.0:
+            elif xts_client.app_key and xts_client.secret_key and (time.time() - last_login_retry) >= 5.0:
                 last_login_retry = time.time()
                 res = await xts_client.login()
                 if res.get("success"):
@@ -322,6 +325,48 @@ def _sync_chain_and_ws() -> bool:
     return ok
 
 
+async def _auto_book_global_mtm(
+    is_paper: bool,
+    pct: int,
+    kind: str,
+    pnl_val: float,
+    level_val: float,
+) -> None:
+    """Executes global MTM Target/SL square-off and records a UI order confirmation event."""
+    mode_tag = "📝 [PAPER] " if is_paper else "⚡ [LIVE] "
+    icon = "🎯" if kind == "TARGET" else "🛑"
+    label = "TARGET MTM" if kind == "TARGET" else "STOP LOSS MTM"
+    try:
+        res = await execution_engine.square_off_all(is_paper=is_paper, pct=pct)
+        ok = bool(res.get("success", True)) if isinstance(res, dict) else True
+        msg = (res.get("message") if isinstance(res, dict) else "") or f"Auto squared off {pct}% of portfolio (MTM: ₹{pnl_val:,.2f} vs {kind}: ₹{level_val:,.2f})"
+        execution_engine.record_ui_order_event({
+            "kind": f"GLOBAL_{kind}",
+            "is_paper": is_paper,
+            "success": ok,
+            "action": f"{kind} BOOK {pct}%",
+            "symbol": "ALL POSITIONS",
+            "qty": 0,
+            "lots": 0,
+            "price": 0.0,
+            "title": f"{icon} {mode_tag}{label} REACHED!" if ok else f"{icon} {mode_tag}{label} Failed",
+            "message": msg,
+        })
+    except Exception as ex:
+        execution_engine.record_ui_order_event({
+            "kind": f"GLOBAL_{kind}",
+            "is_paper": is_paper,
+            "success": False,
+            "action": f"{kind} BOOK {pct}%",
+            "symbol": "ALL POSITIONS",
+            "qty": 0,
+            "lots": 0,
+            "price": 0.0,
+            "title": f"{icon} {mode_tag}{label} Error",
+            "message": str(ex),
+        })
+
+
 async def background_tick_stream():
     """Event-driven tick stream: wakes on FYERS ticks (up to ~10-12 Hz) with 1.5s heartbeat."""
     global _latest_ws_payload
@@ -335,6 +380,7 @@ async def background_tick_stream():
     last_strategy_payload_at: float = 0.0
     last_ui_push_at: float = 0.0
     last_ui_tick_seq: int = -1
+    last_ui_event_seq: int = 0
     last_err_log_at = 0.0
 
     while True:
@@ -448,6 +494,9 @@ async def background_tick_stream():
                 if mtm_flush_task is None or mtm_flush_task.done():
                     mtm_flush_task = asyncio.create_task(asyncio.to_thread(mtm_recorder.flush_to_disk))
 
+            if option_chain_engine._checkpoints_dirty and (now - option_chain_engine._last_checkpoints_save_ts) >= 15.0:
+                asyncio.create_task(asyncio.to_thread(option_chain_engine.flush_straddle_checkpoints_if_dirty))
+
             positions_live = [p.dict() for p in live_pos_objs]
             positions_paper = [p.dict() for p in paper_pos_objs]
             booked_positions_live = execution_engine.get_booked_positions(is_paper=False)
@@ -466,7 +515,7 @@ async def background_tick_stream():
                 if live_tgt is not None and live_pnl >= live_tgt:
                     execution_engine.set_global_mtm_target_sl(None, live_sl, live_tgt_pct, live_sl_pct, is_paper=False)
                     print(f"🎯 [AUTO BOOK LIVE] Target MTM Hit! PnL: ₹{live_pnl:,.2f} >= Target: ₹{live_tgt:,.2f}. Squaring off {live_tgt_pct}% of live positions!")
-                    asyncio.create_task(execution_engine.square_off_all(is_paper=False, pct=live_tgt_pct))
+                    asyncio.create_task(_auto_book_global_mtm(False, live_tgt_pct, "TARGET", live_pnl, live_tgt))
                     asyncio.create_task(telegram_notifier.send_message(
                         f"🎯 <b>TARGET MTM REACHED!</b>\n"
                         f"Total Net MTM reached <b>+₹{live_pnl:,.2f}</b> (Target: +₹{live_tgt:,.2f}).\n"
@@ -475,7 +524,7 @@ async def background_tick_stream():
                 elif live_sl is not None and live_pnl <= live_sl:
                     execution_engine.set_global_mtm_target_sl(live_tgt, None, live_tgt_pct, live_sl_pct, is_paper=False)
                     print(f"🛑 [AUTO BOOK LIVE] Stop Loss MTM Hit! PnL: ₹{live_pnl:,.2f} <= SL: ₹{live_sl:,.2f}. Squaring off {live_sl_pct}% of live positions!")
-                    asyncio.create_task(execution_engine.square_off_all(is_paper=False, pct=live_sl_pct))
+                    asyncio.create_task(_auto_book_global_mtm(False, live_sl_pct, "SL", live_pnl, live_sl))
                     asyncio.create_task(telegram_notifier.send_message(
                         f"🛑 <b>STOP LOSS MTM REACHED!</b>\n"
                         f"Total Net MTM dropped to <b>₹{live_pnl:,.2f}</b> (SL: ₹{live_sl:,.2f}).\n"
@@ -493,7 +542,7 @@ async def background_tick_stream():
                 if paper_tgt is not None and paper_pnl >= paper_tgt:
                     execution_engine.set_global_mtm_target_sl(None, paper_sl, paper_tgt_pct, paper_sl_pct, is_paper=True)
                     print(f"🎯 [AUTO BOOK PAPER] Target MTM Hit! PnL: ₹{paper_pnl:,.2f} >= Target: ₹{paper_tgt:,.2f}. Squaring off {paper_tgt_pct}% of paper positions!")
-                    asyncio.create_task(execution_engine.square_off_all(is_paper=True, pct=paper_tgt_pct))
+                    asyncio.create_task(_auto_book_global_mtm(True, paper_tgt_pct, "TARGET", paper_pnl, paper_tgt))
                     asyncio.create_task(telegram_notifier.send_message(
                         f"🎯 <b>[PAPER] TARGET MTM REACHED!</b>\n"
                         f"Total Net MTM reached <b>+₹{paper_pnl:,.2f}</b> (Target: +₹{paper_tgt:,.2f}).\n"
@@ -502,7 +551,7 @@ async def background_tick_stream():
                 elif paper_sl is not None and paper_pnl <= paper_sl:
                     execution_engine.set_global_mtm_target_sl(paper_tgt, None, paper_tgt_pct, paper_sl_pct, is_paper=True)
                     print(f"🛑 [AUTO BOOK PAPER] Stop Loss MTM Hit! PnL: ₹{paper_pnl:,.2f} <= SL: ₹{paper_sl:,.2f}. Squaring off {paper_sl_pct}% of paper positions!")
-                    asyncio.create_task(execution_engine.square_off_all(is_paper=True, pct=paper_sl_pct))
+                    asyncio.create_task(_auto_book_global_mtm(True, paper_sl_pct, "SL", paper_pnl, paper_sl))
                     asyncio.create_task(telegram_notifier.send_message(
                         f"🛑 <b>[PAPER] STOP LOSS MTM REACHED!</b>\n"
                         f"Total Net MTM dropped to <b>₹{paper_pnl:,.2f}</b> (SL: ₹{paper_sl:,.2f}).\n"
@@ -510,14 +559,22 @@ async def background_tick_stream():
                     ))
 
             cur_seq = option_chain_engine.get_tick_seq()
+            cur_event_seq = execution_engine._ui_order_event_seq
+            has_new_order_event = cur_event_seq != last_ui_event_seq
             should_push_ui = (
                 ws_queues
-                and (now - last_ui_push_at) >= 0.12
-                and (cur_seq != last_ui_tick_seq or (now - last_ui_push_at) >= 1.5)
+                and (
+                    has_new_order_event
+                    or (
+                        (now - last_ui_push_at) >= 0.12
+                        and (cur_seq != last_ui_tick_seq or (now - last_ui_push_at) >= 1.5)
+                    )
+                )
             )
             if should_push_ui:
                 last_ui_push_at = now
                 last_ui_tick_seq = cur_seq
+                last_ui_event_seq = cur_event_seq
                 nifty_overview = option_chain_engine.get_market_overview("NIFTY").dict()
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
@@ -558,6 +615,7 @@ async def background_tick_stream():
                     "global_sl_pct": execution_engine.global_sl_pct,
                     "global_mtm_live": execution_engine.get_global_mtm_target_sl(is_paper=False),
                     "global_mtm_paper": execution_engine.get_global_mtm_target_sl(is_paper=True),
+                    "order_events": execution_engine.get_ui_order_events(limit=20),
                     "feed_health": {
                         "status": feed_health.get("status"),
                         "feed_mode": feed_health.get("feed_mode"),
@@ -604,12 +662,16 @@ async def background_tick_stream():
                 last_err_log_at = err_now
                 print(f"[Stream] background_tick_stream error: {e}")
 
-        # Coalesce rapid tick bursts (~8-10 Hz smooth cadence) while waking immediately on quiet ticks or 1.5s heartbeat
+        # Coalesce rapid tick bursts (~8-10 Hz smooth cadence) while waking immediately on quiet ticks, 1.5s heartbeat, or exact Delta Neutral entry/EOD boundary
         elapsed = time.time() - loop_started_at
         if elapsed < 0.045:
             await asyncio.sleep(0.045 - elapsed)
+        wait_timeout = 1.5
+        secs_to_dn = delta_neutral_engine.seconds_until_next_boundary()
+        if secs_to_dn is not None and secs_to_dn < wait_timeout:
+            wait_timeout = max(0.01, secs_to_dn)
         try:
-            await asyncio.wait_for(tick_event.wait(), timeout=1.5)
+            await asyncio.wait_for(tick_event.wait(), timeout=wait_timeout)
         except asyncio.TimeoutError:
             pass
         tick_event.clear()
@@ -782,6 +844,8 @@ async def get_all_strikes(range_count: int = Query(5, alias="range"), expand: bo
 @app.post("/api/order")
 async def execute_order(req: OrderRequest):
     """Executes single leg order with Market Protection Order (MPO), Auto-Hedge and Auto-Slicing."""
+    import time
+    t0 = time.perf_counter()
     inst = execution_engine.resolve_instrument(req.instrument, req.strike, req.symbol)
     req.instrument = inst
     if req.use_hedge and req.action.upper() == "SELL" and not req.hedge_symbol:
@@ -806,13 +870,13 @@ async def execute_order(req: OrderRequest):
                 req.hedge_symbol = row.pe_symbol
                 req.hedge_ltp = max(0.5, row.pe_ltp)
         else:
-            token, seg = instrument_master.resolve_token("", inst, strike=hedge_strike, opt_type=opt_type)
-            key = f"{inst}_{hedge_strike}_{opt_type}"
-            cat = instrument_master.catalog.get(key, [])
-            req.hedge_symbol = cat[0]["tsym"] if cat else f"{inst} {hedge_strike} {opt_type}"
+            contract = instrument_master.find_contract(inst, hedge_strike, opt_type)
+            req.hedge_symbol = contract["tsym"] if contract else f"{inst} {hedge_strike} {opt_type}"
             req.hedge_ltp = execution_engine._resolve_hedge_ltp_fast(inst, hedge_strike, opt_type, None)
 
     result = await execution_engine.execute_order(req)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[API] /api/order {req.action} {req.symbol} ({req.qty} qty) completed in {elapsed_ms:.1f}ms (success={result.get('success')})")
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return result
 
@@ -820,9 +884,11 @@ async def execute_order(req: OrderRequest):
 async def execute_straddle_order(req: StraddleOrderRequest):
     """
     1-Click Straddle Order:
-    - If HEDGE active: buys hedge strikes first for broker margin benefit.
-    - Concurrently sells CE and PE legs simultaneously with MPO and auto-slicing.
+    - If HEDGE active: fires BUY hedge orders FIRST, then dispatches CE and PE SELL legs immediately in microseconds.
+    - Auto-slices only above instrument freeze threshold (NIFTY > 1625, SENSEX > 1000).
     """
+    import time
+    t0 = time.perf_counter()
     inst = execution_engine.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
     req.instrument = inst
     # If hedge is requested but hedge symbols not supplied, auto-compute hedge strikes
@@ -838,10 +904,8 @@ async def execute_straddle_order(req: StraddleOrderRequest):
                 req.hedge_ce_symbol = chain[ce_hedge_strike].ce_symbol
                 req.hedge_ce_ltp = max(0.5, chain[ce_hedge_strike].ce_ltp)
             else:
-                token, seg = instrument_master.resolve_token("", req.instrument, strike=ce_hedge_strike, opt_type="CE")
-                key = f"{req.instrument.upper()}_{ce_hedge_strike}_CE"
-                cat = instrument_master.catalog.get(key, [])
-                req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {ce_hedge_strike} CE"
+                contract_ce = instrument_master.find_contract(req.instrument, ce_hedge_strike, "CE")
+                req.hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{req.instrument} {ce_hedge_strike} CE"
                 req.hedge_ce_ltp = execution_engine._resolve_hedge_ltp_fast(inst, ce_hedge_strike, "CE", None)
                 
         if not req.hedge_pe_symbol:
@@ -849,13 +913,13 @@ async def execute_straddle_order(req: StraddleOrderRequest):
                 req.hedge_pe_symbol = chain[pe_hedge_strike].pe_symbol
                 req.hedge_pe_ltp = max(0.5, chain[pe_hedge_strike].pe_ltp)
             else:
-                token, seg = instrument_master.resolve_token("", req.instrument, strike=pe_hedge_strike, opt_type="PE")
-                key = f"{req.instrument.upper()}_{pe_hedge_strike}_PE"
-                cat = instrument_master.catalog.get(key, [])
-                req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{req.instrument} {pe_hedge_strike} PE"
+                contract_pe = instrument_master.find_contract(req.instrument, pe_hedge_strike, "PE")
+                req.hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{req.instrument} {pe_hedge_strike} PE"
                 req.hedge_pe_ltp = execution_engine._resolve_hedge_ltp_fast(inst, pe_hedge_strike, "PE", None)
 
     result = await execution_engine.execute_straddle_order(req)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[API] /api/straddle-order {req.action} {req.instrument} {req.strike} completed in {elapsed_ms:.1f}ms (success={result.get('success')})")
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return result
 

@@ -574,7 +574,7 @@ export default function NiftyMartingaleView({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5 font-medium">
-              09:20 ATM Lock · 2-Level Pre-Placed BUY LIMITs &amp; Auto-Updating Target SELL LIMIT · Auto-Slice &gt; 1,000 Qty · T+4 / T-6 Re-Entry
+              09:20 ATM Lock · 2-Level Pre-Placed BUY LIMITs &amp; Auto-Updating Target SELL LIMIT · Auto-Slice &gt; 1,625 Qty · T+4 / T-6 Re-Entry
             </p>
           </div>
         </div>
@@ -818,7 +818,7 @@ export default function NiftyMartingaleView({
           <span className="text-xl font-black font-mono text-slate-900 mt-1 block">
             32L <span className="text-xs font-semibold text-slate-400">(2,080)</span>
           </span>
-          <span className="text-[10px] text-slate-500 mt-1 block font-medium">Slices ≤ 975 if &gt; 1,000</span>
+          <span className="text-[10px] text-slate-500 mt-1 block font-medium">Slices ≤ 1,625 if &gt; 1,625</span>
         </div>
 
         <div className="bg-white/85 backdrop-blur-md p-4 rounded-3xl border border-slate-200/90 shadow-xs">
@@ -936,7 +936,7 @@ export default function NiftyMartingaleView({
                 <li><strong>09:20 ATM Lock:</strong> Lock ATM CE &amp; PE strikes at 09:20 AM and trade only those two strikes all day.</li>
                 <li><strong>Side Control:</strong> Trade CE Only, PE Only, or Both CE &amp; PE simultaneously.</li>
                 <li><strong>Ladder &amp; Targets:</strong> L1 (1L) targets +₹2. L2 (1L), L3 (2L), L4 (4L), L5 (8L), L6 (16L) trigger every -₹5 drop and target Last Actual Fill + ₹6 for the whole position.</li>
-                <li><strong>Pre-Placed BUY &amp; SELL LIMITs &amp; Auto-Slicing:</strong> Keeps 2 upcoming BUY levels armed on XTS AND keeps a resting Target SELL LIMIT order for the open qty (cancelling the previous SELL LIMIT and placing an updated one on every level fill), auto-slicing any order &gt; 1,000 qty into ≤ 975 qty chunks.</li>
+                <li><strong>Pre-Placed BUY &amp; SELL LIMITs &amp; Auto-Slicing:</strong> Keeps 2 upcoming BUY levels armed on XTS AND keeps a resting Target SELL LIMIT order for the open qty (cancelling the previous SELL LIMIT and placing an updated one on every level fill), auto-slicing any order &gt; 1,625 qty into ≤ 1,625 qty chunks.</li>
                 <li><strong>Max Loss Cap (−₹{maxLossCap.toLocaleString('en-IN')} per Side):</strong> Whenever any open leg position reaches an unrealized loss of ₹{maxLossCap.toLocaleString('en-IN')} (counted fresh from each new L1 without including earlier gains), cancel all pending orders, book the entire leg position, and immediately restart from L1.</li>
                 <li><strong>Re-Entry (Option A):</strong> After booking Target at Actual Exit Price <code>T</code>, wait flat until <code>LTP ≥ T + 4</code> or <code>LTP ≤ T - 6</code>, then start fresh L1.</li>
                 <li><strong>Time Rules:</strong> No new L1 entries after <strong>15:00</strong> (open trades keep averaging until 15:15). Mandatory square-off of all open positions &amp; pending orders at <strong>15:15</strong>.</li>

@@ -16,7 +16,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 class NiftyMartingaleBuyEngine:
     """
-    NIFTY MARTINGALE BUY (Option Buying Only · L1–L6 · Auto-Sliced > 1000 Qty)
+    NIFTY MARTINGALE BUY (Option Buying Only · L1–L6 · Auto-Sliced > 1625 Qty)
 
     Core Rules:
     1. Buying Only: BUY entries, SELL exits. Zero option selling, zero hedges.
@@ -32,7 +32,7 @@ class NiftyMartingaleBuyEngine:
     5. Pre-Placed BUY & SELL LIMIT Orders: Always keeps up to 2 upcoming BUY levels armed on XTS
        (up to L6) AND keeps a resting Target SELL LIMIT order armed for the total open qty at
        dynamic_target_price, cancelling the previous SELL LIMIT and placing a new one whenever
-       fills update qty/target (auto-sliced whenever qty > 1000, max 975 qty per slice).
+       fills update qty/target (auto-sliced whenever qty > 1625, max 1625 qty per slice).
     6. Max Loss Cap (₹7,000 per Side): Whenever any open leg position reaches an unrealized loss
        of ₹7,000 or more (counted fresh from each new L1, excluding any earlier gains), cancels
        pending BUY & SELL orders, exits the entire leg position, and immediately restarts from L1.
@@ -61,7 +61,7 @@ class NiftyMartingaleBuyEngine:
         self.reentry_upper_pts: float = 4.0
         self.reentry_lower_pts: float = 6.0
         self.preplace_levels_ahead: int = 2
-        self.auto_slice_threshold: int = 1000
+        self.auto_slice_threshold: int = 1625
 
         # Timing Milestones (IST)
         self.entry_time: str = "09:20:00"
@@ -422,7 +422,7 @@ class NiftyMartingaleBuyEngine:
         print(f"[NiftyMartingaleBuy] 📈 {msg}")
 
     async def _place_resting_limit_order(self, side: str, level: int, limit_price: float) -> Optional[Dict[str, Any]]:
-        """Places a single resting BUY LIMIT order (auto-sliced if qty > 1000) for level 2..6."""
+        """Places a single resting BUY LIMIT order (auto-sliced if qty > 1625) for level 2..6."""
         leg = self._get_leg(side)
         lots = self.base_schedule[level - 1]
         qty = lots * self.lot_size
@@ -458,7 +458,7 @@ class NiftyMartingaleBuyEngine:
             )
             return pending_rec
 
-        # Live XTS resting BUY LIMIT order (auto-sliced by execution_engine if > 1000 qty)
+        # Live XTS resting BUY LIMIT order (auto-sliced by execution_engine if > 1625 qty)
         req = OrderRequest(
             symbol=sym,
             action="BUY",
@@ -649,7 +649,7 @@ class NiftyMartingaleBuyEngine:
     async def _place_resting_sell_order(
         self, side: str, level: int, qty: int, limit_price: float
     ) -> Optional[Dict[str, Any]]:
-        """Places a resting Target SELL LIMIT order (auto-sliced if qty > 1000) for the entire open leg qty."""
+        """Places a resting Target SELL LIMIT order (auto-sliced if qty > 1625) for the entire open leg qty."""
         leg = self._get_leg(side)
         if qty <= 0 or limit_price <= 0:
             return None

@@ -43,22 +43,60 @@ class XTSInteractiveClient:
         self._is_dealer_account: Optional[bool] = None
         self._http_client: Optional[httpx.AsyncClient] = None
         self._order_http_client: Optional[httpx.AsyncClient] = None
+        self._order_warm_lock = asyncio.Lock()
+        self._last_order_http_at: float = 0.0
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0),
-                limits=httpx.Limits(max_keepalive_connections=15, max_connections=30, keepalive_expiry=10.0)
+                timeout=httpx.Timeout(connect=2.0, read=6.0, write=3.0, pool=3.0),
+                limits=httpx.Limits(max_keepalive_connections=15, max_connections=30, keepalive_expiry=300.0)
             )
         return self._http_client
 
     def _get_order_client(self) -> httpx.AsyncClient:
         if self._order_http_client is None or self._order_http_client.is_closed:
             self._order_http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0),
-                limits=httpx.Limits(max_keepalive_connections=25, max_connections=50, keepalive_expiry=10.0)
+                timeout=httpx.Timeout(connect=1.5, read=6.0, write=2.0, pool=2.0),
+                limits=httpx.Limits(max_keepalive_connections=25, max_connections=50, keepalive_expiry=300.0)
             )
         return self._order_http_client
+
+    async def warm_order_client(self, force: bool = False) -> bool:
+        """
+        Pre-warms the dedicated order HTTP connection pool so the very first order
+        (including 09:15:01 market open) fires immediately over an already-open TCP socket.
+        """
+        if not self.is_connected or not self.token:
+            return False
+        now = time.time()
+        if (
+            not force
+            and self._order_http_client is not None
+            and not self._order_http_client.is_closed
+            and (now - self._last_order_http_at) < 45.0
+        ):
+            return True
+        if self._order_warm_lock.locked():
+            return False
+        async with self._order_warm_lock:
+            now = time.time()
+            if (
+                not force
+                and self._order_http_client is not None
+                and not self._order_http_client.is_closed
+                and (now - self._last_order_http_at) < 45.0
+            ):
+                return True
+            try:
+                client = self._get_order_client()
+                url = self._get_interactive_url(f"user/balance?clientID={self.client_id}")
+                res = await client.get(url, headers=self._get_headers())
+                self._last_order_http_at = time.time()
+                return res.status_code == 200
+            except Exception:
+                await self._reset_order_client()
+                return False
 
     async def _reset_order_client(self) -> None:
         old = self._order_http_client
@@ -131,9 +169,10 @@ class XTSInteractiveClient:
                             self._is_dealer_account = True
                         print(f"[XTS] Connected! UserID: {user_id}, ClientCodes: {client_codes}")
                         
-                        # Refresh balance & positions in background so login() returns immediately for instant orders
+                        # Refresh balance & positions and pre-warm order HTTP pool in background
                         asyncio.create_task(self.get_balance(force=True))
                         asyncio.create_task(self.get_positions(force=True))
+                        asyncio.create_task(self.warm_order_client(force=True))
                         
                         return {
                             "success": True,
@@ -202,6 +241,7 @@ class XTSInteractiveClient:
             "clientID": client_code
         }
 
+        t0 = time.perf_counter()
         try:
             res = None
             data: Dict = {}
@@ -209,11 +249,20 @@ class XTSInteractiveClient:
                 client = self._get_order_client()
                 try:
                     res = await client.post(url, json=payload, headers=self._get_headers())
-                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as net_err:
+                    self._last_order_http_at = time.time()
+                except (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.RemoteProtocolError,
+                    httpx.WriteTimeout,
+                    httpx.PoolTimeout,
+                ) as net_err:
                     # Stale keepalive socket or transient connect drop: reset pool and retry immediately (0ms wait)
                     await self._reset_order_client()
                     if attempt < 2:
                         continue
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    print(f"[XTS] Order connect failed in {elapsed_ms:.1f}ms: {type(net_err).__name__}: {net_err}")
                     return {"success": False, "message": f"XTS connection error: {type(net_err).__name__}: {net_err}"}
 
                 data = self._safe_json(res)
@@ -226,10 +275,15 @@ class XTSInteractiveClient:
                         continue
                 break
 
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if data.get("type") == "success":
                 app_order_id = data.get("result", {}).get("AppOrderID")
                 self._last_positions_time = 0.0  # Immediately bust positions cache on order placement
                 self._last_orders_time = 0.0
+                print(
+                    f"[XTS] Order placed in {elapsed_ms:.1f}ms: "
+                    f"{symbol_name or exchange_instrument_id} {order_side.upper()} {order_quantity} (AppOrderID={app_order_id})"
+                )
                 
                 # Send instant Telegram Alert in background without blocking order execution
                 asyncio.create_task(telegram_notifier.send_message(
@@ -243,11 +297,15 @@ class XTSInteractiveClient:
                 return {
                     "success": True,
                     "order_id": app_order_id,
+                    "elapsed_ms": round(elapsed_ms, 1),
                     "data": data
                 }
             err_msg = data.get("description") or (f"HTTP {res.status_code}" if res is not None else "Order placement failed")
-            return {"success": False, "message": err_msg, "data": data}
+            print(f"[XTS] Order rejected in {elapsed_ms:.1f}ms: {symbol_name or exchange_instrument_id} -> {err_msg}")
+            return {"success": False, "message": err_msg, "elapsed_ms": round(elapsed_ms, 1), "data": data}
         except Exception as e:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            print(f"[XTS] Order exception in {elapsed_ms:.1f}ms: {type(e).__name__}: {e}")
             return {"success": False, "message": f"{type(e).__name__}: {e}" if str(e) == "" else str(e)}
 
     @staticmethod
@@ -568,7 +626,7 @@ class XTSInteractiveClient:
             if not self.is_connected:
                 return self.cached_positions
 
-        if self._positions_lock.locked():
+        if not force and self._positions_lock.locked():
             return self.cached_positions
 
         async with self._positions_lock:
@@ -671,7 +729,7 @@ class XTSInteractiveClient:
             if not self.is_connected:
                 return self.cached_balance
 
-        if self._balance_lock.locked():
+        if not force and self._balance_lock.locked():
             return self.cached_balance
 
         async with self._balance_lock:

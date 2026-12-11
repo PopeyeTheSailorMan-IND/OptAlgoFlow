@@ -79,6 +79,7 @@ class StrikeRow(BaseModel):
     straddle_3m_change_pts: float = 0.0
     straddle_3m_change_pct: float = 0.0
     straddle_3m_ref_ltp: float = 0.0
+    straddle_3m_ref_time: str = ""
     straddle_3m_window_sec: int = 0
 
 class PositionItem(BaseModel):
@@ -152,6 +153,8 @@ class MarketOverview(BaseModel):
     lowest_atm_pe_ltp: Optional[float] = None
     lowest_atm_straddle_3m_change_pts: Optional[float] = 0.0
     lowest_atm_straddle_3m_change_pct: Optional[float] = 0.0
+    lowest_atm_straddle_3m_ref_ltp: Optional[float] = 0.0
+    lowest_atm_straddle_3m_ref_time: Optional[str] = ""
     lowest_atm_straddle_3m_window_sec: Optional[int] = 0
     expiry: str
     available_expiries: List[str] = []

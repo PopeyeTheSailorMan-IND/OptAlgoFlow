@@ -41,7 +41,7 @@ echo    STATUS: 100%% ONLINE AND LIVE
 echo    URL:    http://127.0.0.1:8000
 echo.
 echo    - NIFTY Lot Size: 65  ^|  SENSEX Lot Size: 20
-echo    - Auto-Slicing: Orders above 1000 Qty sliced automatically
+echo    - Auto-Slicing: NIFTY ^> 1625 Qty, SENSEX ^> 1000 Qty (single order up to limit)
 echo    - Market Protection Order: +-15%% from LTP Active
 echo    - Execution Broker: XTS Interactive API (PRO61 / SB01)
 echo    - Market Data Feed: FYERS API v3

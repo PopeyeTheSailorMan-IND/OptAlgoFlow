@@ -49,9 +49,75 @@ class ExecutionEngine:
         self._fyers_positions_cache: List[PositionItem] = []
         self._fyers_positions_cached_at: float = 0.0
         self._target_sl_in_flight: set = set()
+        self._ui_order_events: List[Dict[str, Any]] = []
+        self._ui_order_event_seq: int = 0
         self._load_persisted_paper_state()
         self._load_persisted_live_targets_sl()
         self._load_persisted_global_targets_sl()
+
+    def record_ui_order_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """Records a UI notification event (e.g. SL/Target execution) for /ws/stream delivery."""
+        self._ui_order_event_seq += 1
+        rec = {
+            "id": self._ui_order_event_seq,
+            "ts": time.time(),
+            **event,
+        }
+        self._ui_order_events.append(rec)
+        if len(self._ui_order_events) > 50:
+            self._ui_order_events = self._ui_order_events[-50:]
+        return rec
+
+    def get_ui_order_events(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if not self._ui_order_events:
+            return []
+        return list(self._ui_order_events[-limit:])
+
+    def _emit_target_sl_event(
+        self,
+        kind: str,
+        req_order: OrderRequest,
+        res: Dict[str, Any],
+        trigger_price: float,
+        ltp_val: float,
+    ) -> None:
+        """Builds and records a dashboard order-confirmation popup event for SL/Target exits."""
+        ok = bool(res.get("success"))
+        slices = res.get("slices") or []
+        slices_count = len(slices) if isinstance(slices, list) and len(slices) > 0 else 1
+        mpo_price = float(slices[0].get("mpo_price") or ltp_val) if (isinstance(slices, list) and slices) else float(ltp_val)
+        lot_size = self.get_lot_size(req_order.instrument, req_order.strike, req_order.symbol)
+        is_paper = bool(req_order.is_paper)
+        mode_tag = "📝 [PAPER] " if is_paper else "⚡ [LIVE] "
+        kind_label = "TARGET" if kind == "TARGET" else "SL"
+        kind_icon = "🎯" if kind == "TARGET" else "🛑"
+        via_str = "(System Saved)" if is_paper else "via XTS"
+
+        if ok:
+            title = f"{kind_icon} {mode_tag}{kind_label} HIT • {req_order.action} {req_order.symbol}"
+            message = (
+                f"Executed {req_order.lots} Lot(s) ({req_order.qty} Qty • {lot_size}/L) {via_str}. "
+                f"{kind_label}: ₹{trigger_price:.2f} | LTP: ₹{ltp_val:.2f} | MPO Limit: ₹{mpo_price:.2f} | Slices: {slices_count}"
+            )
+        else:
+            title = f"{kind_icon} {mode_tag}{kind_label} Order Failed"
+            message = f"{req_order.action} {req_order.symbol}: {res.get('message') or 'Broker rejected order'}"
+
+        self.record_ui_order_event({
+            "kind": kind_label,
+            "is_paper": is_paper,
+            "success": ok,
+            "action": f"{kind_label} {req_order.action}",
+            "symbol": req_order.symbol,
+            "qty": req_order.qty,
+            "lots": req_order.lots,
+            "price": round(ltp_val, 2),
+            "trigger_price": round(trigger_price, 2),
+            "mpo_price": round(mpo_price, 2),
+            "slices_count": slices_count,
+            "title": title,
+            "message": message,
+        })
 
     def _load_persisted_live_targets_sl(self):
         """Loads live Target & SL levels from disk for seamless persistence across server restarts."""
@@ -236,12 +302,12 @@ class ExecutionEngine:
     def get_max_slice_qty(self, instrument: Optional[str] = None, strike: Optional[int] = None, symbol: Optional[str] = None) -> int:
         """
         Calculates maximum slice quantity as an exact integer multiple of the instrument's lot size.
-        For NIFTY (lot 65): 975 (15 lots * 65).
-        For SENSEX (lot 20): 1000 (50 lots * 20).
+        For NIFTY (lot 65): 1625 (25 lots * 65) — single order up to 1625, sliced only above 1625.
+        For SENSEX (lot 20): 1000 (50 lots * 20) — single order up to 1000, sliced only above 1000.
         """
         inst = self.resolve_instrument(instrument, strike, symbol)
         lot_size = self.get_lot_size(inst)
-        raw_freeze = settings.FREEZE_LIMITS.get(inst, 1000)
+        raw_freeze = settings.FREEZE_LIMITS.get(inst, 1625 if inst == "NIFTY" else 1000)
         max_slice = (raw_freeze // lot_size) * lot_size
         return max(lot_size, max_slice)
 
@@ -254,8 +320,8 @@ class ExecutionEngine:
     ) -> List[int]:
         """
         Splits total quantity into chunks respecting freeze limits and exchange lot sizes:
-        - For NIFTY: EVERY slice is a strict multiple of 65 (max 975 qty per slice).
-        - For SENSEX: EVERY slice is a strict multiple of 20 (max 1000 qty per slice).
+        - For NIFTY: Single order up to 1625 qty; sliced above 1625 in strict multiples of 65 (max 1625 per slice).
+        - For SENSEX: Single order up to 1000 qty; sliced above 1000 in strict multiples of 20 (max 1000 per slice).
         """
         real_inst = self.resolve_instrument(instrument, strike, symbol)
         lot_size = self.get_lot_size(real_inst)
@@ -458,7 +524,7 @@ class ExecutionEngine:
                     "message": err_msg
                 }
         
-        # 0. If HEDGE is active and action is SELL: execute BUY hedge FIRST and verify before firing SELL!
+        # 0. If HEDGE is active and action is SELL: fire BUY hedge FIRST, then fire SELL immediately without waiting for BUY round-trip!
         if req.use_hedge and action == "SELL":
             hedge_sym = req.hedge_symbol
             step = 100 if instrument == "SENSEX" else 50
@@ -469,12 +535,10 @@ class ExecutionEngine:
             hedge_strike = strike + (offset * step) if opt_type == "CE" else strike - (offset * step)
             hedge_ltp = self._resolve_hedge_ltp_fast(instrument, hedge_strike, opt_type, req.hedge_ltp)
             
-            # If hedge symbol wasn't resolved by caller, resolve it dynamically
+            # If hedge symbol wasn't resolved by caller, resolve active contract dynamically
             if not hedge_sym:
-                token, seg = instrument_master.resolve_token("", instrument, strike=hedge_strike, opt_type=opt_type)
-                key = f"{instrument}_{hedge_strike}_{opt_type}"
-                cat = instrument_master.catalog.get(key, [])
-                hedge_sym = cat[0]["tsym"] if cat else f"{instrument} {hedge_strike} {opt_type}"
+                contract = instrument_master.find_contract(instrument, hedge_strike, opt_type)
+                hedge_sym = contract["tsym"] if contract else f"{instrument} {hedge_strike} {opt_type}"
             
             if not hedge_sym:
                 err_msg = f"Auto-Hedge resolution failed for {req.symbol}. SELL order aborted to prevent margin rejection."
@@ -486,8 +550,8 @@ class ExecutionEngine:
                     "message": err_msg
                 }
 
-            print(f"[ExecutionEngine] 🛡️ AUTO-HEDGE: Firing BUY order FIRST for {hedge_sym} to secure RMS margin benefit...")
-            hedge_slices = await self._execute_single_leg(
+            print(f"[ExecutionEngine] 🛡️ AUTO-HEDGE: Firing BUY order FIRST for {hedge_sym}, dispatching SELL {req.symbol} immediately after...")
+            hedge_task = asyncio.create_task(self._execute_single_leg(
                 symbol=hedge_sym,
                 action="BUY",
                 qty=req.qty,
@@ -498,41 +562,12 @@ class ExecutionEngine:
                 tag=f"HEDGE_{req.symbol}",
                 strike=hedge_strike,
                 opt_type=opt_type
-            )
-            
-            # STRICT GATE: Verify BUY hedge was placed/filled at broker!
-            hedge_failed = False
-            fail_reason = "Unknown hedge rejection"
-            if not hedge_slices:
-                hedge_failed = True
-                fail_reason = "No response from broker for BUY hedge"
-            else:
-                for s in hedge_slices:
-                    if s.get("status") in ["FAILED", "REJECTED"]:
-                        hedge_failed = True
-                        fail_reason = s.get("message", "BUY hedge rejected at broker")
-                        break
+            ))
 
-            if hedge_failed:
-                err_msg = f"Auto-Hedge BUY failed at broker: {fail_reason}. Main SELL order ABORTED to protect margin!"
-                print(f"[ExecutionEngine] ❌ {err_msg}")
-                return {
-                    "success": False,
-                    "symbol": req.symbol,
-                    "action": action,
-                    "message": err_msg,
-                    "hedge_order": {
-                        "success": False,
-                        "symbol": hedge_sym,
-                        "action": "BUY",
-                        "slices": hedge_slices
-                    }
-                }
+            # Yield event loop briefly (20ms live / 0ms paper) so BUY HTTP request leaves socket strictly before SELL
+            await asyncio.sleep(0 if req.is_paper else 0.02)
 
-            print(f"[ExecutionEngine] ✓ BUY hedge placed at broker ({len(hedge_slices)} slice(s)). Immediately firing SELL order for {req.symbol}...")
-            
-            # Now fire the main SELL order with margin discount guaranteed at broker RMS
-            main_slices = await self._execute_single_leg(
+            main_task = asyncio.create_task(self._execute_single_leg(
                 symbol=req.symbol,
                 action=action,
                 qty=req.qty,
@@ -542,26 +577,38 @@ class ExecutionEngine:
                 is_paper=req.is_paper,
                 tag=req.tag or "OptAlgoFlow",
                 strike=strike,
-                opt_type=opt_type
-            )
-            
+                opt_type=opt_type,
+                limit_price=req.limit_price
+            ))
+
+            hedge_slices, main_slices = await asyncio.gather(hedge_task, main_task)
+
+            failed_hedge = [s for s in (hedge_slices or []) if s.get("status") in ("FAILED", "REJECTED")]
+            hedge_ok = bool(hedge_slices) and len(failed_hedge) == 0
             hedge_res = {
-                "success": True,
+                "success": hedge_ok,
                 "symbol": hedge_sym,
                 "action": "BUY",
                 "total_qty": req.qty,
-                "slices": hedge_slices
+                "slices": hedge_slices,
+                "message": failed_hedge[0].get("message", "BUY hedge rejected at broker") if failed_hedge else "Hedge BUY placed"
             }
+
             failed_main = [s for s in (main_slices or []) if s.get("status") in ("FAILED", "REJECTED")]
             main_ok = bool(main_slices) and len(failed_main) == 0
+            errs = []
+            if not hedge_ok:
+                errs.append(f"Hedge BUY: {hedge_res['message']}")
+            if not main_ok:
+                errs.append(failed_main[0].get("message", "Main SELL order failed at broker") if failed_main else "Main SELL order failed")
             return {
-                "success": main_ok,
+                "success": hedge_ok and main_ok,
                 "symbol": req.symbol,
                 "action": action,
                 "total_qty": req.qty,
                 "slices": main_slices,
                 "hedge_order": hedge_res,
-                "message": failed_main[0].get("message", "Main SELL order failed at broker") if failed_main else "Order executed"
+                "message": " | ".join(errs) if errs else "Order executed"
             }
 
         # Normal single order without hedge
@@ -700,34 +747,29 @@ class ExecutionEngine:
         product_type = settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
         
         hedge_orders = []
+        hedge_tasks = []
+        hedge_syms = []
         
-        # 1. Fire BUY hedge orders FIRST to establish position for margin benefit
+        # 1. Fire BUY hedge orders FIRST, then immediately dispatch CE & PE SELL legs concurrently
         if req.use_hedge and action == "SELL":
-            # Ensure both hedge symbols are resolved dynamically if missing
             step = 100 if instrument == "SENSEX" else 50
             offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
             ce_hedge_strike = req.strike + (offset * step)
             pe_hedge_strike = req.strike - (offset * step)
             
             if not req.hedge_ce_symbol:
-                token, seg = instrument_master.resolve_token("", instrument, strike=ce_hedge_strike, opt_type="CE")
-                key = f"{instrument}_{ce_hedge_strike}_CE"
-                cat = instrument_master.catalog.get(key, [])
-                req.hedge_ce_symbol = cat[0]["tsym"] if cat else f"{instrument} {ce_hedge_strike} CE"
+                contract_ce = instrument_master.find_contract(instrument, ce_hedge_strike, "CE")
+                req.hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{instrument} {ce_hedge_strike} CE"
             req.hedge_ce_ltp = self._resolve_hedge_ltp_fast(instrument, ce_hedge_strike, "CE", req.hedge_ce_ltp)
 
             if not req.hedge_pe_symbol:
-                token, seg = instrument_master.resolve_token("", instrument, strike=pe_hedge_strike, opt_type="PE")
-                key = f"{instrument}_{pe_hedge_strike}_PE"
-                cat = instrument_master.catalog.get(key, [])
-                req.hedge_pe_symbol = cat[0]["tsym"] if cat else f"{instrument} {pe_hedge_strike} PE"
+                contract_pe = instrument_master.find_contract(instrument, pe_hedge_strike, "PE")
+                req.hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{instrument} {pe_hedge_strike} PE"
             req.hedge_pe_ltp = self._resolve_hedge_ltp_fast(instrument, pe_hedge_strike, "PE", req.hedge_pe_ltp)
 
-            hedge_coros = []
-            hedge_syms = []
             if req.hedge_ce_symbol:
                 hedge_syms.append(req.hedge_ce_symbol)
-                hedge_coros.append(self._execute_single_leg(
+                hedge_tasks.append(asyncio.create_task(self._execute_single_leg(
                     symbol=req.hedge_ce_symbol,
                     action="BUY",
                     qty=total_qty,
@@ -737,10 +779,10 @@ class ExecutionEngine:
                     is_paper=req.is_paper,
                     tag="HEDGE_CE",
                     strike=ce_hedge_strike
-                ))
+                )))
             if req.hedge_pe_symbol:
                 hedge_syms.append(req.hedge_pe_symbol)
-                hedge_coros.append(self._execute_single_leg(
+                hedge_tasks.append(asyncio.create_task(self._execute_single_leg(
                     symbol=req.hedge_pe_symbol,
                     action="BUY",
                     qty=total_qty,
@@ -750,68 +792,60 @@ class ExecutionEngine:
                     is_paper=req.is_paper,
                     tag="HEDGE_PE",
                     strike=pe_hedge_strike
-                ))
-            
-            if hedge_coros:
-                print(f"[ExecutionEngine] 🛡️ STRADDLE AUTO-HEDGE: Firing {len(hedge_coros)} BUY hedge leg(s) FIRST for RMS margin benefit...")
-                hedge_raw_results = await asyncio.gather(*hedge_coros, return_exceptions=True)
-                has_hedge_failure = False
-                fail_msg = "Unknown error"
-                for idx, h_raw in enumerate(hedge_raw_results):
-                    sym = hedge_syms[idx]
-                    if isinstance(h_raw, list):
-                        failed_slice = next((s for s in h_raw if s.get("status") in ["FAILED", "REJECTED"]), None)
-                        if failed_slice:
-                            has_hedge_failure = True
-                            fail_msg = failed_slice.get("message", "Hedge order rejected")
-                            hedge_orders.append({"success": False, "symbol": sym, "error": fail_msg, "slices": h_raw})
-                        else:
-                            hedge_orders.append({"success": True, "symbol": sym, "action": "BUY", "slices": h_raw})
-                    else:
-                        has_hedge_failure = True
-                        fail_msg = str(h_raw)
-                        hedge_orders.append({"success": False, "symbol": sym, "error": fail_msg})
-                
-                # STRICT GATE: If any hedge leg failed, abort SELL orders immediately!
-                if has_hedge_failure:
-                    err_msg = f"Straddle Hedge BUY leg failed: {fail_msg}. Main CE & PE SELL legs ABORTED to protect margin!"
-                    print(f"[ExecutionEngine] ❌ {err_msg}")
-                    return {
-                        "success": False,
-                        "straddle_strike": req.strike,
-                        "action": action,
-                        "message": err_msg,
-                        "hedge_orders": hedge_orders
-                    }
+                )))
 
-                print(f"[ExecutionEngine] ✓ All BUY hedges confirmed placed at broker. Immediately firing CE & PE SELL legs...")
+            if hedge_tasks:
+                print(f"[ExecutionEngine] 🛡️ STRADDLE AUTO-HEDGE: Firing {len(hedge_tasks)} BUY hedge leg(s) FIRST, dispatching CE & PE SELL legs immediately...")
+                # Yield briefly (20ms live / 0ms paper) so BUY hedge requests leave socket strictly before SELL legs
+                await asyncio.sleep(0 if req.is_paper else 0.02)
 
-        # 2. Main Straddle Orders (CE + PE legs) - dispatched immediately after hedges are in broker RMS
-        main_tasks = [
-            self._execute_single_leg(
-                symbol=req.ce_symbol,
-                action=action,
-                qty=total_qty,
-                ltp=max(0.5, req.ce_ltp),
-                product_type=product_type,
-                instrument=instrument,
-                is_paper=req.is_paper,
-                tag=f"STRADDLE_{req.strike}_CE",
-                strike=req.strike
-            ),
-            self._execute_single_leg(
-                symbol=req.pe_symbol,
-                action=action,
-                qty=total_qty,
-                ltp=max(0.5, req.pe_ltp),
-                product_type=product_type,
-                instrument=instrument,
-                is_paper=req.is_paper,
-                tag=f"STRADDLE_{req.strike}_PE",
-                strike=req.strike
-            )
-        ]
-        ce_slices, pe_slices = await asyncio.gather(*main_tasks, return_exceptions=True)
+        # 2. Main Straddle Orders (CE + PE legs) - run concurrently with hedge tasks
+        ce_task = asyncio.create_task(self._execute_single_leg(
+            symbol=req.ce_symbol,
+            action=action,
+            qty=total_qty,
+            ltp=max(0.5, req.ce_ltp),
+            product_type=product_type,
+            instrument=instrument,
+            is_paper=req.is_paper,
+            tag=f"STRADDLE_{req.strike}_CE",
+            strike=req.strike
+        ))
+        pe_task = asyncio.create_task(self._execute_single_leg(
+            symbol=req.pe_symbol,
+            action=action,
+            qty=total_qty,
+            ltp=max(0.5, req.pe_ltp),
+            product_type=product_type,
+            instrument=instrument,
+            is_paper=req.is_paper,
+            tag=f"STRADDLE_{req.strike}_PE",
+            strike=req.strike
+        ))
+
+        all_results = await asyncio.gather(*hedge_tasks, ce_task, pe_task, return_exceptions=True)
+        n_hedges = len(hedge_tasks)
+        hedge_raw_results = all_results[:n_hedges]
+        ce_slices, pe_slices = all_results[n_hedges], all_results[n_hedges + 1]
+
+        has_hedge_failure = False
+        hedge_errs = []
+        for idx, h_raw in enumerate(hedge_raw_results):
+            sym = hedge_syms[idx]
+            if isinstance(h_raw, list):
+                failed_slice = next((s for s in h_raw if s.get("status") in ["FAILED", "REJECTED"]), None)
+                if failed_slice:
+                    has_hedge_failure = True
+                    fmsg = failed_slice.get("message", "Hedge order rejected")
+                    hedge_errs.append(fmsg)
+                    hedge_orders.append({"success": False, "symbol": sym, "error": fmsg, "slices": h_raw})
+                else:
+                    hedge_orders.append({"success": True, "symbol": sym, "action": "BUY", "slices": h_raw})
+            else:
+                has_hedge_failure = True
+                fmsg = str(h_raw)
+                hedge_errs.append(fmsg)
+                hedge_orders.append({"success": False, "symbol": sym, "error": fmsg})
 
         def _eval_leg(slices_res, sym):
             if isinstance(slices_res, list):
@@ -823,8 +857,8 @@ class ExecutionEngine:
 
         ce_ok, ce_order = _eval_leg(ce_slices, req.ce_symbol)
         pe_ok, pe_order = _eval_leg(pe_slices, req.pe_symbol)
-        overall_ok = ce_ok and pe_ok
-        errs = [o["error"] for o in (ce_order, pe_order) if not o["success"] and o.get("error")]
+        overall_ok = (not has_hedge_failure) and ce_ok and pe_ok
+        errs = hedge_errs + [o["error"] for o in (ce_order, pe_order) if not o["success"] and o.get("error")]
 
         return {
             "success": overall_ok,
@@ -980,54 +1014,64 @@ class ExecutionEngine:
                 if pos.target is not None and pos.target > 0:
                     target_hit = (pos.action == "SELL" and pos.ltp <= pos.target) or (pos.action == "BUY" and pos.ltp >= pos.target)
                     if target_hit:
-                        print(f"[TARGET HIT] Paper position {symbol} reached target ₹{pos.target}! Auto exiting.")
+                        tgt_val = float(pos.target)
+                        ltp_val = float(pos.ltp)
+                        print(f"[TARGET HIT] Paper position {symbol} reached target ₹{tgt_val}! Auto exiting.")
                         pos.target = None
                         t_lots = pos.target_lots if (pos.target_lots and pos.target_lots <= abs(pos.lots)) else abs(pos.lots)
                         t_qty = t_lots * self.get_lot_size(pos.instrument)
                         opp_action = "BUY" if pos.action == "SELL" else "SELL"
                         
-                        async def _exec_paper_target(req_order):
+                        async def _exec_paper_target(req_order, tv=tgt_val, lv=ltp_val):
                             try:
                                 res = await self.execute_order(req_order)
                                 print(f"[PAPER TARGET EXEC] Result: {res.get('success')}")
+                                self._emit_target_sl_event("TARGET", req_order, res, tv, lv)
                             except Exception as ex:
                                 print(f"[PAPER TARGET EXEC ERROR] {ex}")
+                                self._emit_target_sl_event("TARGET", req_order, {"success": False, "message": str(ex)}, tv, lv)
 
                         asyncio.create_task(_exec_paper_target(OrderRequest(
                             symbol=pos.symbol,
                             action=opp_action,
                             qty=t_qty,
                             lots=t_lots,
-                            current_ltp=pos.ltp,
+                            current_ltp=ltp_val,
                             instrument=pos.instrument,
-                            is_paper=True
+                            is_paper=True,
+                            tag="PAPER_TARGET_EXIT"
                         )))
 
                 # Check Stop Loss Trigger
                 if pos.sl is not None and pos.sl > 0:
                     sl_hit = (pos.action == "SELL" and pos.ltp >= pos.sl) or (pos.action == "BUY" and pos.ltp <= pos.sl)
                     if sl_hit:
-                        print(f"[SL HIT] Paper position {symbol} reached SL ₹{pos.sl}! Auto exiting.")
+                        sl_val = float(pos.sl)
+                        ltp_val = float(pos.ltp)
+                        print(f"[SL HIT] Paper position {symbol} reached SL ₹{sl_val}! Auto exiting.")
                         pos.sl = None
                         sl_lots = pos.sl_lots if (pos.sl_lots and pos.sl_lots <= abs(pos.lots)) else abs(pos.lots)
                         sl_qty = sl_lots * self.get_lot_size(pos.instrument)
                         opp_action = "BUY" if pos.action == "SELL" else "SELL"
                         
-                        async def _exec_paper_sl(req_order):
+                        async def _exec_paper_sl(req_order, sv=sl_val, lv=ltp_val):
                             try:
                                 res = await self.execute_order(req_order)
                                 print(f"[PAPER SL EXEC] Result: {res.get('success')}")
+                                self._emit_target_sl_event("SL", req_order, res, sv, lv)
                             except Exception as ex:
                                 print(f"[PAPER SL EXEC ERROR] {ex}")
+                                self._emit_target_sl_event("SL", req_order, {"success": False, "message": str(ex)}, sv, lv)
 
                         asyncio.create_task(_exec_paper_sl(OrderRequest(
                             symbol=pos.symbol,
                             action=opp_action,
                             qty=sl_qty,
                             lots=sl_lots,
-                            current_ltp=pos.ltp,
+                            current_ltp=ltp_val,
                             instrument=pos.instrument,
-                            is_paper=True
+                            is_paper=True,
+                            tag="PAPER_SL_EXIT"
                         )))
 
         # 2. Check Target & SL for Live XTS Positions
@@ -1090,6 +1134,7 @@ class ExecutionEngine:
                                     print(f"[LIVE TARGET DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
                                     res = await self.execute_order(req_order)
                                     print(f"[LIVE TARGET RESULT] Success: {res.get('success')}, Details: {res}")
+                                    self._emit_target_sl_event("TARGET", req_order, res, float(tgt_val), float(ltp_val))
                                     if res.get("success"):
                                         r_ref = self.live_targets_sl.get(sym_key)
                                         if r_ref:
@@ -1106,6 +1151,7 @@ class ExecutionEngine:
                                         ))
                                 except Exception as ex:
                                     print(f"[LIVE TARGET ERROR] Failed to dispatch order: {ex}")
+                                    self._emit_target_sl_event("TARGET", req_order, {"success": False, "message": str(ex)}, float(tgt_val), float(ltp_val))
                                 finally:
                                     self._target_sl_in_flight.discard(flight_key)
 
@@ -1137,6 +1183,7 @@ class ExecutionEngine:
                                     print(f"[LIVE SL DISPATCH] Firing square-off {req_order.action} {req_order.qty} qty for {req_order.symbol}...")
                                     res = await self.execute_order(req_order)
                                     print(f"[LIVE SL RESULT] Success: {res.get('success')}, Details: {res}")
+                                    self._emit_target_sl_event("SL", req_order, res, float(sl_val), float(ltp_val))
                                     if res.get("success"):
                                         r_ref = self.live_targets_sl.get(sym_key)
                                         if r_ref:
@@ -1153,6 +1200,7 @@ class ExecutionEngine:
                                         ))
                                 except Exception as ex:
                                     print(f"[LIVE SL ERROR] Failed to dispatch order: {ex}")
+                                    self._emit_target_sl_event("SL", req_order, {"success": False, "message": str(ex)}, float(sl_val), float(ltp_val))
                                 finally:
                                     self._target_sl_in_flight.discard(flight_key)
 

@@ -163,6 +163,7 @@ export default function App() {
   const wsRef = useRef(null);
   const lastWsMsgAtRef = useRef(Date.now());
   const didMountPaperRef = useRef(false);
+  const lastOrderEventIdRef = useRef(null);
 
   const showToast = (title, message, type = 'success', durationMs = 4500) => {
     const id = Date.now();
@@ -668,6 +669,45 @@ export default function App() {
       } else {
         if (msg.positions_live) setPositions(msg.positions_live);
         if (msg.booked_positions_live) setBookedPositions(msg.booked_positions_live);
+      }
+
+      if (Array.isArray(msg.order_events) && msg.order_events.length > 0) {
+        if (lastOrderEventIdRef.current === null) {
+          const nowSec = Date.now() / 1000;
+          let initId = 0;
+          for (const ev of msg.order_events) {
+            if (typeof ev?.id === 'number' && typeof ev?.ts === 'number' && (nowSec - ev.ts) > 3.0) {
+              initId = Math.max(initId, ev.id);
+            }
+          }
+          lastOrderEventIdRef.current = initId;
+        }
+        let sawMatch = false;
+        for (const ev of msg.order_events) {
+          if (typeof ev?.id !== 'number' || ev.id <= lastOrderEventIdRef.current) continue;
+          lastOrderEventIdRef.current = ev.id;
+          if (Boolean(ev.is_paper) !== Boolean(isPaperModeRef.current)) continue;
+          sawMatch = true;
+          const isTarget = String(ev.kind || '').includes('TARGET');
+          triggerOrderHud(
+            ev.action || (isTarget ? 'TARGET EXIT' : 'SL EXIT'),
+            ev.symbol || '',
+            ev.qty || 0,
+            ev.price || 0,
+            ev.success ? (isTarget ? 'emerald' : 'amber') : 'rose',
+            isTarget ? 'Target Confirmed' : 'SL Confirmed'
+          );
+          showToast(
+            ev.title || (ev.success ? 'Order Confirmed' : 'Order Failed'),
+            ev.message || '',
+            ev.success ? 'success' : 'error',
+            ev.success ? 5500 : 6500
+          );
+        }
+        if (sawMatch) {
+          fetchPositions();
+          fetchMtm();
+        }
       }
 
       if (msg.nifty_strikes && msg.sensex_strikes) {

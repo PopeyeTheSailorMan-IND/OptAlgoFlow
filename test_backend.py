@@ -46,7 +46,7 @@ async def test_api():
     print("✓ All required Straddle Table column fields verified!")
 
     # 4. Single Order Execution (MPO + Auto Slicing)
-    # Test big order of 39 lots (2535 Qty) in Nifty (Freeze/slice limit is 975, so it should create 3 slices: [975, 975, 585], all multiples of 65)
+    # Test big order of 39 lots (2535 Qty) in Nifty (Freeze/slice limit is 1625, so it should create 2 slices: [1625, 910], all multiples of 65)
     test_nifty_lots = 39
     test_nifty_qty = test_nifty_lots * 65
     order_payload = {
@@ -61,7 +61,8 @@ async def test_api():
     res_order = client.post("/api/order", json=order_payload)
     assert res_order.status_code == 200
     ord_res = res_order.json()
-    assert len(ord_res["slices"]) == 3, f"Expected 3 slices for 2535 qty, got {len(ord_res['slices'])}"
+    assert len(ord_res["slices"]) == 2, f"Expected 2 slices for 2535 qty (limit 1625), got {len(ord_res['slices'])}"
+    assert [s["qty"] for s in ord_res["slices"]] == [1625, 910]
     for s in ord_res["slices"]:
         assert s["qty"] % 65 == 0, f"NIFTY slice {s['qty']} must be in multiple of 65!"
     print(f"✓ NIFTY Auto-slicing verified: {test_nifty_qty} Qty sliced into {len(ord_res['slices'])} orders of {[s['qty'] for s in ord_res['slices']]} (all multiples of 65)")
@@ -127,8 +128,27 @@ async def test_api():
     print(f"  PE Leg status: {std_data['pe_order']['symbol']}")
     print(f"  Hedge orders count: {len(std_data['hedge_orders'])}")
 
-    # 5b. 1-Click Straddle Order Execution with Auto-Slicing (20 lots = 1300 Qty in NIFTY)
-    # Slices must be [975, 325], both multiples of 65!
+    # 5b. 1-Click Straddle Order Execution (25 lots = 1625 Qty in NIFTY -> single order; 26 lots = 1690 Qty -> [1625, 65])
+    straddle_single_payload = {
+        "instrument": "NIFTY",
+        "strike": atm_row["strike"],
+        "ce_symbol": atm_row["ce_symbol"],
+        "pe_symbol": atm_row["pe_symbol"],
+        "ce_ltp": atm_row["ce_ltp"],
+        "pe_ltp": atm_row["pe_ltp"],
+        "action": "SELL",
+        "lots": 25,
+        "use_hedge": False,
+        "is_paper": True
+    }
+    res_straddle_single = client.post("/api/straddle-order", json=straddle_single_payload)
+    assert res_straddle_single.status_code == 200
+    std_single_data = res_straddle_single.json()
+    assert std_single_data["success"] is True
+    for leg_name in ["ce_order", "pe_order"]:
+        slices = std_single_data[leg_name]["slices"]
+        assert len(slices) == 1 and slices[0]["qty"] == 1625, f"Expected single 1625 order for 25 lots, got {slices}"
+
     straddle_slice_payload = {
         "instrument": "NIFTY",
         "strike": atm_row["strike"],
@@ -137,7 +157,7 @@ async def test_api():
         "ce_ltp": atm_row["ce_ltp"],
         "pe_ltp": atm_row["pe_ltp"],
         "action": "SELL",
-        "lots": 20,
+        "lots": 26,
         "use_hedge": False,
         "is_paper": True
     }
@@ -147,10 +167,11 @@ async def test_api():
     assert std_slice_data["success"] is True
     for leg_name in ["ce_order", "pe_order"]:
         slices = std_slice_data[leg_name]["slices"]
-        assert len(slices) == 2, f"Expected 2 slices for 1300 qty, got {len(slices)}"
+        assert len(slices) == 2, f"Expected 2 slices for 1690 qty, got {len(slices)}"
+        assert [s["qty"] for s in slices] == [1625, 65]
         for s in slices:
             assert s["qty"] % 65 == 0, f"Straddle {leg_name} slice {s['qty']} is not a multiple of 65!"
-    print(f"✓ 1-Click Straddle Auto-slicing verified: 20 lots (1300 qty) sliced into {[s['qty'] for s in std_slice_data['ce_order']['slices']]} (all multiples of 65)")
+    print(f"✓ 1-Click Straddle Auto-slicing verified: 25 lots (1625 qty) single order & 26 lots (1690 qty) sliced into {[s['qty'] for s in std_slice_data['ce_order']['slices']]}")
 
     # 6. Positions & MTM Check
     pos_res = client.get("/api/positions?is_paper=true")
