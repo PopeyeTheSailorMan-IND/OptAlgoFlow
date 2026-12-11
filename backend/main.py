@@ -78,7 +78,12 @@ async def _complete_fyers_connection(access_token: str):
         execution_engine.fyers_client = fyers_client_wrapper.fyers
         if connected:
             await asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
+            pos_syms = await asyncio.to_thread(fyers_ws_manager._collect_position_fyers_symbols)
+            if pos_syms:
+                await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_syms)
             await asyncio.to_thread(fyers_ws_manager.start, access_token)
+            if pos_syms:
+                await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
             await asyncio.gather(
                 asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                 asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
@@ -227,8 +232,13 @@ async def _init_fyers_connection():
             execution_engine.fyers_client = fyers_client_wrapper.fyers
             if connected:
                 await asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper)
+                pos_syms = await asyncio.to_thread(fyers_ws_manager._collect_position_fyers_symbols)
+                if pos_syms:
+                    await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_syms)
             # Start FYERS live tick-by-tick WebSocket stream in worker thread (connect() sleeps 2s)
             await asyncio.to_thread(fyers_ws_manager.start, cached_token)
+            if connected:
+                await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
             if connected:
                 await asyncio.gather(
                     asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
@@ -269,6 +279,7 @@ async def background_xts_sync():
     import time
     last_login_retry = 0.0
     last_pos_syms: set = set()
+    last_fyers_connected: bool = False
     while True:
         try:
             if xts_client.is_connected:
@@ -283,14 +294,18 @@ async def background_xts_sync():
                     for p in (xts_client.cached_positions or [])
                     if int(float(p.get("Quantity", p.get("OpenPositionQuantity", 0)) or 0)) != 0
                 }
-                if cur_syms != last_pos_syms:
+                fyers_now = bool(fyers_client_wrapper.is_connected)
+                if cur_syms != last_pos_syms or (fyers_now and not last_fyers_connected and cur_syms):
                     last_pos_syms = cur_syms
+                    last_fyers_connected = fyers_now
                     if cur_syms:
                         pos_fyers = await asyncio.to_thread(fyers_ws_manager._collect_position_fyers_symbols)
-                        if pos_fyers and fyers_client_wrapper.is_connected:
+                        if pos_fyers and fyers_now:
                             await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_fyers)
                         if pos_fyers:
                             await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
+                elif not fyers_now:
+                    last_fyers_connected = False
             elif xts_client.app_key and xts_client.secret_key and (time.time() - last_login_retry) >= 5.0:
                 last_login_retry = time.time()
                 res = await xts_client.login()

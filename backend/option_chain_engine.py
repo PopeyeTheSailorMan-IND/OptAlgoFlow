@@ -54,6 +54,9 @@ class OptionChainEngine:
         self.symbol_to_strike: Dict[str, Dict] = {}
         self.extra_symbol_ltps: Dict[str, float] = {}
         self.extra_position_lookup: Dict[Tuple[str, int, str], str] = {}
+        self.resolved_xts_to_fyers: Dict[str, str] = {}
+        self._pending_symbol_candidates: Dict[str, Tuple[str, List[str]]] = {}
+        self._invalid_fyers_symbols: set = set()
         self._last_ws_tick_at: Dict[str, float] = {}
         self._last_ws_spot_at: Dict[str, float] = {}
         self._straddle_history: Dict[Tuple[str, int], deque] = {}
@@ -104,6 +107,8 @@ class OptionChainEngine:
                 spot_prices_copy = dict(self.spot_prices)
                 spot_metrics_copy = {k: dict(v) for k, v in self.spot_metrics.items()}
                 expiries_copy = dict(self.selected_expiries)
+                extra_ltps_copy = dict(self.extra_symbol_ltps)
+                resolved_xts_copy = dict(self.resolved_xts_to_fyers)
 
             chains_snapshot = {
                 inst: {str(strike): row.dict() for strike, row in items}
@@ -115,6 +120,8 @@ class OptionChainEngine:
                 "spot_prices": spot_prices_copy,
                 "spot_metrics": spot_metrics_copy,
                 "selected_expiries": expiries_copy,
+                "extra_symbol_ltps": extra_ltps_copy,
+                "resolved_xts_to_fyers": resolved_xts_copy,
                 "chains": chains_snapshot
             }
 
@@ -153,6 +160,17 @@ class OptionChainEngine:
             self.spot_metrics = data.get("spot_metrics", self.spot_metrics)
             self.selected_expiries = data.get("selected_expiries", self.selected_expiries)
             self.last_saved_time = data.get("saved_time_display", "")
+            loaded_extra = data.get("extra_symbol_ltps", {})
+            if isinstance(loaded_extra, dict):
+                self.extra_symbol_ltps = {
+                    str(k): float(v) for k, v in loaded_extra.items()
+                    if k and v is not None and float(v) > 0
+                }
+            loaded_resolved = data.get("resolved_xts_to_fyers", {})
+            if isinstance(loaded_resolved, dict):
+                self.resolved_xts_to_fyers = {
+                    str(k): str(v) for k, v in loaded_resolved.items() if k and v
+                }
 
             for inst in ["NIFTY", "SENSEX"]:
                 inst_chain = chains.get(inst, {})
@@ -347,6 +365,76 @@ class OptionChainEngine:
                 return float(self.extra_symbol_ltps[symbol])
         return None
 
+    @staticmethod
+    def _build_fyers_candidates(
+        inst: str,
+        strike: int,
+        opt: str,
+        raw_symbol: str,
+    ) -> Optional[List[str]]:
+        """
+        Extracts expiry from XTS symbol (e.g. 'NIFTY 22DEC2026 CE 26000') and returns
+        ordered FYERS candidate symbols [primary, fallback] covering weekly & monthly formats.
+        """
+        import re
+        m_exp = re.search(r'(\d{2})([A-Z]{3})(\d{2,4})', (raw_symbol or "").upper())
+        if not m_exp:
+            return None
+        dd, mon, yr_raw = m_exp.group(1), m_exp.group(2), m_exp.group(3)
+        yr2 = yr_raw[-2:]
+        yr4 = f"20{yr2}" if len(yr_raw) == 2 else yr_raw
+        mon_map = {
+            "JAN": "1", "FEB": "2", "MAR": "3", "APR": "4",
+            "MAY": "5", "JUN": "6", "JUL": "7", "AUG": "8",
+            "SEP": "9", "OCT": "O", "NOV": "N", "DEC": "D",
+        }
+        mon_num_map = {
+            "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04",
+            "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08",
+            "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+        }
+        if mon not in mon_map:
+            return None
+
+        base_exch = "NSE:NIFTY" if inst == "NIFTY" else "BSE:SENSEX"
+        weekly_sym = f"{base_exch}{yr2}{mon_map[mon]}{dd}{strike}{opt}"
+        monthly_sym = f"{base_exch}{yr2}{mon}{strike}{opt}"
+
+        # Check instrument_master (if loaded in memory) to guess whether this is the last expiry of its month
+        prefer_monthly = False
+        try:
+            from instrument_master import instrument_master
+            if instrument_master._is_loaded:
+                iso_date = f"{yr4}-{mon_num_map[mon]}-{dd}"
+                ym_prefix = f"{yr4}-{mon_num_map[mon]}-"
+                series = instrument_master.catalog.get(f"{inst}_{strike}_{opt}", [])
+                month_exps = [s.get("expiry", "") for s in series if str(s.get("expiry", "")).startswith(ym_prefix)]
+                if month_exps and iso_date == max(month_exps):
+                    prefer_monthly = True
+        except Exception:
+            pass
+
+        return [monthly_sym, weekly_sym] if prefer_monthly else [weekly_sym, monthly_sym]
+
+    def mark_fyers_symbols_invalid(self, symbols: List[str]) -> None:
+        """Marks rejected FYERS symbols invalid and flips any pending XTS mapping to its alternate format."""
+        if not symbols:
+            return
+        with self._sync_lock:
+            for sym in symbols:
+                if not sym:
+                    continue
+                self._invalid_fyers_symbols.add(sym)
+                pending = self._pending_symbol_candidates.get(sym)
+                if pending:
+                    raw_key, candidates = pending
+                    if self.resolved_xts_to_fyers.get(raw_key) == sym:
+                        self.resolved_xts_to_fyers.pop(raw_key, None)
+                    for alt in candidates:
+                        if alt not in self._invalid_fyers_symbols:
+                            self.resolved_xts_to_fyers[raw_key] = alt
+                            break
+
     def resolve_fyers_symbol_for_position(
         self,
         instrument: str,
@@ -355,23 +443,46 @@ class OptionChainEngine:
         raw_symbol: str = "",
     ) -> Optional[str]:
         """
-        Resolves any Paper or Live XTS position symbol (including out-of-range OTM hedges)
-        into its canonical FYERS symbol (e.g. NSE:NIFTY26D0826800CE / BSE:SENSEX26D0381500PE).
+        Resolves any Paper or Live XTS position symbol (including other expiries and deep OTM hedges)
+        into its canonical FYERS symbol (e.g. NSE:NIFTY26D2226000CE / NSE:NIFTY26DEC26000CE / BSE:SENSEX26D1784500PE).
+        Never maps an explicit non-current-weekly expiry onto the current weekly chain_cache symbol.
         """
         inst = (instrument or "NIFTY").upper()
         opt = (opt_type or "").upper()
-        if raw_symbol and (raw_symbol.startswith("NSE:") or raw_symbol.startswith("BSE:")):
-            if strike and opt in ("CE", "PE"):
-                with self._sync_lock:
-                    self.extra_position_lookup[(inst, int(strike), opt)] = raw_symbol
-            return raw_symbol
+        raw_clean = (raw_symbol or "").strip()
+        if raw_clean and (raw_clean.startswith("NSE:") or raw_clean.startswith("BSE:")):
+            return raw_clean
 
         if not strike or opt not in ("CE", "PE"):
             return None
         stk = int(strike)
+        raw_key = raw_clean.upper()
+
+        # 1. If raw_symbol carries an explicit expiry (e.g. 'NIFTY 22DEC2026 CE 26000'), resolve exact expiry first
+        candidates = self._build_fyers_candidates(inst, stk, opt, raw_clean) if raw_clean else None
 
         with self._sync_lock:
             row = self.chain_cache.get(inst, {}).get(stk)
+
+            if candidates:
+                # If chain_cache at this strike happens to hold this exact expiry & strike, reuse it
+                if row:
+                    chain_sym = row.ce_symbol if opt == "CE" else row.pe_symbol
+                    if chain_sym in candidates:
+                        return chain_sym
+
+                # Return confirmed/resolved mapping if still valid
+                cached_exact = self.resolved_xts_to_fyers.get(raw_key)
+                if cached_exact and cached_exact not in self._invalid_fyers_symbols:
+                    return cached_exact
+
+                valid_cands = [c for c in candidates if c not in self._invalid_fyers_symbols]
+                chosen = valid_cands[0] if valid_cands else candidates[0]
+                for c in candidates:
+                    self._pending_symbol_candidates[c] = (raw_key, candidates)
+                return chosen
+
+            # 2. No explicit expiry in raw_symbol: resolve against active weekly chain_cache
             if row:
                 sym = row.ce_symbol if opt == "CE" else row.pe_symbol
                 if self.fetched_strike_range > 0:
@@ -381,35 +492,13 @@ class OptionChainEngine:
             if cached:
                 return cached
 
-            # Derive FYERS prefix from any existing strike row in chain_cache (exact weekly/monthly expiry)
-            sample_sym = ""
             for r in self.chain_cache.get(inst, {}).values():
                 if r.ce_symbol and (r.ce_symbol.startswith("NSE:") or r.ce_symbol.startswith("BSE:")):
                     sample_sym = r.ce_symbol
                     sample_strike = str(r.strike)
                     if sample_strike in sample_sym:
                         prefix = sample_sym.split(sample_strike + "CE")[0]
-                        # Check if XTS symbol specifies a different expiry date (e.g. 08DEC2026)
-                        import re
-                        m_exp = re.search(r'(\d{2})([A-Z]{3})(\d{2,4})', (raw_symbol or "").upper())
-                        if m_exp:
-                            dd, mon, yr = m_exp.group(1), m_exp.group(2), m_exp.group(3)[-2:]
-                            mon_map = {
-                                "JAN": "1", "FEB": "2", "MAR": "3", "APR": "4",
-                                "MAY": "5", "JUN": "6", "JUL": "7", "AUG": "8",
-                                "SEP": "9", "OCT": "O", "NOV": "N", "DEC": "D",
-                            }
-                            weekly_code = f"{yr}{mon_map.get(mon, mon[0])}{dd}"
-                            monthly_code = f"{yr}{mon}"
-                            base_exch = "NSE:NIFTY" if inst == "NIFTY" else "BSE:SENSEX"
-                            if weekly_code in prefix or monthly_code in prefix:
-                                sym = f"{prefix}{stk}{opt}"
-                            else:
-                                # Different expiry than current weekly: try weekly code by default
-                                sym = f"{base_exch}{weekly_code}{stk}{opt}"
-                        else:
-                            sym = f"{prefix}{stk}{opt}"
-                        # Never cache placeholder symbols generated before FYERS option chain syncs
+                        sym = f"{prefix}{stk}{opt}"
                         if self.fetched_strike_range > 0:
                             self.extra_position_lookup[(inst, stk, opt)] = sym
                         return sym
@@ -423,9 +512,35 @@ class OptionChainEngine:
         opt_type: str,
         symbol: str = "",
     ) -> Optional[float]:
-        """Returns live FYERS LTP for any open position, including out-of-range OTM hedges."""
+        """
+        Returns live FYERS LTP for any open position (exact expiry + strike),
+        including non-weekly expiries and out-of-range OTM hedges.
+        Never falls back to a different expiry's chain_cache row when symbol specifies an expiry.
+        """
         inst = (instrument or "NIFTY").upper()
         opt = (opt_type or "").upper()
+        sym_clean = (symbol or "").strip()
+
+        if sym_clean:
+            fyers_sym = self.resolve_fyers_symbol_for_position(inst, strike, opt, sym_clean)
+            with self._sync_lock:
+                # Direct match in chain_cache (exact symbol matches current weekly chain)
+                for candidate_sym in (sym_clean, fyers_sym):
+                    if not candidate_sym:
+                        continue
+                    info = self.symbol_to_strike.get(candidate_sym)
+                    if info:
+                        row = self.chain_cache.get(info["instrument"], {}).get(info["strike"])
+                        if row:
+                            val = float(row.ce_ltp if info["is_ce"] else row.pe_ltp)
+                            if val > 0:
+                                return val
+                    if candidate_sym in self.extra_symbol_ltps:
+                        val = float(self.extra_symbol_ltps[candidate_sym])
+                        if val > 0:
+                            return val
+            return None
+
         with self._sync_lock:
             if strike:
                 row = self.chain_cache.get(inst, {}).get(int(strike))
@@ -433,10 +548,6 @@ class OptionChainEngine:
                     val = float(row.ce_ltp if opt == "CE" else row.pe_ltp)
                     if val > 0:
                         return val
-            if symbol and symbol in self.extra_symbol_ltps:
-                val = float(self.extra_symbol_ltps[symbol])
-                if val > 0:
-                    return val
             if strike and opt in ("CE", "PE"):
                 fyers_sym = self.extra_position_lookup.get((inst, int(strike), opt))
                 if fyers_sym and fyers_sym in self.extra_symbol_ltps:
@@ -445,33 +556,96 @@ class OptionChainEngine:
                         return val
         return None
 
+    @staticmethod
+    def _call_fyers_quotes(fyers_client_obj, symbols: List[str]) -> Dict:
+        """Calls FYERS /quotes using either FyersClientWrapper or raw FyersModel."""
+        if not fyers_client_obj or not symbols:
+            return {}
+        try:
+            if hasattr(fyers_client_obj, "get_quotes"):
+                if not getattr(fyers_client_obj, "is_connected", False):
+                    return {}
+                return fyers_client_obj.get_quotes(symbols) or {}
+            if hasattr(fyers_client_obj, "quotes"):
+                return fyers_client_obj.quotes(data={"symbols": ",".join(symbols)}) or {}
+        except Exception as e:
+            print(f"[OptionChainEngine] Error calling FYERS quotes: {e}")
+        return {}
+
     def sync_extra_position_quotes(self, fyers_client_wrapper, fyers_symbols: List[str]) -> int:
-        """Fetches live FYERS /quotes for open positions (like long OTM hedges) outside chain_cache."""
-        if not fyers_symbols or not fyers_client_wrapper or not getattr(fyers_client_wrapper, "is_connected", False):
+        """
+        Fetches live FYERS /quotes ONLY for open position contracts outside chain_cache
+        (e.g. non-weekly/monthly expiries or deep OTM hedges). Automatically resolves weekly vs monthly symbol format.
+        """
+        if not fyers_symbols or not fyers_client_wrapper:
             return 0
+        if hasattr(fyers_client_wrapper, "is_connected") and not getattr(fyers_client_wrapper, "is_connected", False):
+            return 0
+
         with self._sync_lock:
-            in_chain = set(self.symbol_to_strike.keys())
+            in_chain = set(self.symbol_to_strike.keys()) if self.fetched_strike_range > 0 else set()
         extra = [s for s in dict.fromkeys(fyers_symbols) if s and s not in in_chain and (s.startswith("NSE:") or s.startswith("BSE:"))]
         if not extra:
             return 0
 
         updated_count = 0
+        confirmed_valid: set = set()
+
+        def _process_quotes_resp(res_obj: Dict) -> None:
+            nonlocal updated_count
+            if not isinstance(res_obj, dict) or res_obj.get("s") != "ok":
+                return
+            with self._sync_lock:
+                for item in res_obj.get("d", []):
+                    v = item.get("v", {}) if isinstance(item, dict) else {}
+                    sym = item.get("n") or v.get("symbol") or ""
+                    item_ok = (item.get("s", "ok") == "ok") and ("lp" in v)
+                    lp = v.get("lp")
+                    if sym and item_ok and lp is not None:
+                        confirmed_valid.add(sym)
+                        pending = self._pending_symbol_candidates.get(sym)
+                        if pending:
+                            self.resolved_xts_to_fyers[pending[0]] = sym
+                        if float(lp) > 0:
+                            self.extra_symbol_ltps[sym] = float(lp)
+                            updated_count += 1
+
         try:
             for i in range(0, len(extra), 50):
                 chunk = extra[i:i + 50]
-                res = fyers_client_wrapper.get_quotes(chunk)
-                if not isinstance(res, dict) or res.get("s") != "ok":
-                    continue
+                res = self._call_fyers_quotes(fyers_client_wrapper, chunk)
+                if isinstance(res, dict) and res.get("s") == "ok":
+                    _process_quotes_resp(res)
+                elif len(chunk) > 1:
+                    # If one invalid symbol poisoned the batch, query individually so valid symbols still update
+                    for single_sym in chunk:
+                        s_res = self._call_fyers_quotes(fyers_client_wrapper, [single_sym])
+                        _process_quotes_resp(s_res)
+
+            # Probe alternate candidate (e.g. monthly YYMMM vs weekly YY<M>DD) for any unconfirmed symbol
+            unresolved = [s for s in extra if s not in confirmed_valid]
+            for bad_sym in unresolved:
                 with self._sync_lock:
-                    for item in res.get("d", []):
-                        v = item.get("v", {})
-                        sym = item.get("n") or v.get("symbol") or ""
-                        lp = v.get("lp")
-                        if sym and lp is not None and float(lp) > 0:
-                            self.extra_symbol_ltps[sym] = float(lp)
-                            updated_count += 1
+                    pending = self._pending_symbol_candidates.get(bad_sym)
+                if not pending:
+                    continue
+                raw_key, candidates = pending
+                for alt_sym in candidates:
+                    if alt_sym == bad_sym or alt_sym in self._invalid_fyers_symbols:
+                        continue
+                    alt_res = self._call_fyers_quotes(fyers_client_wrapper, [alt_sym])
+                    _process_quotes_resp(alt_res)
+                    if alt_sym in confirmed_valid:
+                        with self._sync_lock:
+                            self._invalid_fyers_symbols.add(bad_sym)
+                            self.resolved_xts_to_fyers[raw_key] = alt_sym
+                        break
         except Exception as e:
             print(f"[OptionChainEngine] Error syncing extra position quotes: {e}")
+
+        if updated_count > 0:
+            self._tick_seq += 1
+            self._notify_tick()
         return updated_count
 
     def is_market_open(self) -> bool:

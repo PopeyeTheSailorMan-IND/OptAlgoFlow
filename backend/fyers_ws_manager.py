@@ -213,6 +213,10 @@ class FyersWebSocketManager:
         if not added:
             return
         invalid_set.update(added)
+        try:
+            option_chain_engine.mark_fyers_symbols_invalid(added)
+        except Exception:
+            pass
         with self._subscribe_lock:
             self.subscribed_symbols = [s for s in self.subscribed_symbols if s not in invalid_set]
         print(f"[FYERS WS] Excluded {len(added)} invalid/expired symbol(s) from future WS subscriptions: {added}")
