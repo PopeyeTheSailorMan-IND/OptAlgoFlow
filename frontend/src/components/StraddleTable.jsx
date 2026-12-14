@@ -1,5 +1,6 @@
-import React, { useMemo, useRef } from 'react';
-import { Shield } from 'lucide-react';
+import React, { useMemo, useRef, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { Shield, Target, ShieldAlert, X, Zap } from 'lucide-react';
 import { resolveExpiryDate, calculateOptionDelta } from '../utils/greeksHelper';
 
 export default function StraddleTable({
@@ -14,13 +15,58 @@ export default function StraddleTable({
   activeInstrument,
   useHedge,
   hedgeDistance = 20,
-  positions = []
+  positions = [],
+  isPaperMode = true,
+  straddleRules = [],
+  onAddStraddleRule,
+  onDeleteStraddleRule,
+  onBookStraddleNow
 }) {
   const isSensex = activeInstrument === 'SENSEX';
   const lotSize = isSensex ? 20 : 65;
   const step = isSensex ? 100 : 50;
   const orderQty = universalLots * lotSize;
-  // Filter out transient mismatched strikes and enforce selected ATM +- strikeRange (default +-5)
+
+  // Active open positions for this instrument (ignoring 0 quantity closed legs)
+  const openPositions = useMemo(() => {
+    if (!Array.isArray(positions)) return [];
+    return positions.filter((p) => {
+      if (!p || !p.qty || p.qty === 0) return false;
+      if (p.instrument && p.instrument.toUpperCase() !== activeInstrument.toUpperCase()) {
+        return false;
+      }
+      return true;
+    });
+  }, [positions, activeInstrument]);
+
+  // Helper to find open position for a strike and option type (CE or PE)
+  const getStrikePosition = (strike, optType, symbol) => {
+    return openPositions.find((p) => {
+      if (p.strike && Number(p.strike) === Number(strike)) {
+        const pType = (p.option_type || (p.symbol && p.symbol.includes('CE') ? 'CE' : 'PE')).toUpperCase();
+        if (pType === optType.toUpperCase()) return true;
+      }
+      if (symbol && (p.symbol === symbol || p.id === symbol)) {
+        return true;
+      }
+      const sym = (p.symbol || '').toUpperCase();
+      return sym.includes(String(strike)) && sym.includes(optType.toUpperCase());
+    });
+  };
+
+  const rulesByStrike = useMemo(() => {
+    const map = {};
+    if (isPaperMode || !Array.isArray(straddleRules)) return map;
+    for (const r of straddleRules) {
+      if ((r.instrument || '').toUpperCase() !== activeInstrument.toUpperCase()) continue;
+      const stk = Number(r.strike);
+      if (!map[stk]) map[stk] = [];
+      map[stk].push(r);
+    }
+    return map;
+  }, [straddleRules, activeInstrument, isPaperMode]);
+
+  // Filter out transient mismatched strikes and enforce selected ATM +- strikeRange (always keeping active straddle/rule rows visible)
   const instStrikes = Array.isArray(strikes)
     ? strikes.filter((row) => (isSensex ? row.strike > 50000 : row.strike < 50000))
     : [];
@@ -31,10 +77,101 @@ export default function StraddleTable({
     0;
   const displayStrikes =
     effectiveAtm > 0 && strikeRange > 0
-      ? instStrikes.filter((row) => Math.abs(row.strike - effectiveAtm) <= strikeRange * step)
+      ? instStrikes.filter((row) => {
+          if (Math.abs(row.strike - effectiveAtm) <= strikeRange * step) return true;
+          const ceP = getStrikePosition(row.strike, 'CE', row.ce_symbol);
+          const peP = getStrikePosition(row.strike, 'PE', row.pe_symbol);
+          return Boolean((ceP && peP) || (rulesByStrike[row.strike]?.length > 0));
+        })
       : instStrikes;
 
   const isLoading = displayStrikes.length === 0;
+
+  // Popover state for inline Straddle Book / Combined Target & SL
+  const [manageRowStrike, setManageRowStrike] = useState(null);
+  const [popoverPos, setPopoverPos] = useState({ top: 0, left: 0, openUp: false });
+  const [bookLotsInput, setBookLotsInput] = useState(1);
+  const [targetRateInput, setTargetRateInput] = useState('');
+  const [slRateInput, setSlRateInput] = useState('');
+  const [bookHedgesChecked, setBookHedgesChecked] = useState(true);
+  const [popoverError, setPopoverError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const triggerBtnRefs = useRef({});
+  const popoverRef = useRef(null);
+
+  const findMatchingHedges = (strike) => {
+    const expCe = strike + hedgeDistance * step;
+    const expPe = strike - hedgeDistance * step;
+    const longCes = [];
+    const longPes = [];
+    for (const p of openPositions) {
+      const isLong = p.action === 'BUY' || p.qty > 0;
+      if (!isLong) continue;
+      const pType = (p.option_type || (p.symbol?.includes('CE') ? 'CE' : 'PE')).toUpperCase();
+      const pStrike = Number(p.strike || 0);
+      if (!pStrike) continue;
+      if (pType === 'CE' && pStrike > strike) longCes.push(p);
+      else if (pType === 'PE' && pStrike < strike) longPes.push(p);
+    }
+    const pickNearest = (list, expStk) => {
+      if (!list.length) return null;
+      return (
+        list.find((p) => Number(p.strike) === expStk) ||
+        [...list].sort((a, b) => Math.abs(Number(a.strike) - expStk) - Math.abs(Number(b.strike) - expStk))[0]
+      );
+    };
+    return {
+      ceHedge: pickNearest(longCes, expCe),
+      peHedge: pickNearest(longPes, expPe)
+    };
+  };
+
+  const openManagePopover = (row, pairedLots) => {
+    if (manageRowStrike === row.strike) {
+      setManageRowStrike(null);
+      return;
+    }
+    const btn = triggerBtnRefs.current[row.strike];
+    if (btn) {
+      const rect = btn.getBoundingClientRect();
+      const popWidth = 310;
+      const popHeight = 360;
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const openUp = spaceBelow < popHeight && rect.top > spaceBelow;
+      const left = Math.max(10, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 10));
+      setPopoverPos({
+        top: openUp ? rect.top - 6 : rect.bottom + 6,
+        left,
+        openUp
+      });
+    }
+    const { ceHedge, peHedge } = findMatchingHedges(row.strike);
+    const defaultLots = Math.max(1, Math.min(pairedLots, Math.ceil(pairedLots * 0.25)));
+    setBookLotsInput(defaultLots);
+    setTargetRateInput('');
+    setSlRateInput('');
+    setBookHedgesChecked(Boolean(useHedge || ceHedge || peHedge));
+    setPopoverError('');
+    setManageRowStrike(row.strike);
+  };
+
+  useEffect(() => {
+    if (manageRowStrike === null) return;
+    const handleOutside = (e) => {
+      const activeBtn = triggerBtnRefs.current[manageRowStrike];
+      if (popoverRef.current?.contains(e.target) || activeBtn?.contains(e.target)) return;
+      setManageRowStrike(null);
+    };
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setManageRowStrike(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [manageRowStrike]);
 
   // Compute live Black-Scholes Delta for visible strikes without any extra network calls
   const deltaByStrike = useMemo(() => {
@@ -130,35 +267,7 @@ export default function StraddleTable({
     return out;
   }, [displayStrikes, activeInstrument]);
 
-  // Active open positions for this instrument (ignoring 0 quantity closed legs)
-  const openPositions = useMemo(() => {
-    if (!Array.isArray(positions)) return [];
-    return positions.filter((p) => {
-      if (!p || !p.qty || p.qty === 0) return false;
-      if (p.instrument && p.instrument.toUpperCase() !== activeInstrument.toUpperCase()) {
-        return false;
-      }
-      return true;
-    });
-  }, [positions, activeInstrument]);
-
-  // Helper to find open position for a strike and option type (CE or PE)
-  const getStrikePosition = (strike, optType, symbol) => {
-    return openPositions.find((p) => {
-      // 1. Direct strike match with option type
-      if (p.strike && Number(p.strike) === Number(strike)) {
-        const pType = (p.option_type || (p.symbol && p.symbol.includes('CE') ? 'CE' : 'PE')).toUpperCase();
-        if (pType === optType.toUpperCase()) return true;
-      }
-      // 2. Direct symbol match
-      if (symbol && (p.symbol === symbol || p.id === symbol)) {
-        return true;
-      }
-      // 3. String search in symbol
-      const sym = (p.symbol || '').toUpperCase();
-      return sym.includes(String(strike)) && sym.includes(optType.toUpperCase());
-    });
-  };
+  // Active open positions helper moved above displayStrikes so out-of-range active straddles stay visible
 
   return (
     <div className="mx-4 mb-20 overflow-x-auto rounded-xl glass-panel border border-slate-200/80 shadow-md transition-all">
@@ -570,25 +679,92 @@ export default function StraddleTable({
                     </span>
                   </td>
 
-                  {/* 12. 1-Click Straddle Action Buttons */}
+                  {/* 12. 1-Click Straddle Action Buttons + Live Combined Target/SL & Book */}
                   <td className="py-1.5 px-3 bg-indigo-50/50">
-                    <div className="flex items-center justify-center gap-1.5">
-                      <button
-                        onClick={() => onStraddleOrder(row, 'SELL')}
-                        className="px-3 py-1 text-xs font-extrabold rounded-md btn-straddle-sell cursor-pointer active:scale-95 flex items-center gap-1"
-                        title={`1-Click SELL Straddle (${universalLots} Lots / ${orderQty} Qty): Sells CE & PE simultaneously with MPO`}
-                      >
-                        {useHedge && <Shield className="w-3 h-3 text-emerald-300" />}
-                        <span>SELL STRADDLE</span>
-                      </button>
-                      <button
-                        onClick={() => onStraddleOrder(row, 'BUY')}
-                        className="px-2 py-1 text-xs font-bold rounded-md bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer active:scale-95"
-                        title={`1-Click BUY Straddle (${universalLots} Lots / ${orderQty} Qty)`}
-                      >
-                        B
-                      </button>
-                    </div>
+                    {(() => {
+                      const isShortStraddle =
+                        Boolean(cePos && pePos) &&
+                        (cePos.action === 'SELL' || cePos.qty < 0) &&
+                        (pePos.action === 'SELL' || pePos.qty < 0);
+                      const ceLots = cePos ? Math.abs(cePos.lots || Math.round(Math.abs(cePos.qty || 0) / lotSize)) : 0;
+                      const peLots = pePos ? Math.abs(pePos.lots || Math.round(Math.abs(pePos.qty || 0) / lotSize)) : 0;
+                      const pairedLots = isShortStraddle ? Math.min(ceLots, peLots) : 0;
+                      const rowRules = rulesByStrike[row.strike] || [];
+                      const canManageLive = !isPaperMode && isShortStraddle && pairedLots > 0;
+
+                      return (
+                        <div className="flex flex-col items-center justify-center gap-1">
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              onClick={() => onStraddleOrder(row, 'SELL')}
+                              className="px-3 py-1 text-xs font-extrabold rounded-md btn-straddle-sell cursor-pointer active:scale-95 flex items-center gap-1"
+                              title={`1-Click SELL Straddle (${universalLots} Lots / ${orderQty} Qty): Sells CE & PE simultaneously with MPO`}
+                            >
+                              {useHedge && <Shield className="w-3 h-3 text-emerald-300" />}
+                              <span>SELL STRADDLE</span>
+                            </button>
+                            <button
+                              onClick={() => onStraddleOrder(row, 'BUY')}
+                              className="px-2 py-1 text-xs font-bold rounded-md bg-slate-200 text-slate-700 hover:bg-slate-300 cursor-pointer active:scale-95"
+                              title={`1-Click BUY Straddle (${universalLots} Lots / ${orderQty} Qty)`}
+                            >
+                              B
+                            </button>
+                            {canManageLive && (
+                              <button
+                                ref={(el) => {
+                                  if (el) triggerBtnRefs.current[row.strike] = el;
+                                }}
+                                type="button"
+                                onClick={() => openManagePopover(row, pairedLots)}
+                                className={`px-2 py-1 text-[11px] font-extrabold rounded-md border cursor-pointer active:scale-95 flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                  manageRowStrike === row.strike
+                                    ? 'bg-indigo-700 text-white border-indigo-800 shadow-sm'
+                                    : 'bg-amber-100 text-amber-950 border-amber-400 hover:bg-amber-200 shadow-2xs'
+                                }`}
+                                title={`Book partial/full lots or set Combined Straddle Target & SL (${pairedLots}L open)`}
+                              >
+                                <Target className="w-3 h-3" />
+                                <span>Book ({pairedLots}L)</span>
+                              </button>
+                            )}
+                          </div>
+                          {!isPaperMode && rowRules.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-center gap-1 max-w-[260px]">
+                              {rowRules.map((rule) => {
+                                const isTgt = rule.rule_type === 'TARGET';
+                                return (
+                                  <span
+                                    key={rule.id}
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                      isTgt
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                        : 'bg-rose-50 text-rose-800 border-rose-300'
+                                    }`}
+                                    title={`${rule.rule_type}: Book ${rule.lots}L when Straddle ${isTgt ? '≤' : '≥'} ₹${Number(rule.trigger_price).toFixed(2)}${rule.book_hedges ? ' + Hedges' : ''}`}
+                                  >
+                                    <span>{isTgt ? '🎯' : '🛑'}</span>
+                                    <span>{rule.lots}L@₹{Number(rule.trigger_price).toFixed(1)}</span>
+                                    {rule.book_hedges && <Shield className="w-2.5 h-2.5 opacity-75" />}
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onDeleteStraddleRule && onDeleteStraddleRule(rule.id);
+                                      }}
+                                      className="ml-0.5 text-slate-400 hover:text-rose-700 cursor-pointer"
+                                      title="Remove rule"
+                                    >
+                                      <X className="w-2.5 h-2.5" />
+                                    </button>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                 </tr>
               );
@@ -596,6 +772,284 @@ export default function StraddleTable({
           )}
         </tbody>
       </table>
+
+      {/* Portal Popover for Live Combined Straddle Target / SL / Partial Book */}
+      {!isPaperMode && manageRowStrike !== null && (() => {
+        const activeRow = displayStrikes.find((r) => r.strike === manageRowStrike);
+        if (!activeRow) return null;
+        const cePos = getStrikePosition(activeRow.strike, 'CE', activeRow.ce_symbol);
+        const pePos = getStrikePosition(activeRow.strike, 'PE', activeRow.pe_symbol);
+        if (!cePos || !pePos) return null;
+
+        const ceLots = Math.abs(cePos.lots || Math.round(Math.abs(cePos.qty || 0) / lotSize));
+        const peLots = Math.abs(pePos.lots || Math.round(Math.abs(pePos.qty || 0) / lotSize));
+        const pairedLots = Math.min(ceLots, peLots);
+        if (pairedLots <= 0) return null;
+
+        const soldAvgStraddle = (Number(cePos.avg_price) || 0) + (Number(pePos.avg_price) || 0);
+        const liveStraddleLtp = Number(activeRow.straddle_ltp) || ((Number(activeRow.ce_ltp) || 0) + (Number(activeRow.pe_ltp) || 0));
+        const rowRules = rulesByStrike[activeRow.strike] || [];
+        const { ceHedge, peHedge } = findMatchingHedges(activeRow.strike);
+        const validLots = Math.max(1, Math.min(pairedLots, parseInt(bookLotsInput, 10) || 1));
+
+        const handleSubmitRule = async (ruleType) => {
+          const rawStr = ruleType === 'TARGET' ? targetRateInput : slRateInput;
+          const val = parseFloat(rawStr);
+          if (!val || val <= 0) {
+            setPopoverError(`Enter a valid ${ruleType === 'TARGET' ? 'Target' : 'SL'} Straddle rate.`);
+            return;
+          }
+          if (liveStraddleLtp > 0 && ruleType === 'TARGET' && val >= liveStraddleLtp) {
+            setPopoverError(`Target (₹${val.toFixed(2)}) must be below live Straddle LTP (₹${liveStraddleLtp.toFixed(2)}).`);
+            return;
+          }
+          if (liveStraddleLtp > 0 && ruleType === 'SL' && val <= liveStraddleLtp) {
+            setPopoverError(`SL (₹${val.toFixed(2)}) must be above live Straddle LTP (₹${liveStraddleLtp.toFixed(2)}).`);
+            return;
+          }
+          setPopoverError('');
+          setIsSubmitting(true);
+          try {
+            const ok = onAddStraddleRule && await onAddStraddleRule({
+              instrument: activeInstrument,
+              strike: activeRow.strike,
+              ce_symbol: activeRow.ce_symbol,
+              pe_symbol: activeRow.pe_symbol,
+              rule_type: ruleType,
+              trigger_price: val,
+              lots: validLots,
+              book_hedges: bookHedgesChecked,
+              hedge_distance: hedgeDistance,
+              hedge_ce_symbol: ceHedge?.symbol || null,
+              hedge_pe_symbol: peHedge?.symbol || null
+            });
+            if (ok) {
+              if (ruleType === 'TARGET') setTargetRateInput('');
+              else setSlRateInput('');
+            }
+          } finally {
+            setIsSubmitting(false);
+          }
+        };
+
+        const handleBookNow = async () => {
+          setPopoverError('');
+          setIsSubmitting(true);
+          try {
+            const ok = onBookStraddleNow && await onBookStraddleNow({
+              instrument: activeInstrument,
+              strike: activeRow.strike,
+              ce_symbol: activeRow.ce_symbol,
+              pe_symbol: activeRow.pe_symbol,
+              lots: validLots,
+              ce_ltp: activeRow.ce_ltp,
+              pe_ltp: activeRow.pe_ltp,
+              book_hedges: bookHedgesChecked,
+              hedge_distance: hedgeDistance,
+              hedge_ce_symbol: ceHedge?.symbol || null,
+              hedge_pe_symbol: peHedge?.symbol || null
+            });
+            if (ok && validLots >= pairedLots) {
+              setManageRowStrike(null);
+            }
+          } finally {
+            setIsSubmitting(false);
+          }
+        };
+
+        return createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              position: 'fixed',
+              top: `${popoverPos.top}px`,
+              left: `${popoverPos.left}px`,
+              transform: popoverPos.openUp ? 'translateY(-100%)' : 'none',
+              zIndex: 9999
+            }}
+            className="w-[315px] rounded-xl border border-slate-200 bg-white shadow-2xl p-3 text-left text-xs text-slate-800"
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2.5">
+              <div>
+                <div className="font-black text-slate-900 text-xs flex items-center gap-1.5">
+                  <span>{activeInstrument} {activeRow.strike} STRADDLE</span>
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold">
+                    {pairedLots}L Open
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                  Sold Avg: <b className="text-slate-700">₹{soldAvgStraddle.toFixed(2)}</b> • Live:{' '}
+                  <b className="text-indigo-700">₹{liveStraddleLtp.toFixed(2)}</b>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManageRowStrike(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Lots Selector */}
+            <div className="mb-2.5">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">Lots to Book</span>
+                <span className="text-[10px] text-slate-400 tabular-nums">{validLots * lotSize} Qty/leg</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={pairedLots}
+                  value={bookLotsInput}
+                  onChange={(e) => setBookLotsInput(Math.max(1, Math.min(pairedLots, parseInt(e.target.value, 10) || 1)))}
+                  className="w-16 px-2 py-1 text-xs font-extrabold text-center border border-indigo-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 tabular-nums"
+                />
+                {[25, 50, 100].map((pct) => {
+                  const pctLots = Math.max(1, Math.min(pairedLots, Math.round((pairedLots * pct) / 100)));
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setBookLotsInput(pctLots)}
+                      className={`flex-1 py-1 text-[10px] font-bold rounded-md border cursor-pointer transition-colors ${
+                        validLots === pctLots
+                          ? 'bg-indigo-600 text-white border-indigo-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {pct}% ({pctLots}L)
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Book Hedges Toggle */}
+            <label className="flex items-start gap-2 p-2 mb-2.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={bookHedgesChecked}
+                onChange={(e) => setBookHedgesChecked(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+              />
+              <div className="text-[11px] leading-tight">
+                <div className="font-bold text-slate-800 flex items-center gap-1">
+                  <Shield className="w-3 h-3 text-emerald-600" />
+                  <span>Book Hedges too ({validLots}L)</span>
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  {ceHedge || peHedge
+                    ? `Closes short legs first, then ${ceHedge ? `${ceHedge.strike}CE` : ''}${ceHedge && peHedge ? ' + ' : ''}${peHedge ? `${peHedge.strike}PE` : ''}`
+                    : 'Closes short legs first, then matching OTM hedges'}
+                </div>
+              </div>
+            </label>
+
+            {/* Combined Target & SL Inputs */}
+            <div className="space-y-2 mb-2.5">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  step="0.05"
+                  placeholder={`Target ≤ ₹${Math.max(0.05, liveStraddleLtp - 5).toFixed(0)}`}
+                  value={targetRateInput}
+                  onChange={(e) => setTargetRateInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleSubmitRule('TARGET')}
+                  className="flex-1 px-2 py-1 text-xs font-bold border border-emerald-300 rounded-md focus:outline-none focus:ring-1 focus:ring-emerald-500 tabular-nums"
+                />
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => handleSubmitRule('TARGET')}
+                  className="px-2.5 py-1 text-[11px] font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-md cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Target className="w-3 h-3" />
+                  <span>Set Target ({validLots}L)</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  step="0.05"
+                  placeholder={`SL ≥ ₹${(liveStraddleLtp + 10).toFixed(0)}`}
+                  value={slRateInput}
+                  onChange={(e) => setSlRateInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleSubmitRule('SL')}
+                  className="flex-1 px-2 py-1 text-xs font-bold border border-rose-300 rounded-md focus:outline-none focus:ring-1 focus:ring-rose-500 tabular-nums"
+                />
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => handleSubmitRule('SL')}
+                  className="px-2.5 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-md cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                >
+                  <ShieldAlert className="w-3 h-3" />
+                  <span>Set SL ({validLots}L)</span>
+                </button>
+              </div>
+            </div>
+
+            {popoverError && (
+              <div className="mb-2 px-2 py-1 rounded bg-rose-50 border border-rose-200 text-[11px] font-semibold text-rose-700">
+                {popoverError}
+              </div>
+            )}
+
+            {/* Active Rules List */}
+            {rowRules.length > 0 && (
+              <div className="mb-2.5 pt-2 border-t border-slate-100">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Active Tranches ({rowRules.length})
+                </div>
+                <div className="max-h-28 overflow-y-auto space-y-1">
+                  {rowRules.map((rule) => {
+                    const isTgt = rule.rule_type === 'TARGET';
+                    return (
+                      <div
+                        key={rule.id}
+                        className={`flex items-center justify-between px-2 py-1 rounded border text-[11px] font-bold ${
+                          isTgt
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                            : 'bg-rose-50/70 border-rose-200 text-rose-900'
+                        }`}
+                      >
+                        <span className="tabular-nums">
+                          {isTgt ? '🎯 TGT' : '🛑 SL'}: {rule.lots}L @ {isTgt ? '≤' : '≥'} ₹{Number(rule.trigger_price).toFixed(2)}
+                          {rule.book_hedges ? ' +H' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteStraddleRule && onDeleteStraddleRule(rule.id)}
+                          className="text-slate-400 hover:text-rose-700 cursor-pointer"
+                          title="Delete rule"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Instant Book Now Button */}
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={handleBookNow}
+              className="w-full py-1.5 text-xs font-extrabold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer flex items-center justify-center gap-1.5 shadow-sm"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-400" />
+              <span>Book {validLots}L Now @ CMP (MPO){bookHedgesChecked ? ' + Hedges' : ''}</span>
+            </button>
+          </div>,
+          document.body
+        );
+      })()}
     </div>
   );
 }

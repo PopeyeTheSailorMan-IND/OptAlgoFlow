@@ -894,7 +894,7 @@ class OptionChainEngine:
                 self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                 self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
 
-    def get_strikes(self, instrument: str, strike_range: int = 5) -> List[StrikeRow]:
+    def get_strikes(self, instrument: str, strike_range: int = 5, include_strikes: Optional[set] = None) -> List[StrikeRow]:
         """
         Returns filtered list of strikes centered on current ATM:
         - strike_range = 5: returns ATM +- 5 (11 strikes)
@@ -920,7 +920,7 @@ class OptionChainEngine:
             now_ts = time.time()
             result = []
             for strike in sorted(self.chain_cache[inst].keys()):
-                if min_strike <= strike <= max_strike:
+                if (min_strike <= strike <= max_strike) or (include_strikes and strike in include_strikes):
                     row = self.chain_cache[inst][strike]
                     row.is_atm = (strike == atm)
                     self._record_straddle_3m_sample(inst, row, now_ts=now_ts, record=False)

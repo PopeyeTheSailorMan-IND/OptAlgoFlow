@@ -135,6 +135,37 @@ class GlobalMtmTargetSLRequest(BaseModel):
     sl_pct: Optional[int] = 100
     is_paper: bool = False
 
+class StraddleRuleRequest(BaseModel):
+    instrument: str  # "NIFTY" or "SENSEX"
+    strike: int
+    ce_symbol: str
+    pe_symbol: str
+    rule_type: str  # "TARGET" or "SL"
+    trigger_price: float
+    lots: int
+    book_hedges: bool = True
+    hedge_distance: Optional[int] = 20
+    hedge_ce_symbol: Optional[str] = None
+    hedge_pe_symbol: Optional[str] = None
+    is_paper: bool = False
+
+class StraddleRuleDeleteRequest(BaseModel):
+    rule_id: str
+
+class StraddleBookNowRequest(BaseModel):
+    instrument: str
+    strike: int
+    ce_symbol: str
+    pe_symbol: str
+    lots: int
+    ce_ltp: Optional[float] = 0.0
+    pe_ltp: Optional[float] = 0.0
+    book_hedges: bool = True
+    hedge_distance: Optional[int] = 20
+    hedge_ce_symbol: Optional[str] = None
+    hedge_pe_symbol: Optional[str] = None
+    is_paper: bool = False
+
 class MarketOverview(BaseModel):
     instrument: str   # "NIFTY" or "SENSEX"
     spot_symbol: str

@@ -153,6 +153,7 @@ export default function App() {
   const [globalSlMtm, setGlobalSlMtm] = useState(null);
   const [globalTargetPct, setGlobalTargetPct] = useState(100);
   const [globalSlPct, setGlobalSlPct] = useState(100);
+  const [straddleRulesLive, setStraddleRulesLive] = useState([]);
   const isAutoBookingRef = useRef(false);
   const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'martingale' | 'delta_neutral' | 'greeks'
   const [rangeflowData, setRangeflowData] = useState(null);
@@ -576,6 +577,18 @@ export default function App() {
     }
   };
 
+  const fetchStraddleRules = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/straddle-rules`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.rules)) setStraddleRulesLive(data.rules);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch straddle rules:', e);
+    }
+  };
+
   // Initial mount load: keep concurrent requests <= 5 so Chrome never starves the /ws/stream handshake
   useEffect(() => {
     fetchStatus();
@@ -584,6 +597,7 @@ export default function App() {
     fetchPositions();
     fetchMtm();
     fetchFeedHealth();
+    fetchStraddleRules();
   }, []);
 
   // Sync strategy Paper vs Live mode on mount and whenever user switches Paper vs Live mode
@@ -670,6 +684,9 @@ export default function App() {
         if (msg.positions_live) setPositions(msg.positions_live);
         if (msg.booked_positions_live) setBookedPositions(msg.booked_positions_live);
       }
+      if (Array.isArray(msg.straddle_rules_live)) {
+        setStraddleRulesLive(msg.straddle_rules_live);
+      }
 
       if (Array.isArray(msg.order_events) && msg.order_events.length > 0) {
         if (lastOrderEventIdRef.current === null) {
@@ -688,14 +705,18 @@ export default function App() {
           lastOrderEventIdRef.current = ev.id;
           if (Boolean(ev.is_paper) !== Boolean(isPaperModeRef.current)) continue;
           sawMatch = true;
-          const isTarget = String(ev.kind || '').includes('TARGET');
+          const evKind = String(ev.kind || '');
+          const isTarget = evKind.includes('TARGET');
+          const isBook = evKind.includes('BOOK');
+          const hudSub = isTarget ? 'Target Confirmed' : isBook ? 'Straddle Booked' : 'SL Confirmed';
+          const hudTheme = ev.success ? (isTarget || isBook ? 'emerald' : 'amber') : 'rose';
           triggerOrderHud(
-            ev.action || (isTarget ? 'TARGET EXIT' : 'SL EXIT'),
+            ev.action || (isTarget ? 'TARGET EXIT' : isBook ? 'STRADDLE BOOK' : 'SL EXIT'),
             ev.symbol || '',
             ev.qty || 0,
             ev.price || 0,
-            ev.success ? (isTarget ? 'emerald' : 'amber') : 'rose',
-            isTarget ? 'Target Confirmed' : 'SL Confirmed'
+            hudTheme,
+            hudSub
           );
           showToast(
             ev.title || (ev.success ? 'Order Confirmed' : 'Order Failed'),
@@ -985,6 +1006,83 @@ export default function App() {
       }
     } catch (e) {
       showToast('Straddle Order Failed', e.message, 'error');
+    }
+  };
+
+  // 4b. Combined Live Straddle Target / SL Rules & Instant Partial Book (with optional Hedge Unwind)
+  const handleAddStraddleRule = async (payload) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/straddle-rules`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, is_paper: isPaperModeRef.current })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (Array.isArray(data.rules)) setStraddleRulesLive(data.rules);
+        const r = data.rule;
+        showToast(
+          `${r.rule_type === 'TARGET' ? '🎯' : '🛑'} Straddle ${r.rule_type} Set`,
+          `${r.instrument} ${r.strike}: Book ${r.lots}L when Straddle ${r.rule_type === 'TARGET' ? '≤' : '≥'} ₹${Number(r.trigger_price).toFixed(2)}${r.book_hedges ? ' (+ Hedges)' : ''}.`,
+          'success'
+        );
+        return true;
+      }
+      showToast('Straddle Rule Rejected', data.message || 'Could not save rule', 'error');
+      return false;
+    } catch (e) {
+      showToast('Straddle Rule Error', e.message, 'error');
+      return false;
+    }
+  };
+
+  const handleDeleteStraddleRule = async (ruleId) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/straddle-rules/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule_id: ruleId })
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.rules)) {
+        setStraddleRulesLive(data.rules);
+        showToast('Straddle Rule Removed', 'Combined Straddle Target/SL rule deleted.', 'info', 2500);
+      }
+    } catch (e) {
+      showToast('Delete Failed', e.message, 'error');
+    }
+  };
+
+  const handleBookStraddleNow = async (payload) => {
+    try {
+      const inst = payload.instrument || activeInstrumentRef.current;
+      const lotSize = inst === 'SENSEX' ? 20 : 65;
+      const combinedLtp = (Number(payload.ce_ltp) || 0) + (Number(payload.pe_ltp) || 0);
+      triggerOrderHud(
+        'STRADDLE BOOK',
+        `${inst} ${payload.strike} CE+PE`,
+        (Number(payload.lots) || 1) * lotSize,
+        combinedLtp,
+        'emerald',
+        `Booking ${payload.lots}L${payload.book_hedges ? ' + Hedges' : ''}`
+      );
+      const res = await fetch(`${API_BASE}/api/straddle-book-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, is_paper: isPaperModeRef.current })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('⚡ [LIVE] Straddle Booked', data.message, 'success');
+        await Promise.all([fetchPositions(), fetchMtm()]);
+        return true;
+      }
+      showToast('Straddle Book Failed', data.message || 'Booking failed at broker', 'error', 6000);
+      fetchPositions();
+      return false;
+    } catch (e) {
+      showToast('Straddle Book Error', e.message, 'error');
+      return false;
     }
   };
 
@@ -2046,6 +2144,11 @@ export default function App() {
               useHedge={useHedge}
               hedgeDistance={hedgeDistance}
               positions={positions}
+              isPaperMode={isPaperMode}
+              straddleRules={straddleRulesLive}
+              onAddStraddleRule={handleAddStraddleRule}
+              onDeleteStraddleRule={handleDeleteStraddleRule}
+              onBookStraddleNow={handleBookStraddleNow}
             />
           </div>
         ) : activeTab === 'rangeflow' ? (

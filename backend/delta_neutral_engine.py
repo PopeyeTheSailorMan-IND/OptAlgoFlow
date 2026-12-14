@@ -1454,7 +1454,7 @@ class DeltaNeutralStrangleEngine:
         except Exception as e:
             print(f"[DeltaNeutral] Extra hedge quote fetch warning: {e}")
 
-    async def _place_xts_leg_and_resolve(
+    async def _place_xts_leg_fast(
         self,
         info: Dict[str, Any],
         action: str,
@@ -1462,9 +1462,8 @@ class DeltaNeutralStrangleEngine:
         lots: int,
         tag: str,
         fallback_ltp: Optional[float] = None,
-        wait_seconds: float = 2.5,
     ) -> Dict[str, Any]:
-        """Places a pure XTS live order (`is_paper=False`) and resolves actual fill price."""
+        """Places a pure XTS live order (`is_paper=False`) immediately without waiting for orderbook polling."""
         ltp_ref = float(fallback_ltp if fallback_ltp is not None else info.get("ltp") or 1.0)
         ltp_ref = max(0.5, round(ltp_ref, 2))
         req = OrderRequest(
@@ -1489,32 +1488,67 @@ class DeltaNeutralStrangleEngine:
                 "filled_qty": 0,
                 "order_count": 0,
                 "order_ids": [],
+                "slices": [],
+                "qty": qty,
+                "ltp_ref": ltp_ref,
                 "raw": res,
             }
 
         slices = res.get("slices") or []
+        order_ids = [str(s.get("order_id")) for s in slices if isinstance(s, dict) and s.get("order_id")]
+        order_count = max(1, len(slices)) if slices else 1
+        return {
+            "success": True,
+            "message": res.get("message", "Order placed"),
+            "fill_price": round(ltp_ref, 2),
+            "filled_qty": qty,
+            "order_count": order_count,
+            "order_ids": order_ids,
+            "slices": slices,
+            "qty": qty,
+            "ltp_ref": ltp_ref,
+            "raw": res,
+        }
+
+    async def _resolve_leg_fill(
+        self,
+        dispatch_res: Dict[str, Any],
+        wait_seconds: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Resolves actual XTS average fill price after orders have already been dispatched."""
+        if not dispatch_res.get("success"):
+            return dispatch_res
+        ltp_ref = float(dispatch_res.get("ltp_ref") or dispatch_res.get("fill_price") or 1.0)
+        slices = dispatch_res.get("slices") or []
         fill_info = await execution_engine.resolve_order_fills(
             slices,
             fallback_ltp=ltp_ref,
             is_paper=False,
             wait_seconds=wait_seconds,
         )
-        filled_qty = int(fill_info.get("filled_qty") or qty)
+        filled_qty = int(fill_info.get("filled_qty") or dispatch_res.get("qty") or 0)
         fill_price = float(fill_info.get("avg_fill_price") or ltp_ref)
         if fill_price <= 0:
             fill_price = ltp_ref
-        order_ids = [str(s.get("order_id")) for s in slices if isinstance(s, dict) and s.get("order_id")]
-        order_count = max(1, len(slices)) if slices else 1
-
         return {
-            "success": True,
-            "message": res.get("message", "Order executed"),
+            **dispatch_res,
             "fill_price": round(fill_price, 2),
             "filled_qty": filled_qty,
-            "order_count": order_count,
-            "order_ids": order_ids,
-            "raw": res,
         }
+
+    async def _place_xts_leg_and_resolve(
+        self,
+        info: Dict[str, Any],
+        action: str,
+        qty: int,
+        lots: int,
+        tag: str,
+        fallback_ltp: Optional[float] = None,
+        wait_seconds: float = 2.5,
+    ) -> Dict[str, Any]:
+        """Places a pure XTS live order (`is_paper=False`) and resolves actual fill price."""
+        dispatch_res = await self._place_xts_leg_fast(info, action, qty, lots, tag, fallback_ltp=fallback_ltp)
+        return await self._resolve_leg_fill(dispatch_res, wait_seconds=wait_seconds)
 
     def _build_leg_record(
         self,
@@ -1676,17 +1710,21 @@ class DeltaNeutralStrangleEngine:
 
         await self._ensure_hedge_quotes_loaded([hedge_ce_info, hedge_pe_info])
 
-        # 1. BUY BOTH FIXED HEDGES FIRST (Margin Safety)
+        # 1. BUY BOTH FIXED HEDGES FIRST (Fast millisecond dispatch — NO orderbook polling in between)
         self.last_status_message = (
-            f"Placing XTS BUY hedges first: {hedge_ce_info['strike']} CE & {hedge_pe_info['strike']} PE..."
+            f"Firing BUY hedges first, then selling short strangle: {hedge_ce_info['strike']} CE & {hedge_pe_info['strike']} PE..."
         )
-        hce_res, hpe_res = await asyncio.gather(
-            self._place_xts_leg_and_resolve(hedge_ce_info, "BUY", qty, lots, "DELTA_NEUTRAL_HEDGE_BUY"),
-            self._place_xts_leg_and_resolve(hedge_pe_info, "BUY", qty, lots, "DELTA_NEUTRAL_HEDGE_BUY"),
+        hce_fast, hpe_fast = await asyncio.gather(
+            self._place_xts_leg_fast(hedge_ce_info, "BUY", qty, lots, "DELTA_NEUTRAL_HEDGE_BUY"),
+            self._place_xts_leg_fast(hedge_pe_info, "BUY", qty, lots, "DELTA_NEUTRAL_HEDGE_BUY"),
         )
 
-        # Rollback if one hedge succeeded and the other failed
-        if not hce_res["success"] or not hpe_res["success"]:
+        # Rollback if one hedge failed
+        if not hce_fast["success"] or not hpe_fast["success"]:
+            hce_res, hpe_res = await asyncio.gather(
+                self._resolve_leg_fill(hce_fast),
+                self._resolve_leg_fill(hpe_fast),
+            )
             err_parts = []
             if hce_res["success"]:
                 self._record_trade_log(
@@ -1736,10 +1774,19 @@ class DeltaNeutralStrangleEngine:
             self._sync_trade_logs_csv()
             return
 
-        # 2. SELL INITIAL CE & PE SHORT LEGS
-        sce_res, spe_res = await asyncio.gather(
-            self._place_xts_leg_and_resolve(short_ce_info, "SELL", qty, lots, "DELTA_NEUTRAL_SHORT_SELL"),
-            self._place_xts_leg_and_resolve(short_pe_info, "SELL", qty, lots, "DELTA_NEUTRAL_SHORT_SELL"),
+        # 2. IMMEDIATELY SELL INITIAL CE & PE SHORT LEGS (~20ms after hedges leave socket, NO fill polling wait!)
+        await asyncio.sleep(0.02)
+        sce_fast, spe_fast = await asyncio.gather(
+            self._place_xts_leg_fast(short_ce_info, "SELL", qty, lots, "DELTA_NEUTRAL_SHORT_SELL"),
+            self._place_xts_leg_fast(short_pe_info, "SELL", qty, lots, "DELTA_NEUTRAL_SHORT_SELL"),
+        )
+
+        # 3. Resolve actual fill prices for all 4 legs concurrently AFTER all orders are already live
+        hce_res, hpe_res, sce_res, spe_res = await asyncio.gather(
+            self._resolve_leg_fill(hce_fast),
+            self._resolve_leg_fill(hpe_fast),
+            self._resolve_leg_fill(sce_fast),
+            self._resolve_leg_fill(spe_fast),
         )
 
         # Record all opened legs cleanly (even if one short fails, track what opened so Square Off All works)
@@ -1867,8 +1914,8 @@ class DeltaNeutralStrangleEngine:
         lots = int(old_lower_leg["lots"])
         old_ltp = float(old_lower_leg.get("current_ltp") or old_lower_leg["entry_price"])
 
-        # 1. Close ONLY lower short leg (fixed hedge stays untouched!)
-        close_res = await self._place_xts_leg_and_resolve(
+        # 1. Close ONLY lower short leg FIRST (fast dispatch), wait 20ms, then sell new short leg immediately
+        close_fast = await self._place_xts_leg_fast(
             {
                 "instrument": inst,
                 "strike": old_lower_leg["strike"],
@@ -1882,11 +1929,25 @@ class DeltaNeutralStrangleEngine:
             tag=f"DELTA_NEUTRAL_ADJ1_EXIT_{lower_side}",
             fallback_ltp=old_ltp,
         )
-        if not close_res["success"]:
-            self.last_error = f"Adj #1 exit {old_lower_leg['strike']}{lower_side} failed: {close_res['message']}"
+        if not close_fast["success"]:
+            self.last_error = f"Adj #1 exit {old_lower_leg['strike']}{lower_side} failed: {close_fast['message']}"
             self.last_status_message = self.last_error
             self._save_persisted_state()
             return
+
+        # 2. Immediately sell fresh lower-side OTM short leg closest to H (20ms yield, no polling delay)
+        await asyncio.sleep(0.02)
+        open_fast = await self._place_xts_leg_fast(
+            new_short_info,
+            action="SELL",
+            qty=qty,
+            lots=lots,
+            tag=f"DELTA_NEUTRAL_ADJ1_SELL_{lower_side}",
+        )
+        close_res, open_res = await asyncio.gather(
+            self._resolve_leg_fill(close_fast),
+            self._resolve_leg_fill(open_fast),
+        )
 
         booked_pnl = self._record_closed_leg(old_lower_leg, close_res["fill_price"], "ADJ_1_AGGRESSIVE")
         self._record_trade_log(
@@ -1895,15 +1956,6 @@ class DeltaNeutralStrangleEngine:
             tag=f"DELTA_NEUTRAL_ADJ1_EXIT_{lower_side}", order_ids=close_res.get("order_ids"), order_count=close_res.get("order_count"),
         )
         self.legs[lower_key] = None
-
-        # 2. Sell fresh lower-side OTM short leg closest to H
-        open_res = await self._place_xts_leg_and_resolve(
-            new_short_info,
-            action="SELL",
-            qty=qty,
-            lots=lots,
-            tag=f"DELTA_NEUTRAL_ADJ1_SELL_{lower_side}",
-        )
         if not open_res["success"]:
             self.last_error = (
                 f"Adj #1 re-entry {new_short_info['strike']}{lower_side} failed: {open_res['message']}. "
@@ -2056,23 +2108,111 @@ class DeltaNeutralStrangleEngine:
         same_lower_strike = (int(new_low_info["strike"]) == int(old_low_leg["strike"]))
         next_step = self.adjustment_count + 1
 
-        # 4A. If hedge shift needed, BUY the new further-OTM hedge FIRST for uninterrupted margin protection
+        # 4A. If hedge shift needed, BUY the new further-OTM hedge FIRST (fast dispatch, resolve fill later)
+        buy_hedge_fast = None
         if hedge_shift_needed and new_high_hedge_info:
-            buy_hedge_res = await self._place_xts_leg_and_resolve(
+            buy_hedge_fast = await self._place_xts_leg_fast(
                 new_high_hedge_info,
                 action="BUY",
                 qty=qty,
                 lots=lots,
                 tag=f"DELTA_NEUTRAL_ADJ{next_step}_HEDGE_SHIFT_BUY_{higher_side}",
             )
-            if not buy_hedge_res["success"]:
+            if not buy_hedge_fast["success"]:
                 self.last_error = (
                     f"Adj #{next_step} shifted hedge BUY {new_high_hedge_info['strike']}{higher_side} failed: "
-                    f"{buy_hedge_res['message']}. Existing legs kept untouched."
+                    f"{buy_hedge_fast['message']}. Existing legs kept untouched."
                 )
                 self.last_status_message = self.last_error
                 self._save_persisted_state()
                 return
+            await asyncio.sleep(0.02)
+
+        # 4B. Close old higher short leg (and lower short leg ONLY if its strike changed; plus old shifted hedge if applicable)
+        close_tasks = [
+            self._place_xts_leg_fast(
+                {"instrument": inst, "strike": old_high_leg["strike"], "opt_type": higher_side, "symbol": old_high_leg["symbol"], "ltp": old_high_ltp},
+                action="BUY", qty=qty, lots=lots,
+                tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{higher_side}", fallback_ltp=old_high_ltp,
+            ),
+        ]
+        if not same_lower_strike:
+            close_tasks.append(
+                self._place_xts_leg_fast(
+                    {"instrument": inst, "strike": old_low_leg["strike"], "opt_type": lower_side, "symbol": old_low_leg["symbol"], "ltp": old_low_ltp},
+                    action="BUY", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}", fallback_ltp=old_low_ltp,
+                )
+            )
+        if hedge_shift_needed:
+            old_hedge_ltp = self._get_live_leg_ltp(old_high_hedge)
+            close_tasks.append(
+                self._place_xts_leg_fast(
+                    {"instrument": inst, "strike": old_high_hedge["strike"], "opt_type": higher_side, "symbol": old_high_hedge["symbol"], "ltp": old_hedge_ltp},
+                    action="SELL", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_OLD_HEDGE_EXIT_{higher_side}", fallback_ltp=old_hedge_ltp,
+                )
+            )
+
+        close_fast_results = await asyncio.gather(*close_tasks)
+        res_idx = 0
+        close_high_fast = close_fast_results[res_idx]
+        res_idx += 1
+        close_low_fast = None
+        if not same_lower_strike:
+            close_low_fast = close_fast_results[res_idx]
+            res_idx += 1
+        close_old_hedge_fast = close_fast_results[res_idx] if hedge_shift_needed else None
+
+        # 4C. Immediately sell fresh short leg(s) if exits succeeded (20ms yield, NO fill polling wait in between)
+        open_high_fast = None
+        open_low_fast = None
+        if close_high_fast["success"] and (close_low_fast is None or close_low_fast["success"]):
+            await asyncio.sleep(0.02)
+            if same_lower_strike:
+                open_high_fast = await self._place_xts_leg_fast(
+                    new_high_info, action="SELL", qty=qty, lots=lots,
+                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
+                )
+            else:
+                open_high_fast, open_low_fast = await asyncio.gather(
+                    self._place_xts_leg_fast(
+                        new_high_info, action="SELL", qty=qty, lots=lots,
+                        tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
+                    ),
+                    self._place_xts_leg_fast(
+                        new_low_info, action="SELL", qty=qty, lots=lots,
+                        tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
+                    ),
+                )
+
+        # Resolve all actual fill prices concurrently AFTER all orders are dispatched
+        resolve_jobs = [self._resolve_leg_fill(close_high_fast)]
+        if close_low_fast is not None:
+            resolve_jobs.append(self._resolve_leg_fill(close_low_fast))
+        if close_old_hedge_fast is not None:
+            resolve_jobs.append(self._resolve_leg_fill(close_old_hedge_fast))
+        if buy_hedge_fast is not None:
+            resolve_jobs.append(self._resolve_leg_fill(buy_hedge_fast))
+        if open_high_fast is not None:
+            resolve_jobs.append(self._resolve_leg_fill(open_high_fast))
+        if open_low_fast is not None:
+            resolve_jobs.append(self._resolve_leg_fill(open_low_fast))
+
+        resolved_list = await asyncio.gather(*resolve_jobs)
+        r_ptr = 0
+        close_high_res = resolved_list[r_ptr]; r_ptr += 1
+        close_low_res = resolved_list[r_ptr] if close_low_fast is not None else None
+        if close_low_fast is not None: r_ptr += 1
+        close_old_hedge_res = resolved_list[r_ptr] if close_old_hedge_fast is not None else None
+        if close_old_hedge_fast is not None: r_ptr += 1
+        buy_hedge_res = resolved_list[r_ptr] if buy_hedge_fast is not None else None
+        if buy_hedge_fast is not None: r_ptr += 1
+        open_high_res = resolved_list[r_ptr] if open_high_fast is not None else None
+        if open_high_fast is not None: r_ptr += 1
+        open_low_res = resolved_list[r_ptr] if open_low_fast is not None else None
+
+        if buy_hedge_res is not None:
             self.legs[high_hedge_key] = self._build_leg_record(
                 new_high_hedge_info, "HEDGE", "BUY", qty, lots, buy_hedge_res["fill_price"]
             )
@@ -2082,42 +2222,6 @@ class DeltaNeutralStrangleEngine:
                 tag=f"DELTA_NEUTRAL_ADJ{next_step}_HEDGE_SHIFT_BUY_{higher_side}",
                 order_ids=buy_hedge_res.get("order_ids"), order_count=buy_hedge_res.get("order_count"),
             )
-
-        # 4B. Close old higher short leg (and lower short leg ONLY if its strike changed; plus old shifted hedge if applicable)
-        close_tasks = [
-            self._place_xts_leg_and_resolve(
-                {"instrument": inst, "strike": old_high_leg["strike"], "opt_type": higher_side, "symbol": old_high_leg["symbol"], "ltp": old_high_ltp},
-                action="BUY", qty=qty, lots=lots,
-                tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{higher_side}", fallback_ltp=old_high_ltp,
-            ),
-        ]
-        if not same_lower_strike:
-            close_tasks.append(
-                self._place_xts_leg_and_resolve(
-                    {"instrument": inst, "strike": old_low_leg["strike"], "opt_type": lower_side, "symbol": old_low_leg["symbol"], "ltp": old_low_ltp},
-                    action="BUY", qty=qty, lots=lots,
-                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}", fallback_ltp=old_low_ltp,
-                )
-            )
-        if hedge_shift_needed:
-            old_hedge_ltp = self._get_live_leg_ltp(old_high_hedge)
-            close_tasks.append(
-                self._place_xts_leg_and_resolve(
-                    {"instrument": inst, "strike": old_high_hedge["strike"], "opt_type": higher_side, "symbol": old_high_hedge["symbol"], "ltp": old_hedge_ltp},
-                    action="SELL", qty=qty, lots=lots,
-                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_OLD_HEDGE_EXIT_{higher_side}", fallback_ltp=old_hedge_ltp,
-                )
-            )
-
-        close_results = await asyncio.gather(*close_tasks)
-        res_idx = 0
-        close_high_res = close_results[res_idx]
-        res_idx += 1
-        close_low_res = None
-        if not same_lower_strike:
-            close_low_res = close_results[res_idx]
-            res_idx += 1
-        close_old_hedge_res = close_results[res_idx] if hedge_shift_needed else None
 
         booked_total = 0.0
         if close_high_res["success"]:
@@ -2164,25 +2268,6 @@ class DeltaNeutralStrangleEngine:
             self._save_persisted_state()
             self._sync_trade_logs_csv()
             return
-
-        # 4C. Sell fresh short leg(s)
-        if same_lower_strike:
-            open_high_res = await self._place_xts_leg_and_resolve(
-                new_high_info, action="SELL", qty=qty, lots=lots,
-                tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
-            )
-            open_low_res = None
-        else:
-            open_high_res, open_low_res = await asyncio.gather(
-                self._place_xts_leg_and_resolve(
-                    new_high_info, action="SELL", qty=qty, lots=lots,
-                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{higher_side}",
-                ),
-                self._place_xts_leg_and_resolve(
-                    new_low_info, action="SELL", qty=qty, lots=lots,
-                    tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
-                ),
-            )
 
         if open_high_res["success"]:
             self.legs[high_key] = self._build_leg_record(new_high_info, "SHORT", "SELL", qty, lots, open_high_res["fill_price"])
@@ -2299,36 +2384,63 @@ class DeltaNeutralStrangleEngine:
 
                 fill_wait = 1.2 if reason in ("EOD_1520", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75") else 2.5
 
-                # 1. Close active SHORT legs FIRST
+                # 1. Close active SHORT legs FIRST (fast dispatch), wait 20ms, then immediately close BUY HEDGES
                 exit_actions: List[Dict[str, str]] = []
                 short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None]
-                short_errs: List[str] = []
+                short_fast_results: List[Dict[str, Any]] = []
                 if short_keys:
                     short_tasks = []
                     for k in short_keys:
                         leg = self.legs[k]
                         ltp = self._get_live_leg_ltp(leg)
                         short_tasks.append(
-                            self._place_xts_leg_and_resolve(
+                            self._place_xts_leg_fast(
                                 leg, action="BUY", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp, wait_seconds=fill_wait,
+                                tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp,
                             )
                         )
-                    short_results = await asyncio.gather(*short_tasks)
-                    for k, res in zip(short_keys, short_results):
-                        if res["success"]:
-                            leg_ref = self.legs[k]
-                            exit_actions.append({"side": "BUY", "text": f"BUY {leg_ref['strike']}{leg_ref['opt_type']} (Close Short) @ ₹{res['fill_price']:.2f}"})
-                            p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason)
-                            self._record_trade_log(
-                                leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
-                                "SHORT", "BUY", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
-                                gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_EXIT_{reason}",
-                                order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                    short_fast_results = await asyncio.gather(*short_tasks)
+
+                shorts_all_ok = all(r["success"] for r in short_fast_results)
+                hedge_keys = [k for k in ("hedge_ce", "hedge_pe") if self.legs.get(k) is not None] if shorts_all_ok else []
+                hedge_fast_results: List[Dict[str, Any]] = []
+                if hedge_keys:
+                    await asyncio.sleep(0.02)
+                    hedge_tasks = []
+                    for k in hedge_keys:
+                        leg = self.legs[k]
+                        ltp = self._get_live_leg_ltp(leg)
+                        hedge_tasks.append(
+                            self._place_xts_leg_fast(
+                                leg, action="SELL", qty=leg["qty"], lots=leg["lots"],
+                                tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp,
                             )
-                            self.legs[k] = None
-                        else:
-                            short_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
+                        )
+                    hedge_fast_results = await asyncio.gather(*hedge_tasks)
+
+                # Resolve fill prices concurrently AFTER all exit orders are dispatched
+                all_fast = short_fast_results + hedge_fast_results
+                all_resolved = await asyncio.gather(
+                    *[self._resolve_leg_fill(r, wait_seconds=fill_wait) for r in all_fast]
+                ) if all_fast else []
+                short_results = all_resolved[:len(short_fast_results)]
+                hedge_results = all_resolved[len(short_fast_results):]
+
+                short_errs: List[str] = []
+                for k, res in zip(short_keys, short_results):
+                    if res["success"]:
+                        leg_ref = self.legs[k]
+                        exit_actions.append({"side": "BUY", "text": f"BUY {leg_ref['strike']}{leg_ref['opt_type']} (Close Short) @ ₹{res['fill_price']:.2f}"})
+                        p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                        self._record_trade_log(
+                            leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                            "SHORT", "BUY", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                            gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_EXIT_{reason}",
+                            order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                        )
+                        self.legs[k] = None
+                    else:
+                        short_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
 
                 if short_errs:
                     self.last_error = f"Short exit failed ({' | '.join(short_errs)}). Buy hedges kept open for margin safety."
@@ -2338,35 +2450,21 @@ class DeltaNeutralStrangleEngine:
                     self._sync_trade_logs_csv()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
-                # 2. Close active BUY HEDGES SECOND
-                hedge_keys = [k for k in ("hedge_ce", "hedge_pe") if self.legs.get(k) is not None]
                 hedge_errs: List[str] = []
-                if hedge_keys:
-                    hedge_tasks = []
-                    for k in hedge_keys:
-                        leg = self.legs[k]
-                        ltp = self._get_live_leg_ltp(leg)
-                        hedge_tasks.append(
-                            self._place_xts_leg_and_resolve(
-                                leg, action="SELL", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp, wait_seconds=fill_wait,
-                            )
+                for k, res in zip(hedge_keys, hedge_results):
+                    if res["success"]:
+                        leg_ref = self.legs[k]
+                        exit_actions.append({"side": "SELL", "text": f"SELL {leg_ref['strike']}{leg_ref['opt_type']} (Close Hedge) @ ₹{res['fill_price']:.2f}"})
+                        p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                        self._record_trade_log(
+                            leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                            "HEDGE", "SELL", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                            gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}",
+                            order_ids=res.get("order_ids"), order_count=res.get("order_count"),
                         )
-                    hedge_results = await asyncio.gather(*hedge_tasks)
-                    for k, res in zip(hedge_keys, hedge_results):
-                        if res["success"]:
-                            leg_ref = self.legs[k]
-                            exit_actions.append({"side": "SELL", "text": f"SELL {leg_ref['strike']}{leg_ref['opt_type']} (Close Hedge) @ ₹{res['fill_price']:.2f}"})
-                            p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason)
-                            self._record_trade_log(
-                                leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
-                                "HEDGE", "SELL", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
-                                gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}",
-                                order_ids=res.get("order_ids"), order_count=res.get("order_count"),
-                            )
-                            self.legs[k] = None
-                        else:
-                            hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
+                        self.legs[k] = None
+                    else:
+                        hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
 
                 self._recompute_metrics(record_extrema=True)
 

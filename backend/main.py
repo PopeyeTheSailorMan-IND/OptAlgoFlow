@@ -26,7 +26,10 @@ from models import (
     RollPositionRequest,
     TargetSLRequest,
     PaperMarginRequest,
-    GlobalMtmTargetSLRequest
+    GlobalMtmTargetSLRequest,
+    StraddleRuleRequest,
+    StraddleRuleDeleteRequest,
+    StraddleBookNowRequest
 )
 from fyers_auth import auth_manager
 from fyers_client import fyers_client_wrapper
@@ -594,9 +597,18 @@ async def background_tick_stream():
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
                 # Stream active strike range (default ATM +- 10, matching fast smooth cadence)
+                # Always include strikes that have open live positions or active straddle rules
                 stream_range = max(10, option_chain_engine.active_strike_range)
-                nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range)]
-                sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range)]
+                extra_nifty = {int(r["strike"]) for r in execution_engine.live_straddle_rules if r.get("instrument") == "NIFTY" and r.get("strike")}
+                extra_sensex = {int(r["strike"]) for r in execution_engine.live_straddle_rules if r.get("instrument") == "SENSEX" and r.get("strike")}
+                for p in positions_live:
+                    if p.get("strike"):
+                        if p.get("instrument") == "NIFTY":
+                            extra_nifty.add(int(p["strike"]))
+                        elif p.get("instrument") == "SENSEX":
+                            extra_sensex.add(int(p["strike"]))
+                nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range, include_strikes=extra_nifty)]
+                sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range, include_strikes=extra_sensex)]
 
                 include_strategy_full = (now - last_strategy_payload_at) >= 1.0
                 if include_strategy_full:
@@ -630,6 +642,7 @@ async def background_tick_stream():
                     "global_sl_pct": execution_engine.global_sl_pct,
                     "global_mtm_live": execution_engine.get_global_mtm_target_sl(is_paper=False),
                     "global_mtm_paper": execution_engine.get_global_mtm_target_sl(is_paper=True),
+                    "straddle_rules_live": execution_engine.get_live_straddle_rules(),
                     "order_events": execution_engine.get_ui_order_events(limit=20),
                     "feed_health": {
                         "status": feed_health.get("status"),
@@ -1055,6 +1068,39 @@ async def set_global_mtm_target_sl(req: GlobalMtmTargetSLRequest):
 async def get_global_mtm_target_sl(is_paper: bool = False):
     """Gets current global Total Net MTM Target and Stop Loss."""
     return execution_engine.get_global_mtm_target_sl(is_paper=is_paper)
+
+@app.get("/api/straddle-rules")
+async def get_straddle_rules():
+    """Returns active live combined straddle Target & SL rules."""
+    return {"success": True, "rules": execution_engine.get_live_straddle_rules()}
+
+@app.post("/api/straddle-rules")
+async def add_straddle_rule(req: StraddleRuleRequest):
+    """Creates a persisted live combined straddle Target or SL rule."""
+    try:
+        return execution_engine.add_live_straddle_rule(req)
+    except Exception as e:
+        print(f"[API] add_straddle_rule error: {e}")
+        return {"success": False, "message": str(e)}
+
+@app.post("/api/straddle-rules/delete")
+async def delete_straddle_rule(req: StraddleRuleDeleteRequest):
+    """Deletes a live combined straddle Target or SL rule."""
+    return execution_engine.delete_live_straddle_rule(req.rule_id)
+
+@app.delete("/api/straddle-rules/{rule_id}")
+async def delete_straddle_rule_by_id(rule_id: str):
+    """Deletes a live combined straddle Target or SL rule by ID."""
+    return execution_engine.delete_live_straddle_rule(rule_id)
+
+@app.post("/api/straddle-book-now")
+async def book_straddle_now(req: StraddleBookNowRequest):
+    """Immediately books partial/full lots of a live short straddle via MPO (optionally closing hedges)."""
+    try:
+        return await execution_engine.book_live_straddle_now(req)
+    except Exception as e:
+        print(f"[API] book_straddle_now error: {e}")
+        return {"success": False, "message": str(e)}
 
 @app.post("/api/save-market-data")
 async def save_market_data():
