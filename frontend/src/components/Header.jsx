@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Shield, Zap, Settings, Wifi, WifiOff, AlertTriangle, Clock, Activity } from 'lucide-react';
+import { Shield, Zap, Settings, Wifi, WifiOff, Clock, Activity } from 'lucide-react';
 import optAlgoIcon from '../assets/optalgoflow-icon.png';
 
 export default function Header({
@@ -15,7 +15,6 @@ export default function Header({
   setHedgeDistance,
   strikeRange,
   setStrikeRange,
-  onSquareOffAll,
   onOpenSettings,
   fyersConnected,
   xtsConnected,
@@ -220,13 +219,6 @@ export default function Header({
                 ▼
               </button>
             </div>
-            <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border tabular-nums ${
-              activeInstrument === 'SENSEX'
-                ? 'bg-purple-50 text-purple-700 border-purple-200'
-                : 'bg-blue-50 text-blue-700 border-blue-200'
-            }`}>
-              {universalLots * (activeInstrument === 'SENSEX' ? 20 : 65)} Qty ({activeInstrument === 'SENSEX' ? '20/L' : '65/L'})
-            </span>
           </div>
 
           {/* HEDGE Toggle & Strike Distance Selector */}
@@ -253,17 +245,17 @@ export default function Header({
                   className="text-xs font-bold text-blue-700 bg-transparent focus:outline-none cursor-pointer py-0.5"
                   title="Select how many strikes OTM from ATM to buy for hedge (Default: 20 Strikes)"
                 >
-                  <option value="2">2 Strikes</option>
-                  <option value="3">3 Strikes</option>
-                  <option value="4">4 Strikes</option>
-                  <option value="5">5 Strikes</option>
-                  <option value="6">6 Strikes</option>
-                  <option value="7">7 Strikes</option>
-                  <option value="8">8 Strikes</option>
-                  <option value="10">10 Strikes</option>
-                  <option value="12">12 Strikes</option>
-                  <option value="15">15 Strikes</option>
-                  <option value="20">20 Strikes (Default)</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="7">7</option>
+                  <option value="8">8</option>
+                  <option value="10">10</option>
+                  <option value="12">12</option>
+                  <option value="15">15</option>
+                  <option value="20">20</option>
                 </select>
               </div>
             ) : (
@@ -272,12 +264,12 @@ export default function Header({
           </div>
 
           {/* Strike Range Selector */}
-          <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-sm">
-            <span className="text-[11px] font-medium text-slate-500">Strikes:</span>
+          <div className="flex items-center bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-sm">
             <select
               value={strikeRange}
               onChange={(e) => setStrikeRange(parseInt(e.target.value, 10))}
               className="text-xs font-semibold text-slate-800 bg-transparent focus:outline-none cursor-pointer"
+              title="Strike Range (ATM ± N strikes)"
             >
               <option value="5">ATM ± 5</option>
               <option value="10">ATM ± 10</option>
@@ -311,18 +303,8 @@ export default function Header({
           </div>
         </div>
 
-        {/* Right: Panic Kill Switch & Icon Action Controls */}
+        {/* Right: Icon Action Controls */}
         <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-
-          {/* Panic Square Off All */}
-          <button
-            onClick={onSquareOffAll}
-            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm shadow-rose-600/20 active:scale-95 transition-all cursor-pointer"
-            title="Emergency Market Exit: Closes all open positions and cancels orders"
-          >
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>SQUARE OFF ALL</span>
-          </button>
 
           {/* XTS Broker & Margin Live Badge */}
           <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-semibold rounded-lg bg-indigo-50/80 text-indigo-900 border border-indigo-200 shadow-xs">

@@ -35,13 +35,31 @@ DEFAULT_NSE_HOLIDAYS: List[str] = [
     "2026-12-25",  # Christmas (Fri)
 ]
 
-# Plain-Vanilla Weekday Rules (Mon/Tue/Fri compulsory NIFTY, Wed/Thu compulsory SENSEX)
+# Plain-Vanilla Weekday Rules (Legacy combined mode: Mon/Tue/Fri NIFTY, Wed/Thu SENSEX)
 WEEKDAY_RULES: Dict[int, Dict[str, Any]] = {
     0: {"day": "Monday", "instrument": "NIFTY", "min_p": 15.0, "max_p": 18.0, "hedge_offset": 600, "step": 50},
     1: {"day": "Tuesday", "instrument": "NIFTY", "min_p": 10.0, "max_p": 12.0, "hedge_offset": 600, "step": 50},
     2: {"day": "Wednesday", "instrument": "SENSEX", "min_p": 30.0, "max_p": 36.0, "hedge_offset": 1500, "step": 100},
     3: {"day": "Thursday", "instrument": "SENSEX", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 1500, "step": 100},
     4: {"day": "Friday", "instrument": "NIFTY", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 600, "step": 50},
+}
+
+# Independent Per-Instrument Weekday Rules (allows running NIFTY & SENSEX separately on any trading day)
+INSTRUMENT_WEEKDAY_RULES: Dict[str, Dict[int, Dict[str, Any]]] = {
+    "NIFTY": {
+        0: {"day": "Monday", "instrument": "NIFTY", "min_p": 15.0, "max_p": 18.0, "hedge_offset": 600, "step": 50},
+        1: {"day": "Tuesday", "instrument": "NIFTY", "min_p": 10.0, "max_p": 12.0, "hedge_offset": 600, "step": 50},
+        2: {"day": "Wednesday", "instrument": "NIFTY", "min_p": 30.0, "max_p": 36.0, "hedge_offset": 600, "step": 50},
+        3: {"day": "Thursday", "instrument": "NIFTY", "min_p": 25.0, "max_p": 30.0, "hedge_offset": 600, "step": 50},
+        4: {"day": "Friday", "instrument": "NIFTY", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 600, "step": 50},
+    },
+    "SENSEX": {
+        0: {"day": "Monday", "instrument": "SENSEX", "min_p": 50.0, "max_p": 60.0, "hedge_offset": 1500, "step": 100},
+        1: {"day": "Tuesday", "instrument": "SENSEX", "min_p": 40.0, "max_p": 48.0, "hedge_offset": 1500, "step": 100},
+        2: {"day": "Wednesday", "instrument": "SENSEX", "min_p": 30.0, "max_p": 36.0, "hedge_offset": 1500, "step": 100},
+        3: {"day": "Thursday", "instrument": "SENSEX", "min_p": 20.0, "max_p": 24.0, "hedge_offset": 1500, "step": 100},
+        4: {"day": "Friday", "instrument": "SENSEX", "min_p": 60.0, "max_p": 72.0, "hedge_offset": 1500, "step": 100},
+    },
 }
 
 
@@ -107,8 +125,15 @@ class DeltaNeutralStrangleEngine:
        - At 15:20:00 IST: unconditionally square off Short legs FIRST, then Buy Hedges.
     """
 
-    def __init__(self):
-        self.strategy_name: str = "Delta Neutral Strangle"
+    def __init__(self, fixed_instrument: Optional[str] = None):
+        self.fixed_instrument: Optional[str] = (
+            fixed_instrument.strip().upper() if fixed_instrument and fixed_instrument.strip() else None
+        )
+        self.strategy_name: str = (
+            f"{self.fixed_instrument} Delta Neutral Strangle"
+            if self.fixed_instrument
+            else "Delta Neutral Strangle"
+        )
         self.is_active: bool = False
         self.lots: int = 1
         self.tomorrow_is_holiday: bool = False
@@ -118,13 +143,17 @@ class DeltaNeutralStrangleEngine:
         self.eod_exit_time: str = "15:20:00"
         self.trigger_pct: float = 90.0
         self.floor_pct_of_min_p: float = 0.30
+        self.hybrid_morning_end: str = "11:00:00"
+        self.hybrid_midday_end: str = "13:00:00"
+        self.morning_ceiling_mult: float = 1.40
+        self.midday_ceiling_mult: float = 1.10
         self.margin_per_lot: float = 100000.0
         self.profit_lock_margin_pct: float = 0.75  # 0.75% of deployed margin (₹750 per ₹1,00,000 lot)
         self.expense_rate_pct: float = 0.13935  # Total expenses = Turnover * 0.13935%
 
         # State: IDLE, ARMED_WAITING_0916, IN_TRADE, PAUSED, PROFIT_LOCKED, EOD_SQUARED_OFF, SQUARED_OFF
         self.state: str = "IDLE"
-        self.last_status_message: str = "Delta Neutral Strangle ready in Standby (Pure XTS Live)."
+        self.last_status_message: str = f"{self.strategy_name} ready in Standby (Pure XTS Live)."
         self.last_error: Optional[str] = None
 
         self.session_date: str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -132,10 +161,11 @@ class DeltaNeutralStrangleEngine:
         self.adjustment_count: int = 0
         self.entry_spot: Optional[float] = None
         self.current_spot: float = 0.0
-        self.active_instrument: Optional[str] = None
+        self.active_instrument: Optional[str] = self.fixed_instrument
+        self.entry_lots: int = 0
         self.active_lots: int = 1
-        self.active_lot_size: int = 65
-        self.active_qty: int = 65
+        self.active_lot_size: int = 20 if self.fixed_instrument == "SENSEX" else 65
+        self.active_qty: int = self.active_lot_size
         self.active_min_p: float = 0.0
         self.initial_credit: float = 0.0
         self.profit_lock_target: float = 0.0
@@ -176,14 +206,71 @@ class DeltaNeutralStrangleEngine:
         self._busy: bool = False
         self._last_ws_sync_syms: Tuple[str, ...] = ()
 
-        self.state_file = BASE_DIR / "data" / "delta_neutral_state.json"
-        self.calendar_file = BASE_DIR / "data" / "delta_neutral_calendar.json"
-        self.trade_logs_csv_file = BASE_DIR / "data" / "delta_neutral_trade_logs.csv"
+        if self.fixed_instrument:
+            suffix = self.fixed_instrument.lower()
+            self.state_file = BASE_DIR / "data" / f"delta_neutral_{suffix}_state.json"
+            self.calendar_file = BASE_DIR / "data" / f"delta_neutral_{suffix}_calendar.json"
+            self.trade_logs_csv_file = BASE_DIR / "data" / f"delta_neutral_{suffix}_trade_logs.csv"
+            self._migrate_legacy_files_if_needed()
+        else:
+            self.state_file = BASE_DIR / "data" / "delta_neutral_state.json"
+            self.calendar_file = BASE_DIR / "data" / "delta_neutral_calendar.json"
+            self.trade_logs_csv_file = BASE_DIR / "data" / "delta_neutral_trade_logs.csv"
         self.config_updated_at: str = datetime.now(IST).isoformat()
         self._load_persisted_state()
         self._load_calendar_history()
         self._ensure_today_trade_logs_populated()
         self._refresh_saved_today_expenses()
+
+    def _migrate_legacy_files_if_needed(self):
+        """Seeds per-instrument state, calendar & CSV from legacy single-engine files on first run."""
+        if not self.fixed_instrument:
+            return
+        inst = self.fixed_instrument
+
+        legacy_state = BASE_DIR / "data" / "delta_neutral_state.json"
+        if not self.state_file.exists() and legacy_state.exists():
+            try:
+                with open(legacy_state, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                legacy_inst = str(data.get("active_instrument") or "").upper()
+                if legacy_inst == inst:
+                    self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.state_file, "w", encoding="utf-8") as out:
+                        json.dump(data, out, indent=2)
+            except Exception as e:
+                print(f"[DeltaNeutral:{inst}] Legacy state migration skipped: {e}")
+
+        legacy_cal = BASE_DIR / "data" / "delta_neutral_calendar.json"
+        if not self.calendar_file.exists() and legacy_cal.exists():
+            try:
+                with open(legacy_cal, "r", encoding="utf-8") as f:
+                    cal_data = json.load(f)
+                entries = cal_data.get("entries", cal_data) if isinstance(cal_data, dict) else {}
+                if isinstance(entries, dict):
+                    filtered = {
+                        k: v for k, v in entries.items()
+                        if isinstance(v, dict) and str(v.get("instrument") or "NIFTY").upper() == inst
+                    }
+                    self.calendar_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.calendar_file, "w", encoding="utf-8") as out:
+                        json.dump({"version": 1, "entries": filtered}, out, indent=2)
+            except Exception as e:
+                print(f"[DeltaNeutral:{inst}] Legacy calendar migration skipped: {e}")
+
+        legacy_csv = BASE_DIR / "data" / "delta_neutral_trade_logs.csv"
+        if not self.trade_logs_csv_file.exists() and legacy_csv.exists():
+            try:
+                orig_path = self.trade_logs_csv_file
+                self.trade_logs_csv_file = legacy_csv
+                all_rows = self._read_csv_trade_logs()
+                self.trade_logs_csv_file = orig_path
+                filtered_rows = [r for r in all_rows if str(r.get("instrument") or "NIFTY").upper() == inst]
+                if filtered_rows:
+                    self._write_csv_trade_logs(filtered_rows)
+            except Exception as e:
+                self.trade_logs_csv_file = BASE_DIR / "data" / f"delta_neutral_{inst.lower()}_trade_logs.csv"
+                print(f"[DeltaNeutral:{inst}] Legacy CSV migration skipped: {e}")
 
     # ------------------------------------------------------------------
     # Schedule & Holiday Resolution
@@ -234,7 +321,12 @@ class DeltaNeutralStrangleEngine:
         override_tomorrow: bool = False,
     ) -> Dict[str, Any]:
         wd = target_d.weekday()
-        base = dict(WEEKDAY_RULES[wd])
+        if self.fixed_instrument and self.fixed_instrument in INSTRUMENT_WEEKDAY_RULES:
+            inst_rules = INSTRUMENT_WEEKDAY_RULES[self.fixed_instrument]
+            base = dict(inst_rules[wd])
+        else:
+            inst_rules = None
+            base = dict(WEEKDAY_RULES[wd])
 
         # Next calendar weekday to check for holiday shift
         days_to_next_wd = 3 if wd == 4 else 1
@@ -246,7 +338,21 @@ class DeltaNeutralStrangleEngine:
         rule_reason = f"{base['day']} Standard ({base['instrument']} ₹{int(base['min_p'])}–₹{int(base['max_p'])})"
 
         if next_is_holiday:
-            if wd == 0:  # Mon -> Tue rule (NIFTY ₹10-12)
+            if inst_rules is not None:
+                expiry_wd = 1 if self.fixed_instrument == "NIFTY" else 3
+                if wd == expiry_wd:
+                    rule_reason = f"{base['day']} Expiry {self.fixed_instrument} (Next Holiday Ignored)"
+                else:
+                    next_wd_idx = (wd + 1) % 5
+                    nxt = inst_rules[next_wd_idx]
+                    base["min_p"] = nxt["min_p"]
+                    base["max_p"] = nxt["max_p"]
+                    holiday_shifted = True
+                    rule_reason = (
+                        f"{base['day']} → {nxt['day']} Holiday Shift "
+                        f"({self.fixed_instrument} ₹{int(nxt['min_p'])}–₹{int(nxt['max_p'])})"
+                    )
+            elif wd == 0:  # Mon -> Tue rule (NIFTY ₹10-12)
                 tue = WEEKDAY_RULES[1]
                 base["min_p"] = tue["min_p"]
                 base["max_p"] = tue["max_p"]
@@ -689,15 +795,16 @@ class DeltaNeutralStrangleEngine:
         existing = self._read_csv_trade_logs()
         merged = [r for r in existing if r.get("date") != self.session_date] + list(self.trade_logs)
 
+        prefix = f"delta_neutral_{self.fixed_instrument.lower()}_trade_logs" if self.fixed_instrument else "delta_neutral_trade_logs"
         if date_str:
             rows = [r for r in merged if r.get("date") == date_str]
-            filename = f"delta_neutral_trade_logs_{date_str}.csv"
+            filename = f"{prefix}_{date_str}.csv"
         elif str(scope).lower() == "today":
             rows = list(self.trade_logs)
-            filename = f"delta_neutral_trade_logs_{self.session_date}.csv"
+            filename = f"{prefix}_{self.session_date}.csv"
         else:
             rows = merged
-            filename = "delta_neutral_trade_logs_all.csv"
+            filename = f"{prefix}_all.csv"
 
         rows.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("time") or ""), str(r.get("trade_id") or "")))
         buf = io.StringIO()
@@ -987,6 +1094,7 @@ class DeltaNeutralStrangleEngine:
                 "is_active": self.is_active,
                 "lots": self.lots,
                 "expense_rate_pct": self.expense_rate_pct,
+                "profit_lock_margin_pct": self.profit_lock_margin_pct,
                 "tomorrow_is_holiday": self.tomorrow_is_holiday,
                 "custom_holidays": self.custom_holidays,
                 "state": self.state,
@@ -996,6 +1104,7 @@ class DeltaNeutralStrangleEngine:
                 "adjustment_count": self.adjustment_count,
                 "entry_spot": self.entry_spot,
                 "active_instrument": self.active_instrument,
+                "entry_lots": self.entry_lots,
                 "active_lots": self.active_lots,
                 "active_lot_size": self.active_lot_size,
                 "active_qty": self.active_qty,
@@ -1031,6 +1140,11 @@ class DeltaNeutralStrangleEngine:
             self.lots = max(1, int(data.get("lots", 1)))
             if "expense_rate_pct" in data:
                 self.expense_rate_pct = max(0.0, float(data.get("expense_rate_pct", 0.13935)))
+            if "profit_lock_margin_pct" in data:
+                try:
+                    self.profit_lock_margin_pct = max(0.01, min(100.0, round(float(data.get("profit_lock_margin_pct", 0.75)), 4)))
+                except Exception:
+                    pass
             self.tomorrow_is_holiday = bool(data.get("tomorrow_is_holiday", False))
             self.custom_holidays = list(data.get("custom_holidays", []))
             self.session_history = list(data.get("session_history", []))
@@ -1045,9 +1159,10 @@ class DeltaNeutralStrangleEngine:
                 self.entry_done_today = bool(data.get("entry_done_today", False))
                 self.adjustment_count = int(data.get("adjustment_count", 0))
                 self.entry_spot = data.get("entry_spot")
-                self.active_instrument = data.get("active_instrument")
-                self.active_lots = max(1, int(data.get("active_lots", self.lots)))
-                self.active_lot_size = int(data.get("active_lot_size", 65))
+                self.active_instrument = self.fixed_instrument or data.get("active_instrument")
+                self.active_lots = max(0, int(data.get("active_lots", self.lots)))
+                self.entry_lots = max(0, int(data.get("entry_lots", self.active_lots if (data.get("entry_done_today") or data.get("legs")) else 0)))
+                self.active_lot_size = int(data.get("active_lot_size", 20 if self.active_instrument == "SENSEX" else 65))
                 self.active_qty = int(data.get("active_qty", self.active_lots * self.active_lot_size))
                 self.active_min_p = float(data.get("active_min_p", 0.0))
                 self.initial_credit = float(data.get("initial_credit", 0.0))
@@ -1056,7 +1171,7 @@ class DeltaNeutralStrangleEngine:
                 for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
                     self.legs[k] = loaded_legs.get(k)
                 if self.has_open_legs() or self.entry_done_today:
-                    self.profit_lock_target = self._compute_profit_lock_target(self.active_lots)
+                    self.profit_lock_target = self._compute_profit_lock_target()
                 self.realized_pnl = float(data.get("realized_pnl", 0.0))
                 self.unrealized_pnl = float(data.get("unrealized_pnl", 0.0))
                 self.day_net_pnl = float(data.get("day_net_pnl", 0.0))
@@ -1093,7 +1208,11 @@ class DeltaNeutralStrangleEngine:
         self.entry_done_today = False
         self.adjustment_count = 0
         self.entry_spot = None
-        self.active_instrument = None
+        self.active_instrument = self.fixed_instrument
+        self.entry_lots = 0
+        self.active_lots = self.lots
+        self.active_lot_size = 20 if self.fixed_instrument == "SENSEX" else 65
+        self.active_qty = self.lots * self.active_lot_size
         self.active_min_p = 0.0
         self.initial_credit = 0.0
         self.profit_lock_target = 0.0
@@ -1129,9 +1248,10 @@ class DeltaNeutralStrangleEngine:
     # Symbol / Chain / Contract Helpers
     # ------------------------------------------------------------------
     def _compute_profit_lock_target(self, lots: Optional[int] = None) -> float:
+        peak_lots = max(self.entry_lots, self.active_lots)
         effective_lots = max(
             1,
-            int(lots if lots is not None else (self.active_lots if (self.has_open_legs() or self.entry_done_today) else self.lots)),
+            int(lots if lots is not None else (peak_lots if (self.has_open_legs() or self.entry_done_today) else self.lots)),
         )
         return round(effective_lots * float(self.margin_per_lot) * (float(self.profit_lock_margin_pct) / 100.0), 2)
 
@@ -1576,8 +1696,8 @@ class DeltaNeutralStrangleEngine:
             "pnl": 0.0,
         }
 
-    def _record_closed_leg(self, leg: Dict[str, Any], exit_price: float, reason: str) -> float:
-        qty = int(leg["qty"])
+    def _record_closed_leg(self, leg: Dict[str, Any], exit_price: float, reason: str, qty_override: Optional[int] = None) -> float:
+        qty = int(qty_override if qty_override is not None else leg["qty"])
         entry_p = float(leg["entry_price"])
         exit_p = float(exit_price)
         if leg["side"] == "SELL":
@@ -1791,6 +1911,7 @@ class DeltaNeutralStrangleEngine:
 
         # Record all opened legs cleanly (even if one short fails, track what opened so Square Off All works)
         self.active_instrument = inst
+        self.entry_lots = lots
         self.active_lots = lots
         self.active_lot_size = lot_size
         self.active_qty = qty
@@ -1852,7 +1973,7 @@ class DeltaNeutralStrangleEngine:
             f"Entered {inst} Strangle ({lots}L={qty}q) @ Spot {spot:.2f}: "
             f"SELL {short_ce_info['strike']}CE ₹{sce_res['fill_price']:.2f} & "
             f"{short_pe_info['strike']}PE ₹{spe_res['fill_price']:.2f} | "
-            f"Credit ₹{self.initial_credit:,.2f} (0.75% Margin Lock ₹{self.profit_lock_target:,.2f}) | "
+            f"Credit ₹{self.initial_credit:,.2f} ({self.profit_lock_margin_pct:g}% Margin Lock ₹{self.profit_lock_target:,.2f}) | "
             f"Hedges {hedge_ce_info['strike']}CE / {hedge_pe_info['strike']}PE."
         )
         self.adjustment_history.insert(0, {
@@ -1874,14 +1995,62 @@ class DeltaNeutralStrangleEngine:
         self._save_persisted_state()
         self._sync_trade_logs_csv()
 
-    async def _execute_aggressive_adjustment(self, chain: Dict[int, Any], spot: float):
-        """Adjustment #1 (AGGRESSIVE): Close lower short leg, roll to OTM strike closest to H (inside morning hedge)."""
+    def _resolve_hybrid_band(self, active_min_p: float, now_hms: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Time-Band Hybrid Switching:
+        - 09:16–11:00 IST: Ceiling = 1.40 × min_p -> Aggressive if H <= Ceiling, else Conservative
+        - 11:00–13:00 IST: Ceiling = 1.10 × min_p -> Aggressive if H <= Ceiling, else Conservative
+        - 13:00–15:20 IST: Always Conservative (after Adj #1)
+        """
+        hms = now_hms or datetime.now(IST).strftime("%H:%M:%S")
+        min_p = float(active_min_p or 0.0)
+        if hms < self.hybrid_morning_end:
+            window = "MORNING"
+            window_label = "09:16–11:00"
+            ceiling = round(min_p * self.morning_ceiling_mult, 2) if min_p > 0 else 0.0
+            allow_hybrid = True
+        elif hms < self.hybrid_midday_end:
+            window = "MIDDAY"
+            window_label = "11:00–13:00"
+            ceiling = round(min_p * self.midday_ceiling_mult, 2) if min_p > 0 else 0.0
+            allow_hybrid = True
+        else:
+            window = "AFTERNOON"
+            window_label = "13:00–15:20"
+            ceiling = 0.0
+            allow_hybrid = False
+
+        if self.adjustment_count == 0:
+            next_mode = "AGGRESSIVE"
+            reason = "FIRST_ADJ"
+        elif allow_hybrid and ceiling > 0 and (self.h_ltp <= 0 or self.h_ltp <= ceiling):
+            next_mode = "AGGRESSIVE"
+            reason = "H_BELOW_CEILING"
+        elif allow_hybrid:
+            next_mode = "CONSERVATIVE"
+            reason = "CEILING_BREACHED"
+        else:
+            next_mode = "CONSERVATIVE"
+            reason = "AFTERNOON_CONSERVATIVE"
+
+        return {
+            "window": window,
+            "window_label": window_label,
+            "ceiling": ceiling,
+            "allow_hybrid": allow_hybrid,
+            "next_mode": next_mode,
+            "reason": reason,
+        }
+
+    async def _execute_aggressive_adjustment(self, chain: Dict[int, Any], spot: float, mode_note: str = ""):
+        """AGGRESSIVE adjustment: Close lower short leg, roll to OTM strike closest to H (inside morning hedge)."""
         inst = self.active_instrument
         lower_side = self.lower_side  # "CE" or "PE"
         higher_side = self.higher_side
         if not inst or lower_side not in ("CE", "PE"):
             return
 
+        next_step = self.adjustment_count + 1
         lower_key = "short_ce" if lower_side == "CE" else "short_pe"
         hedge_key = "hedge_ce" if lower_side == "CE" else "hedge_pe"
         old_lower_leg = self.legs.get(lower_key)
@@ -1900,7 +2069,7 @@ class DeltaNeutralStrangleEngine:
         )
         if not new_short_info:
             self.last_error = (
-                f"Aggressive Adj #1 skipped: No OTM {lower_side} strike strictly inside "
+                f"Aggressive Adj #{next_step} skipped: No OTM {lower_side} strike strictly inside "
                 f"morning hedge {morning_hedge['strike']} {lower_side} (Spot={spot:.2f})."
             )
             self.last_status_message = self.last_error
@@ -1926,11 +2095,11 @@ class DeltaNeutralStrangleEngine:
             action="BUY",
             qty=qty,
             lots=lots,
-            tag=f"DELTA_NEUTRAL_ADJ1_EXIT_{lower_side}",
+            tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}",
             fallback_ltp=old_ltp,
         )
         if not close_fast["success"]:
-            self.last_error = f"Adj #1 exit {old_lower_leg['strike']}{lower_side} failed: {close_fast['message']}"
+            self.last_error = f"Adj #{next_step} exit {old_lower_leg['strike']}{lower_side} failed: {close_fast['message']}"
             self.last_status_message = self.last_error
             self._save_persisted_state()
             return
@@ -1942,23 +2111,24 @@ class DeltaNeutralStrangleEngine:
             action="SELL",
             qty=qty,
             lots=lots,
-            tag=f"DELTA_NEUTRAL_ADJ1_SELL_{lower_side}",
+            tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}",
         )
         close_res, open_res = await asyncio.gather(
             self._resolve_leg_fill(close_fast),
             self._resolve_leg_fill(open_fast),
         )
 
-        booked_pnl = self._record_closed_leg(old_lower_leg, close_res["fill_price"], "ADJ_1_AGGRESSIVE")
+        action_label = f"ADJ_{next_step}_AGGRESSIVE"
+        booked_pnl = self._record_closed_leg(old_lower_leg, close_res["fill_price"], action_label)
         self._record_trade_log(
             inst, old_lower_leg["symbol"], old_lower_leg["strike"], lower_side, "SHORT", "BUY",
-            "ADJ_1_AGGRESSIVE", lots, qty, close_res["fill_price"], gross_pnl=booked_pnl, spot=spot,
-            tag=f"DELTA_NEUTRAL_ADJ1_EXIT_{lower_side}", order_ids=close_res.get("order_ids"), order_count=close_res.get("order_count"),
+            action_label, lots, qty, close_res["fill_price"], gross_pnl=booked_pnl, spot=spot,
+            tag=f"DELTA_NEUTRAL_ADJ{next_step}_EXIT_{lower_side}", order_ids=close_res.get("order_ids"), order_count=close_res.get("order_count"),
         )
         self.legs[lower_key] = None
         if not open_res["success"]:
             self.last_error = (
-                f"Adj #1 re-entry {new_short_info['strike']}{lower_side} failed: {open_res['message']}. "
+                f"Adj #{next_step} re-entry {new_short_info['strike']}{lower_side} failed: {open_res['message']}. "
                 f"Automation paused."
             )
             self.last_status_message = self.last_error
@@ -1972,20 +2142,21 @@ class DeltaNeutralStrangleEngine:
         self.legs[lower_key] = self._build_leg_record(new_short_info, "SHORT", "SELL", qty, lots, open_res["fill_price"])
         self._record_trade_log(
             inst, new_short_info["symbol"], new_short_info["strike"], lower_side, "SHORT", "SELL",
-            "ADJ_1_AGGRESSIVE", lots, qty, open_res["fill_price"], spot=spot,
-            tag=f"DELTA_NEUTRAL_ADJ1_SELL_{lower_side}", order_ids=open_res.get("order_ids"), order_count=open_res.get("order_count"),
+            action_label, lots, qty, open_res["fill_price"], spot=spot,
+            tag=f"DELTA_NEUTRAL_ADJ{next_step}_SELL_{lower_side}", order_ids=open_res.get("order_ids"), order_count=open_res.get("order_count"),
         )
-        self.adjustment_count = 1
+        self.adjustment_count = next_step
         self.last_error = None
+        note_suffix = f" [{mode_note}]" if mode_note else ""
         msg = (
-            f"Adj #1 AGGRESSIVE: Diff {self.delta_diff_pct:.1f}% ≥ 90% | "
+            f"Adj #{next_step} AGGRESSIVE{note_suffix}: Diff {self.delta_diff_pct:.1f}% ≥ 90% | "
             f"Closed {old_lower_leg['strike']}{lower_side} @ ₹{close_res['fill_price']:.2f} (P&L {booked_pnl:+.2f}) → "
             f"Sold {new_short_info['strike']}{lower_side} @ ₹{open_res['fill_price']:.2f} (target H=₹{target_premium:.2f}). "
             f"{higher_side} leg & both hedges untouched."
         )
         self.last_status_message = msg
         self.adjustment_history.insert(0, {
-            "step": 1,
+            "step": next_step,
             "type": "AGGRESSIVE_ROLL_LOWER",
             "time": datetime.now(IST).strftime("%H:%M:%S"),
             "spot": round(spot, 2),
@@ -2361,89 +2532,298 @@ class DeltaNeutralStrangleEngine:
         async with self._lock:
             self._busy = True
             try:
-                if disable_automation:
-                    self.is_active = False
+                return await self._square_off_all_locked(reason=reason, disable_automation=disable_automation)
+            finally:
+                self._busy = False
 
+    async def _square_off_all_locked(self, reason: str = "MANUAL_SQUARE_OFF", disable_automation: bool = True) -> Dict[str, Any]:
+        """Internal square-off implementation (caller must hold self._lock and manage self._busy)."""
+        if disable_automation:
+            self.is_active = False
+
+        if not self.has_open_legs():
+            if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
+                self.state = "PROFIT_LOCKED"
+            elif reason == "EOD_1520":
+                self.state = "EOD_SQUARED_OFF"
+            else:
+                self.state = "IDLE" if not self.is_active else self.state
+            self.last_status_message = "No active legs to square off."
+            self._save_persisted_state()
+            return {"success": True, "message": self.last_status_message, "data": self.get_status()}
+
+        xts_ok, xts_msg = await self._ensure_xts_connected()
+        if not xts_ok:
+            self.last_error = f"Square off blocked — XTS not connected: {xts_msg}"
+            self.last_status_message = self.last_error
+            self._save_persisted_state()
+            return {"success": False, "message": self.last_error, "data": self.get_status()}
+
+        fill_wait = 1.2 if reason in ("EOD_1520", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75") else 2.5
+
+        # 1. Close active SHORT legs FIRST (fast dispatch), wait 20ms, then immediately close BUY HEDGES
+        exit_actions: List[Dict[str, str]] = []
+        short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None]
+        short_fast_results: List[Dict[str, Any]] = []
+        if short_keys:
+            short_tasks = []
+            for k in short_keys:
+                leg = self.legs[k]
+                ltp = self._get_live_leg_ltp(leg)
+                short_tasks.append(
+                    self._place_xts_leg_fast(
+                        leg, action="BUY", qty=leg["qty"], lots=leg["lots"],
+                        tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp,
+                    )
+                )
+            short_fast_results = await asyncio.gather(*short_tasks)
+
+        shorts_all_ok = all(r["success"] for r in short_fast_results)
+        hedge_keys = [k for k in ("hedge_ce", "hedge_pe") if self.legs.get(k) is not None] if shorts_all_ok else []
+        hedge_fast_results: List[Dict[str, Any]] = []
+        if hedge_keys:
+            await asyncio.sleep(0.02)
+            hedge_tasks = []
+            for k in hedge_keys:
+                leg = self.legs[k]
+                ltp = self._get_live_leg_ltp(leg)
+                hedge_tasks.append(
+                    self._place_xts_leg_fast(
+                        leg, action="SELL", qty=leg["qty"], lots=leg["lots"],
+                        tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp,
+                    )
+                )
+            hedge_fast_results = await asyncio.gather(*hedge_tasks)
+
+        # Resolve fill prices concurrently AFTER all exit orders are dispatched
+        all_fast = short_fast_results + hedge_fast_results
+        all_resolved = await asyncio.gather(
+            *[self._resolve_leg_fill(r, wait_seconds=fill_wait) for r in all_fast]
+        ) if all_fast else []
+        short_results = all_resolved[:len(short_fast_results)]
+        hedge_results = all_resolved[len(short_fast_results):]
+
+        short_errs: List[str] = []
+        for k, res in zip(short_keys, short_results):
+            if res["success"]:
+                leg_ref = self.legs[k]
+                exit_actions.append({"side": "BUY", "text": f"BUY {leg_ref['strike']}{leg_ref['opt_type']} (Close Short) @ ₹{res['fill_price']:.2f}"})
+                p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                self._record_trade_log(
+                    leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                    "SHORT", "BUY", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                    gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_EXIT_{reason}",
+                    order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                )
+                self.legs[k] = None
+            else:
+                short_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
+
+        if short_errs:
+            self.last_error = f"Short exit failed ({' | '.join(short_errs)}). Buy hedges kept open for margin safety."
+            self.last_status_message = self.last_error
+            self._recompute_metrics()
+            self._save_persisted_state()
+            self._sync_trade_logs_csv()
+            return {"success": False, "message": self.last_error, "data": self.get_status()}
+
+        hedge_errs: List[str] = []
+        for k, res in zip(hedge_keys, hedge_results):
+            if res["success"]:
+                leg_ref = self.legs[k]
+                exit_actions.append({"side": "SELL", "text": f"SELL {leg_ref['strike']}{leg_ref['opt_type']} (Close Hedge) @ ₹{res['fill_price']:.2f}"})
+                p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                self._record_trade_log(
+                    leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
+                    "HEDGE", "SELL", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
+                    gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}",
+                    order_ids=res.get("order_ids"), order_count=res.get("order_count"),
+                )
+                self.legs[k] = None
+            else:
+                hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
+
+        self._recompute_metrics(record_extrema=True)
+
+        if hedge_errs:
+            self.last_error = f"Shorts closed, hedge exit partial failure ({' | '.join(hedge_errs)})."
+            self.last_status_message = self.last_error
+            self._save_persisted_state()
+            self._sync_trade_logs_csv()
+            return {"success": False, "message": self.last_error, "data": self.get_status()}
+
+        self.active_lots = 0
+        self.active_qty = 0
+        self.last_error = None
+        if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
+            self.state = "PROFIT_LOCKED"
+            exit_label = f"{self.profit_lock_margin_pct:g}% Margin Profit-Lock (Target ₹{self.profit_lock_target:,.2f})"
+        elif reason == "EOD_1520":
+            self.state = "EOD_SQUARED_OFF"
+            exit_label = "15:20 EOD Exit"
+        else:
+            self.state = "SQUARED_OFF"
+            exit_label = "Manual Square Off"
+        self.last_status_message = (
+            f"{exit_label} complete. "
+            f"Final Day Net P&L: ₹{self.day_net_pnl:,.2f} | Adjustments: {self.adjustment_count}."
+        )
+        self.adjustment_history.insert(0, {
+            "step": self.adjustment_count,
+            "type": reason,
+            "time": datetime.now(IST).strftime("%H:%M:%S"),
+            "spot": round(self.current_spot, 2),
+            "actions": exit_actions,
+            "details": self.last_status_message,
+            "realized_pnl_after": self.realized_pnl,
+        })
+        # Log session summary
+        self.session_history.insert(0, {
+            "date": self.session_date,
+            "instrument": self.active_instrument,
+            "lots": self.entry_lots or self.lots,
+            "qty": (self.entry_lots or self.lots) * self.active_lot_size,
+            "adjustments": self.adjustment_count,
+            "net_pnl": self.day_net_pnl,
+            "max_profit": self.day_max_profit,
+            "max_loss": self.day_max_loss,
+            "max_profit_time": self.day_max_profit_time,
+            "max_loss_time": self.day_max_loss_time,
+            "exit_reason": reason,
+            "exit_time": datetime.now(IST).strftime("%H:%M:%S"),
+        })
+        self.session_history = self.session_history[:50]
+        self._save_persisted_state()
+        self._sync_trade_logs_csv()
+        if self.session_date in self.calendar_history:
+            self.save_day_to_calendar({"date": self.session_date})
+        return {"success": True, "message": self.last_status_message, "data": self.get_status()}
+
+    async def book_position(self, mode: str = "PCT", value: float = 100.0) -> Dict[str, Any]:
+        """Partially or fully books open strangle lots (25%, 50%, 100%, custom %, or custom lots) — Shorts first, then Hedges."""
+        async with self._lock:
+            self._busy = True
+            try:
                 if not self.has_open_legs():
-                    if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
-                        self.state = "PROFIT_LOCKED"
-                    elif reason == "EOD_1520":
-                        self.state = "EOD_SQUARED_OFF"
+                    return {"success": False, "message": "No active legs open to book.", "data": self.get_status()}
+
+                open_legs = [self.legs[k] for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe") if self.legs.get(k) is not None]
+                current_lots = max((int(leg.get("lots") or 0) for leg in open_legs), default=0)
+                if current_lots <= 0:
+                    return {"success": False, "message": "No open lot quantity found to book.", "data": self.get_status()}
+
+                m = str(mode or "PCT").strip().upper()
+                try:
+                    val = float(value)
+                except (TypeError, ValueError):
+                    return {"success": False, "message": "Invalid booking value.", "data": self.get_status()}
+
+                if m == "LOTS":
+                    lots_to_book = int(round(val))
+                    if lots_to_book <= 0:
+                        return {"success": False, "message": "Enter at least 1 lot to book.", "data": self.get_status()}
+                    if lots_to_book > current_lots:
+                        return {"success": False, "message": f"Cannot book {lots_to_book} lots; only {current_lots} lots open.", "data": self.get_status()}
+                else:
+                    if val <= 0 or val > 100:
+                        return {"success": False, "message": "Booking % must be between 1 and 100.", "data": self.get_status()}
+                    if val >= 99.99:
+                        lots_to_book = current_lots
                     else:
-                        self.state = "IDLE" if not self.is_active else self.state
-                    self.last_status_message = "No active legs to square off."
-                    self._save_persisted_state()
-                    return {"success": True, "message": self.last_status_message, "data": self.get_status()}
+                        if current_lots <= 1:
+                            return {
+                                "success": False,
+                                "message": "Only 1 lot is currently open. Use 100% (Full Book) to close it.",
+                                "data": self.get_status(),
+                            }
+                        lots_to_book = max(1, min(current_lots, int(round(current_lots * (val / 100.0)))))
+
+                # Full booking delegates cleanly to _square_off_all_locked
+                if lots_to_book >= current_lots:
+                    return await self._square_off_all_locked(reason="MANUAL_SQUARE_OFF", disable_automation=True)
 
                 xts_ok, xts_msg = await self._ensure_xts_connected()
                 if not xts_ok:
-                    self.last_error = f"Square off blocked — XTS not connected: {xts_msg}"
+                    self.last_error = f"Partial book blocked — XTS not connected: {xts_msg}"
                     self.last_status_message = self.last_error
                     self._save_persisted_state()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
-                fill_wait = 1.2 if reason in ("EOD_1520", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75") else 2.5
-
-                # 1. Close active SHORT legs FIRST (fast dispatch), wait 20ms, then immediately close BUY HEDGES
+                lot_size = int(self.active_lot_size or (20 if self.active_instrument == "SENSEX" else 65))
+                reason = f"PARTIAL_BOOK_{lots_to_book}L"
                 exit_actions: List[Dict[str, str]] = []
-                short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None]
+
+                # 1. Close partial SHORT legs FIRST
+                short_keys = [k for k in ("short_ce", "short_pe") if self.legs.get(k) is not None and int(self.legs[k].get("lots") or 0) > 0]
+                short_book_plan: List[Tuple[str, int, int]] = []
                 short_fast_results: List[Dict[str, Any]] = []
                 if short_keys:
                     short_tasks = []
                     for k in short_keys:
                         leg = self.legs[k]
+                        leg_lots = min(lots_to_book, int(leg["lots"]))
+                        leg_qty = leg_lots * lot_size
                         ltp = self._get_live_leg_ltp(leg)
+                        short_book_plan.append((k, leg_lots, leg_qty))
                         short_tasks.append(
                             self._place_xts_leg_fast(
-                                leg, action="BUY", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_EXIT_{reason}", fallback_ltp=ltp,
+                                leg, action="BUY", qty=leg_qty, lots=leg_lots,
+                                tag=f"DELTA_NEUTRAL_PARTIAL_EXIT_{lots_to_book}L", fallback_ltp=ltp,
                             )
                         )
                     short_fast_results = await asyncio.gather(*short_tasks)
 
                 shorts_all_ok = all(r["success"] for r in short_fast_results)
-                hedge_keys = [k for k in ("hedge_ce", "hedge_pe") if self.legs.get(k) is not None] if shorts_all_ok else []
+                hedge_keys = [k for k in ("hedge_ce", "hedge_pe") if self.legs.get(k) is not None and int(self.legs[k].get("lots") or 0) > 0] if shorts_all_ok else []
+                hedge_book_plan: List[Tuple[str, int, int]] = []
                 hedge_fast_results: List[Dict[str, Any]] = []
                 if hedge_keys:
                     await asyncio.sleep(0.02)
                     hedge_tasks = []
                     for k in hedge_keys:
                         leg = self.legs[k]
+                        leg_lots = min(lots_to_book, int(leg["lots"]))
+                        leg_qty = leg_lots * lot_size
                         ltp = self._get_live_leg_ltp(leg)
+                        hedge_book_plan.append((k, leg_lots, leg_qty))
                         hedge_tasks.append(
                             self._place_xts_leg_fast(
-                                leg, action="SELL", qty=leg["qty"], lots=leg["lots"],
-                                tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}", fallback_ltp=ltp,
+                                leg, action="SELL", qty=leg_qty, lots=leg_lots,
+                                tag=f"DELTA_NEUTRAL_PARTIAL_HEDGE_EXIT_{lots_to_book}L", fallback_ltp=ltp,
                             )
                         )
                     hedge_fast_results = await asyncio.gather(*hedge_tasks)
 
-                # Resolve fill prices concurrently AFTER all exit orders are dispatched
                 all_fast = short_fast_results + hedge_fast_results
                 all_resolved = await asyncio.gather(
-                    *[self._resolve_leg_fill(r, wait_seconds=fill_wait) for r in all_fast]
+                    *[self._resolve_leg_fill(r, wait_seconds=2.5) for r in all_fast]
                 ) if all_fast else []
                 short_results = all_resolved[:len(short_fast_results)]
                 hedge_results = all_resolved[len(short_fast_results):]
 
                 short_errs: List[str] = []
-                for k, res in zip(short_keys, short_results):
+                booked_pnl_total = 0.0
+                for (k, leg_lots, leg_qty), res in zip(short_book_plan, short_results):
                     if res["success"]:
                         leg_ref = self.legs[k]
-                        exit_actions.append({"side": "BUY", "text": f"BUY {leg_ref['strike']}{leg_ref['opt_type']} (Close Short) @ ₹{res['fill_price']:.2f}"})
-                        p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                        p_short = self._record_closed_leg(leg_ref, res["fill_price"], reason, qty_override=leg_qty)
+                        booked_pnl_total += p_short
+                        exit_actions.append({"side": "BUY", "text": f"BUY {leg_lots}L {leg_ref['strike']}{leg_ref['opt_type']} (Partial Book) @ ₹{res['fill_price']:.2f}"})
                         self._record_trade_log(
                             leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
-                            "SHORT", "BUY", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
-                            gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_EXIT_{reason}",
+                            "SHORT", "BUY", reason, leg_lots, leg_qty, res["fill_price"],
+                            gross_pnl=p_short, spot=self.current_spot, tag=f"DELTA_NEUTRAL_PARTIAL_EXIT_{lots_to_book}L",
                             order_ids=res.get("order_ids"), order_count=res.get("order_count"),
                         )
-                        self.legs[k] = None
+                        leg_ref["lots"] = max(0, int(leg_ref["lots"]) - leg_lots)
+                        leg_ref["qty"] = max(0, int(leg_ref["qty"]) - leg_qty)
+                        if leg_ref["lots"] <= 0 or leg_ref["qty"] <= 0:
+                            self.legs[k] = None
                     else:
                         short_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
 
                 if short_errs:
-                    self.last_error = f"Short exit failed ({' | '.join(short_errs)}). Buy hedges kept open for margin safety."
+                    self.last_error = f"Partial short exit failed ({' | '.join(short_errs)}). Hedges kept open for margin safety."
                     self.last_status_message = self.last_error
                     self._recompute_metrics()
                     self._save_persisted_state()
@@ -2451,73 +2831,53 @@ class DeltaNeutralStrangleEngine:
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 hedge_errs: List[str] = []
-                for k, res in zip(hedge_keys, hedge_results):
+                for (k, leg_lots, leg_qty), res in zip(hedge_book_plan, hedge_results):
                     if res["success"]:
                         leg_ref = self.legs[k]
-                        exit_actions.append({"side": "SELL", "text": f"SELL {leg_ref['strike']}{leg_ref['opt_type']} (Close Hedge) @ ₹{res['fill_price']:.2f}"})
-                        p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason)
+                        p_hedge = self._record_closed_leg(leg_ref, res["fill_price"], reason, qty_override=leg_qty)
+                        booked_pnl_total += p_hedge
+                        exit_actions.append({"side": "SELL", "text": f"SELL {leg_lots}L {leg_ref['strike']}{leg_ref['opt_type']} (Partial Hedge) @ ₹{res['fill_price']:.2f}"})
                         self._record_trade_log(
                             leg_ref["instrument"], leg_ref["symbol"], leg_ref["strike"], leg_ref["opt_type"],
-                            "HEDGE", "SELL", reason, leg_ref["lots"], leg_ref["qty"], res["fill_price"],
-                            gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_HEDGE_EXIT_{reason}",
+                            "HEDGE", "SELL", reason, leg_lots, leg_qty, res["fill_price"],
+                            gross_pnl=p_hedge, spot=self.current_spot, tag=f"DELTA_NEUTRAL_PARTIAL_HEDGE_EXIT_{lots_to_book}L",
                             order_ids=res.get("order_ids"), order_count=res.get("order_count"),
                         )
-                        self.legs[k] = None
+                        leg_ref["lots"] = max(0, int(leg_ref["lots"]) - leg_lots)
+                        leg_ref["qty"] = max(0, int(leg_ref["qty"]) - leg_qty)
+                        if leg_ref["lots"] <= 0 or leg_ref["qty"] <= 0:
+                            self.legs[k] = None
                     else:
                         hedge_errs.append(f"{self.legs[k]['symbol']}: {res['message']}")
 
+                remaining_lots = max((int(self.legs[k]["lots"]) for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe") if self.legs.get(k)), default=0)
+                self.active_lots = remaining_lots
+                self.active_qty = remaining_lots * lot_size
                 self._recompute_metrics(record_extrema=True)
 
                 if hedge_errs:
-                    self.last_error = f"Shorts closed, hedge exit partial failure ({' | '.join(hedge_errs)})."
+                    self.last_error = f"Partial shorts closed, hedge partial failure ({' | '.join(hedge_errs)})."
                     self.last_status_message = self.last_error
                     self._save_persisted_state()
                     self._sync_trade_logs_csv()
                     return {"success": False, "message": self.last_error, "data": self.get_status()}
 
                 self.last_error = None
-                if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
-                    self.state = "PROFIT_LOCKED"
-                    exit_label = f"0.75% Margin Profit-Lock (Target ₹{self.profit_lock_target:,.2f})"
-                elif reason == "EOD_1520":
-                    self.state = "EOD_SQUARED_OFF"
-                    exit_label = "15:20 EOD Exit"
-                else:
-                    self.state = "SQUARED_OFF"
-                    exit_label = "Manual Square Off"
                 self.last_status_message = (
-                    f"{exit_label} complete. "
-                    f"Final Day Net P&L: ₹{self.day_net_pnl:,.2f} | Adjustments: {self.adjustment_count}."
+                    f"Partial Booked {lots_to_book}L ({lots_to_book * lot_size}q) @ P&L {booked_pnl_total:+,.2f}. "
+                    f"Remaining Open: {remaining_lots}L ({self.active_qty}q)."
                 )
                 self.adjustment_history.insert(0, {
                     "step": self.adjustment_count,
-                    "type": reason,
+                    "type": "PARTIAL_BOOK",
                     "time": datetime.now(IST).strftime("%H:%M:%S"),
                     "spot": round(self.current_spot, 2),
                     "actions": exit_actions,
                     "details": self.last_status_message,
                     "realized_pnl_after": self.realized_pnl,
                 })
-                # Log session summary
-                self.session_history.insert(0, {
-                    "date": self.session_date,
-                    "instrument": self.active_instrument,
-                    "lots": self.active_lots,
-                    "qty": self.active_qty,
-                    "adjustments": self.adjustment_count,
-                    "net_pnl": self.day_net_pnl,
-                    "max_profit": self.day_max_profit,
-                    "max_loss": self.day_max_loss,
-                    "max_profit_time": self.day_max_profit_time,
-                    "max_loss_time": self.day_max_loss_time,
-                    "exit_reason": reason,
-                    "exit_time": datetime.now(IST).strftime("%H:%M:%S"),
-                })
-                self.session_history = self.session_history[:50]
                 self._save_persisted_state()
                 self._sync_trade_logs_csv()
-                if self.session_date in self.calendar_history:
-                    self.save_day_to_calendar({"date": self.session_date})
                 return {"success": True, "message": self.last_status_message, "data": self.get_status()}
             finally:
                 self._busy = False
@@ -2629,8 +2989,14 @@ class DeltaNeutralStrangleEngine:
                     if premium_floor > 0 and self.h_ltp < premium_floor:
                         return
                     if self.delta_diff_pct >= self.trigger_pct:
-                        if self.adjustment_count == 0:
-                            await self._execute_aggressive_adjustment(chain, spot)
+                        band = self._resolve_hybrid_band(active_min_p, now_hms=now_hms)
+                        if band["next_mode"] == "AGGRESSIVE":
+                            note = (
+                                f"{band['window']} H≤₹{band['ceiling']:.2f}"
+                                if self.adjustment_count > 0 and band["ceiling"] > 0
+                                else ""
+                            )
+                            await self._execute_aggressive_adjustment(chain, spot, mode_note=note)
                         else:
                             await self._execute_conservative_adjustment(chain, spot)
             finally:
@@ -2722,6 +3088,13 @@ class DeltaNeutralStrangleEngine:
     def update_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if "lots" in payload and not self.has_open_legs():
             self.lots = max(1, int(payload["lots"]))
+        if "profit_lock_margin_pct" in payload:
+            try:
+                pct_val = max(0.01, min(100.0, round(float(payload["profit_lock_margin_pct"]), 4)))
+                self.profit_lock_margin_pct = pct_val
+                self.profit_lock_target = self._compute_profit_lock_target()
+            except Exception:
+                pass
         if "expense_rate_pct" in payload:
             try:
                 self.expense_rate_pct = max(0.0, round(float(payload["expense_rate_pct"]), 5))
@@ -2747,7 +3120,9 @@ class DeltaNeutralStrangleEngine:
         active_min_p = float(self.active_min_p or schedule.get("min_p") or 0.0)
         premium_floor = round(active_min_p * self.floor_pct_of_min_p, 2)
         floor_active = bool(self.state == "IN_TRADE" and self.h_ltp > 0 and premium_floor > 0 and self.h_ltp < premium_floor)
-        effective_lots = max(1, int(self.active_lots if (self.has_open_legs() or self.entry_done_today) else self.lots))
+        hybrid_band = self._resolve_hybrid_band(active_min_p)
+        peak_lots = max(self.entry_lots, self.active_lots)
+        effective_lots = max(1, int(peak_lots if (self.has_open_legs() or self.entry_done_today) else self.lots))
         deployed_margin = round(effective_lots * float(self.margin_per_lot), 2)
         active_lock_target = (
             round(self.profit_lock_target, 2)
@@ -2761,10 +3136,13 @@ class DeltaNeutralStrangleEngine:
         )
         return {
             "strategy_name": self.strategy_name,
+            "fixed_instrument": self.fixed_instrument,
+            "active_instrument": self.active_instrument or inst,
             "mode": "PURE_XTS_LIVE",
             "is_active": self.is_active,
             "state": self.state,
             "lots": self.lots,
+            "entry_lots": self.entry_lots,
             "active_lots": self.active_lots,
             "active_lot_size": self.active_lot_size,
             "active_qty": self.active_qty,
@@ -2792,6 +3170,11 @@ class DeltaNeutralStrangleEngine:
                 "premium_floor": premium_floor,
                 "floor_pct_of_min_p": round(self.floor_pct_of_min_p * 100.0, 1),
                 "floor_active": floor_active,
+                "hybrid_window": hybrid_band["window"],
+                "hybrid_window_label": hybrid_band["window_label"],
+                "hybrid_ceiling": hybrid_band["ceiling"],
+                "next_adj_mode": hybrid_band["next_mode"],
+                "next_adj_reason": hybrid_band["reason"],
             },
             "pnl": {
                 "realized_pnl": round(self.realized_pnl, 2),
@@ -2824,4 +3207,15 @@ class DeltaNeutralStrangleEngine:
         }
 
 
-delta_neutral_engine = DeltaNeutralStrangleEngine()
+nifty_delta_neutral_engine = DeltaNeutralStrangleEngine(fixed_instrument="NIFTY")
+sensex_delta_neutral_engine = DeltaNeutralStrangleEngine(fixed_instrument="SENSEX")
+delta_neutral_engines: Dict[str, DeltaNeutralStrangleEngine] = {
+    "NIFTY": nifty_delta_neutral_engine,
+    "SENSEX": sensex_delta_neutral_engine,
+}
+delta_neutral_engine = nifty_delta_neutral_engine
+
+
+def get_delta_neutral_engine(instrument: Optional[str] = None) -> DeltaNeutralStrangleEngine:
+    inst = (instrument or "NIFTY").strip().upper()
+    return delta_neutral_engines.get(inst, nifty_delta_neutral_engine)

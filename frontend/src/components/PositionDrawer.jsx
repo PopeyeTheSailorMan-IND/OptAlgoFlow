@@ -551,6 +551,7 @@ export default function PositionDrawer({
   // Strategy Isolation counts & filtered positions
   const rangeflowCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'RANGEFLOW').length;
   const straddleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRADDLE').length;
+  const strangleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRANGLE').length;
   const vwapCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'VWAP').length;
   const deltaNeutralCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'DELTA_NEUTRAL').length;
   const martingaleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'MARTINGALE').length;
@@ -1152,6 +1153,19 @@ export default function PositionDrawer({
                       Straddle ({straddleCount})
                     </button>
                   )}
+                  {strangleCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedStrategy('STRANGLE')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                        selectedStrategy === 'STRANGLE'
+                          ? 'bg-indigo-600 text-white shadow-2xs'
+                          : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
+                      }`}
+                    >
+                      Strangle ({strangleCount})
+                    </button>
+                  )}
                   {rangeflowCount > 0 && (
                     <button
                       type="button"
@@ -1364,6 +1378,8 @@ export default function PositionDrawer({
                                       ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
                                       : pos.strategy_tag === 'STRADDLE'
                                       ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : pos.strategy_tag === 'STRANGLE'
+                                      ? 'bg-purple-100 text-purple-800 border border-purple-200'
                                       : 'bg-slate-100 text-slate-700'
                                   }`}
                                 >

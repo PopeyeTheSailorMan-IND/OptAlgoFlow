@@ -29,11 +29,13 @@ import {
 } from 'lucide-react';
 
 export default function DeltaNeutralView({
+  instrument = 'NIFTY',
   deltaNeutralData,
   apiBase = '',
   onStartAutomation,
   onStopAutomation,
   onSquareOffAll,
+  onBookPosition,
   onUpdateConfig,
   showToast
 }) {
@@ -41,6 +43,7 @@ export default function DeltaNeutralView({
   const isActive = Boolean(dn.is_active);
   const state = dn.state || 'IDLE';
   const schedule = dn.schedule || {};
+  const engineInst = String(instrument || dn.fixed_instrument || schedule.instrument || 'NIFTY').toUpperCase();
   const legs = dn.legs || {};
   const metrics = dn.metrics || { h_ltp: 0, l_ltp: 0, higher_side: null, lower_side: null, delta_diff_pct: 0, trigger_pct: 90 };
   const pnl = dn.pnl || { realized_pnl: 0, unrealized_pnl: 0, day_net_pnl: 0, total_expenses: 0, net_after_expenses: 0 };
@@ -69,7 +72,7 @@ export default function DeltaNeutralView({
   const customHolidays = dn.custom_holidays || [];
 
   const hasOpenLegs = Boolean(legs.short_ce || legs.short_pe || legs.hedge_ce || legs.hedge_pe);
-  const inst = schedule.instrument || 'NIFTY';
+  const inst = engineInst || schedule.instrument || 'NIFTY';
   const lotSize = schedule.lot_size || (inst === 'SENSEX' ? 20 : 65);
   const sessionDate = dn.session_date || new Date().toISOString().slice(0, 10);
 
@@ -77,6 +80,12 @@ export default function DeltaNeutralView({
   const [expenseRateInput, setExpenseRateInput] = useState(
     dn.expense_rate_pct !== undefined ? dn.expense_rate_pct : 0.13935
   );
+  const [profitLockPctInput, setProfitLockPctInput] = useState(
+    pnl.profit_lock_margin_pct !== undefined ? pnl.profit_lock_margin_pct : 0.75
+  );
+  const [bookCustomMode, setBookCustomMode] = useState('PCT'); // 'PCT' | 'LOTS'
+  const [bookCustomVal, setBookCustomVal] = useState('25');
+  const [bookingBusy, setBookingBusy] = useState(false);
   const [showExpenseDetails, setShowExpenseDetails] = useState(false);
   const [historyTab, setHistoryTab] = useState('adjustments'); // 'adjustments' | 'trades' | 'calendar' | 'closed' | 'sessions'
   const [showRulesModal, setShowRulesModal] = useState(false);
@@ -130,9 +139,15 @@ export default function DeltaNeutralView({
     }
   }, [dn.expense_rate_pct, dn.config_updated_at]);
 
+  useEffect(() => {
+    if (pnl.profit_lock_margin_pct !== undefined) {
+      setProfitLockPctInput(pnl.profit_lock_margin_pct);
+    }
+  }, [pnl.profit_lock_margin_pct, dn.config_updated_at]);
+
   const fetchCalendarData = useCallback(async () => {
     try {
-      const res = await fetch(`${apiBase}/api/delta-neutral/calendar`);
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar?instrument=${encodeURIComponent(engineInst)}`);
       const json = await res.json();
       if (json.success) {
         setCalendarData({ entries: json.entries || [], summary: json.summary || calendarSummary });
@@ -140,13 +155,17 @@ export default function DeltaNeutralView({
     } catch (err) {
       console.error('Failed to fetch Delta Neutral calendar:', err);
     }
-  }, [apiBase]);
+  }, [apiBase, engineInst]);
 
   const fetchTradeLogs = useCallback(async (dateFilterVal = tradeDateFilter) => {
     setLoadingTrades(true);
     try {
-      const q = dateFilterVal && dateFilterVal !== 'ALL' ? `?date=${encodeURIComponent(dateFilterVal)}` : '';
-      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs${q}`);
+      const params = new URLSearchParams();
+      params.set('instrument', engineInst);
+      if (dateFilterVal && dateFilterVal !== 'ALL') {
+        params.set('date', dateFilterVal);
+      }
+      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs?${params.toString()}`);
       const json = await res.json();
       if (json.success) {
         setHistoricalTrades(json.trades || []);
@@ -158,7 +177,7 @@ export default function DeltaNeutralView({
     } finally {
       setLoadingTrades(false);
     }
-  }, [apiBase, tradeDateFilter]);
+  }, [apiBase, engineInst, tradeDateFilter]);
 
   useEffect(() => {
     fetchCalendarData();
@@ -187,7 +206,7 @@ export default function DeltaNeutralView({
       case 'PAUSED':
         return { cls: 'bg-amber-100 text-amber-800 border-amber-300', label: 'PAUSED (OPEN LEGS)' };
       case 'PROFIT_LOCKED':
-        return { cls: 'bg-emerald-100 text-emerald-800 border-emerald-300', label: '0.75% MARGIN LOCKED' };
+        return { cls: 'bg-emerald-100 text-emerald-800 border-emerald-300', label: `${Number(pnl.profit_lock_margin_pct ?? 0.75)}% MARGIN LOCKED` };
       case 'EOD_SQUARED_OFF':
         return { cls: 'bg-indigo-100 text-indigo-800 border-indigo-300', label: '15:20 EOD EXIT' };
       case 'SQUARED_OFF':
@@ -275,6 +294,54 @@ export default function DeltaNeutralView({
     onUpdateConfig?.({ custom_holidays: customHolidays.filter((d) => d !== dateStr) });
   };
 
+  const activeOpenLots = Number(dn.active_lots || 0);
+
+  const handleSaveProfitLockPct = async () => {
+    const val = Number(profitLockPctInput);
+    if (!Number.isFinite(val) || val < 0.01 || val > 100) {
+      showToast?.('Invalid % Return', 'Enter a % return between 0.01% and 100%.', 'error');
+      return;
+    }
+    const clean = Math.round(val * 10000) / 10000;
+    const peakLots = Math.max(1, Number(dn.entry_lots || dn.active_lots || lotsInput || 1));
+    const projectedTarget = Math.round(peakLots * 100000 * (clean / 100) * 100) / 100;
+    if (isActive && state === 'IN_TRADE' && hasOpenLegs && Number(pnl.day_net_pnl || 0) >= projectedTarget) {
+      const ok = window.confirm(
+        `Setting target to ${clean}% (₹${projectedTarget.toLocaleString('en-IN')}) is at/below your current Day Net P&L (₹${Number(pnl.day_net_pnl || 0).toLocaleString('en-IN')}).\n\nThis will immediately trigger full profit booking on the next tick. Continue?`
+      );
+      if (!ok) return;
+    }
+    await onUpdateConfig?.({ profit_lock_margin_pct: clean });
+    showToast?.(
+      `${engineInst} Profit-Lock Updated`,
+      `Daily target set to ${clean}% (₹${projectedTarget.toLocaleString('en-IN')} on ${peakLots}L margin).`,
+      'success'
+    );
+  };
+
+  const handleBookClick = async (mode, rawVal) => {
+    if (!hasOpenLegs || bookingBusy) return;
+    const val = Number(rawVal);
+    if (!Number.isFinite(val) || val <= 0) {
+      showToast?.('Invalid Booking Input', mode === 'LOTS' ? 'Enter at least 1 lot.' : 'Enter a % between 1 and 100.', 'error');
+      return;
+    }
+    if (mode === 'LOTS' && val > activeOpenLots) {
+      showToast?.('Too Many Lots', `Only ${activeOpenLots} lot(s) open.`, 'error');
+      return;
+    }
+    if (mode === 'PCT' && val > 100) {
+      showToast?.('Invalid %', 'Booking % cannot exceed 100%.', 'error');
+      return;
+    }
+    setBookingBusy(true);
+    try {
+      await onBookPosition?.(mode, val);
+    } finally {
+      setBookingBusy(false);
+    }
+  };
+
   const handleSaveExpenseRate = async () => {
     const val = Math.max(0, Number(expenseRateInput) || 0);
     await onUpdateConfig?.({ expense_rate_pct: val });
@@ -286,10 +353,10 @@ export default function DeltaNeutralView({
   const handleSaveDayToCalendar = async (customPayload = null) => {
     setSavingCalendar(true);
     try {
-      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/save`, {
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/save?instrument=${encodeURIComponent(engineInst)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(customPayload || { date: sessionDate })
+        body: JSON.stringify({ ...(customPayload || { date: sessionDate }), instrument: engineInst })
       });
       const json = await res.json();
       if (json.success) {
@@ -308,7 +375,7 @@ export default function DeltaNeutralView({
 
   const handleDeleteCalendarEntry = async (dateStr) => {
     try {
-      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/${encodeURIComponent(dateStr)}`, {
+      const res = await fetch(`${apiBase}/api/delta-neutral/calendar/${encodeURIComponent(dateStr)}?instrument=${encodeURIComponent(engineInst)}`, {
         method: 'DELETE'
       });
       const json = await res.json();
@@ -324,7 +391,11 @@ export default function DeltaNeutralView({
   const handleSaveTradeLogsCsv = async () => {
     setSavingCsv(true);
     try {
-      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs/save-csv`, { method: 'POST' });
+      const res = await fetch(`${apiBase}/api/delta-neutral/trade-logs/save-csv?instrument=${encodeURIComponent(engineInst)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instrument: engineInst })
+      });
       const json = await res.json();
       if (json.success) {
         await fetchTradeLogs(tradeDateFilter);
@@ -343,21 +414,23 @@ export default function DeltaNeutralView({
 
   const handleDownloadCsv = (scope = 'all', specificDate = null) => {
     const params = new URLSearchParams();
+    params.set('instrument', engineInst);
     if (specificDate && specificDate !== 'ALL') {
       params.set('date', specificDate);
     } else {
       params.set('scope', scope);
     }
     const url = `${apiBase}/api/delta-neutral/trade-logs/csv?${params.toString()}`;
+    const prefix = `delta_neutral_${engineInst.toLowerCase()}_trade_logs`;
     const link = document.createElement('a');
     link.href = url;
     link.setAttribute(
       'download',
       specificDate && specificDate !== 'ALL'
-        ? `delta_neutral_trade_logs_${specificDate}.csv`
+        ? `${prefix}_${specificDate}.csv`
         : scope === 'today'
-          ? `delta_neutral_trade_logs_${sessionDate}.csv`
-          : 'delta_neutral_trade_logs_all.csv'
+          ? `${prefix}_${sessionDate}.csv`
+          : `${prefix}_all.csv`
     );
     document.body.appendChild(link);
     link.click();
@@ -597,8 +670,13 @@ export default function DeltaNeutralView({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-lg font-black text-slate-900 tracking-tight">
-                    Delta Neutral Strangle
+                    {engineInst} Delta Neutral Strangle
                   </h2>
+                  <span className={`text-[10px] font-black px-2 py-0.5 rounded-full tracking-wider ${
+                    engineInst === 'SENSEX' ? 'bg-purple-600 text-white' : 'bg-blue-600 text-white'
+                  }`}>
+                    {engineInst}
+                  </span>
                   <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-600 text-white tracking-wider">
                     PURE XTS LIVE
                   </span>
@@ -863,12 +941,15 @@ export default function DeltaNeutralView({
               <strong className="text-slate-900">
                 {floorActive
                   ? `FLOOR PAUSED (H < ₹${premiumFloor.toFixed(2)})`
-                  : adjCount === 0
-                    ? '#1 AGGRESSIVE (Roll Lower)'
+                  : (metrics.next_adj_mode || (adjCount === 0 ? 'AGGRESSIVE' : 'CONSERVATIVE')) === 'AGGRESSIVE'
+                    ? `#${adjCount + 1} AGGRESSIVE (Roll Lower)`
                     : `#${adjCount + 1} CONSERVATIVE (1-Strike + Skip Same)`}
               </strong>
             </span>
             <span className="font-bold text-emerald-700">
+              {Number(metrics.hybrid_ceiling || 0) > 0
+                ? `${metrics.hybrid_window_label || ''} Ceil ₹${Number(metrics.hybrid_ceiling).toFixed(2)} · `
+                : '13:00+ Cons · '}
               Floor ₹{premiumFloor.toFixed(2)} · 0s CD
             </span>
           </div>
@@ -925,18 +1006,39 @@ export default function DeltaNeutralView({
                 </div>
               )}
             </div>
-            <div className="text-right space-y-1">
+            <div className="text-right space-y-1.5">
               {profitLockTarget > 0 && (
                 <div
                   className="text-[11px] font-mono"
                   title={`${profitLockMarginPct}% of ₹${deployedMargin.toLocaleString('en-IN')} Margin (₹1,00,000/Lot)`}
                 >
                   <span className="font-bold text-emerald-700">
-                    {profitLockMarginPct}% Margin Lock: {formatInr(profitLockTarget)}
+                    {profitLockMarginPct}% Lock: {formatInr(profitLockTarget)}
                   </span>
                   <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
                 </div>
               )}
+              <div className="flex items-center justify-end gap-1">
+                <span className="text-[10px] font-bold text-slate-500">Target %</span>
+                <input
+                  type="number"
+                  min={0.01}
+                  max={100}
+                  step="0.05"
+                  value={profitLockPctInput}
+                  onChange={(e) => setProfitLockPctInput(e.target.value)}
+                  className="w-16 px-1.5 py-0.5 text-[11px] font-mono font-bold bg-white border border-slate-300 rounded-md text-right"
+                  title="Manual % Return for full day booking (editable even during running position)"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveProfitLockPct}
+                  className="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold hover:bg-emerald-700"
+                  title="Update % Return Profit-Lock target live"
+                >
+                  Set
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowExpenseDetails((v) => !v)}
@@ -1035,9 +1137,68 @@ export default function DeltaNeutralView({
               Active 4-Leg Structure
             </h3>
             <span className="text-[11px] text-slate-500 font-medium">
-              (Skip same lower strike · Floor 30% min_p · 75% Profit-Lock · Fixed morning hedges)
+              (Skip same lower strike · Floor 30% min_p · {profitLockMarginPct}% Profit-Lock · Fixed morning hedges)
             </span>
           </div>
+
+          {hasOpenLegs && (
+            <div className="flex flex-wrap items-center gap-1.5 bg-slate-100/90 border border-slate-200 rounded-xl px-2.5 py-1.5">
+              <span className="text-[10px] font-black uppercase text-slate-600 mr-1">
+                Book ({activeOpenLots}L open):
+              </span>
+              {[25, 50, 100].map((pct) => {
+                const disabledPartial = pct < 100 && activeOpenLots <= 1;
+                const estLots = pct === 100 ? activeOpenLots : Math.max(1, Math.min(activeOpenLots, Math.round(activeOpenLots * (pct / 100))));
+                return (
+                  <button
+                    key={pct}
+                    type="button"
+                    disabled={bookingBusy || submitting || disabledPartial}
+                    onClick={() => handleBookClick('PCT', pct)}
+                    title={disabledPartial ? 'Need ≥ 2 lots open for partial booking' : `Book ${pct}% (${estLots}L)`}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-black transition-all disabled:opacity-40 ${
+                      pct === 100
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-white hover:bg-amber-50 text-amber-800 border border-amber-300'
+                    }`}
+                  >
+                    {pct}%{activeOpenLots > 1 ? ` (${estLots}L)` : ''}
+                  </button>
+                );
+              })}
+
+              <div className="flex items-center gap-1 pl-1.5 ml-1 border-l border-slate-300">
+                <select
+                  value={bookCustomMode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value;
+                    setBookCustomMode(nextMode);
+                    setBookCustomVal(nextMode === 'LOTS' ? '1' : '25');
+                  }}
+                  className="bg-white border border-slate-300 rounded-md px-1.5 py-0.5 text-[10px] font-bold text-slate-700"
+                >
+                  <option value="PCT">Custom %</option>
+                  <option value="LOTS">Lots</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={bookCustomMode === 'LOTS' ? Math.max(1, activeOpenLots) : 100}
+                  value={bookCustomVal}
+                  onChange={(e) => setBookCustomVal(e.target.value)}
+                  className="w-14 px-1.5 py-0.5 text-[11px] font-mono font-bold bg-white border border-slate-300 rounded-md text-right"
+                />
+                <button
+                  type="button"
+                  disabled={bookingBusy || submitting}
+                  onClick={() => handleBookClick(bookCustomMode, bookCustomVal)}
+                  className="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black disabled:opacity-40"
+                >
+                  {bookingBusy ? '...' : 'Book'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {renderLegCard('CE Short Leg', legs.short_ce, false)}
@@ -1751,13 +1912,11 @@ export default function DeltaNeutralView({
             </div>
             <div className="space-y-3 text-xs text-slate-700 leading-relaxed">
               <div>
-                <div className="font-black text-slate-900 mb-1">1. Weekday Schedule & Holiday Shift</div>
+                <div className="font-black text-slate-900 mb-1">1. Independent NIFTY &amp; SENSEX Schedules (Holiday Shift Supported)</div>
                 <ul className="list-disc pl-5 space-y-0.5">
-                  <li><strong>Monday:</strong> NIFTY ₹15–₹18 (±600) — shifts to ₹10–₹12 if Tuesday is a Holiday</li>
-                  <li><strong>Tuesday:</strong> NIFTY ₹10–₹12 (±600) — compulsory NIFTY even if Wednesday is a Holiday</li>
-                  <li><strong>Wednesday:</strong> SENSEX ₹30–₹36 (±1500) — shifts to ₹20–₹24 if Thursday is a Holiday</li>
-                  <li><strong>Thursday:</strong> SENSEX ₹20–₹24 (±1500) — compulsory SENSEX even if Friday is a Holiday</li>
-                  <li><strong>Friday:</strong> NIFTY ₹20–₹24 (±600) — shifts to ₹15–₹18 if Monday is a Holiday</li>
+                  <li><strong>NIFTY (±600 Hedge, 50 Step):</strong> Mon ₹15–₹18 · Tue (Expiry) ₹10–₹12 · Wed ₹30–₹36 · Thu ₹25–₹30 · Fri ₹20–₹24</li>
+                  <li><strong>SENSEX (±1500 Hedge, 100 Step):</strong> Mon ₹50–₹60 · Tue ₹40–₹48 · Wed ₹30–₹36 · Thu (Expiry) ₹20–₹24 · Fri ₹60–₹72</li>
+                  <li><strong>Next-Day Holiday Shift:</strong> Non-expiry days automatically step down to the next trading day&apos;s lower range when tomorrow is a holiday.</li>
                 </ul>
               </div>
               <div>
@@ -1767,17 +1926,24 @@ export default function DeltaNeutralView({
               <div>
                 <div className="font-black text-slate-900 mb-1">3. ±90% Trigger, 30% Micro-Floor &amp; Skip Same Lower Strike (0s Cooldown)</div>
                 <ul className="list-disc pl-5 space-y-0.5">
-                  <li><strong>Micro-Premium Floor:</strong> <code>floor = 0.30 × min_p</code> (₹3.00 Tue NIFTY, ₹4.50 Mon, ₹6.00 Fri/Thu, ₹9.00 Wed). If <code>H &lt; floor</code>, adjustments pause to avoid micro-churn and let remaining theta decay.</li>
+                  <li><strong>Micro-Premium Floor:</strong> <code>floor = 0.30 × min_p</code> (e.g. ₹3.00 Tue NIFTY, ₹4.50 Mon, ₹6.00 Fri/Thu, ₹9.00 Wed). If <code>H &lt; floor</code>, adjustments pause to avoid micro-churn and let remaining theta decay.</li>
                   <li><strong>Trigger:</strong> <code>H ≥ floor</code> and <code>((H − L) / L) × 100 ≥ 90.0%</code> evaluated continuously (0s cooldown, no strike exclusion).</li>
                   <li><strong>Adjustment #1 (AGGRESSIVE):</strong> Close lower-LTP short leg, sell fresh OTM strike on that side closest to <code>H</code> (skip if same strike).</li>
-                  <li><strong>Adjustments #2, #3… (CONSERVATIVE):</strong> Step Higher side literally <strong>1 strike further OTM</strong> (<code>+50/+100</code> CE, <code>−50/−100</code> PE) → match Lower-side OTM strike to that new Higher leg's live LTP (tie-break: higher premium).</li>
+                  <li><strong>Adjustments #2+ (Time-Band Hybrid Switching):</strong>
+                    <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
+                      <li><strong>09:16–11:00 IST (Morning):</strong> Ceiling = <code>1.40 × min_p</code> (e.g. ₹14 Tue NIFTY, ₹28 Thu SENSEX). If <code>H ≤ Ceiling</code> → <strong>AGGRESSIVE</strong> (hold <code>H</code>, roll <code>L</code> in); if <code>H &gt; Ceiling</code> → <strong>CONSERVATIVE</strong>.</li>
+                      <li><strong>11:00–13:00 IST (Midday):</strong> Ceiling = <code>1.10 × min_p</code> (e.g. ₹11 Tue NIFTY, ₹22 Thu SENSEX). If <code>H ≤ Ceiling</code> → <strong>AGGRESSIVE</strong>; if <code>H &gt; Ceiling</code> → <strong>CONSERVATIVE</strong>.</li>
+                      <li><strong>13:00–15:20 IST (Afternoon):</strong> Always <strong>CONSERVATIVE</strong> down to the 30% Micro-Floor.</li>
+                    </ul>
+                  </li>
+                  <li><strong>CONSERVATIVE Mode:</strong> Step Higher side literally <strong>1 strike further OTM</strong> (<code>+50/+100</code> CE, <code>−50/−100</code> PE) → match Lower-side OTM strike to that new Higher leg&apos;s live LTP (tie-break: higher premium).</li>
                   <li><strong>Skip Same Lower Strike:</strong> If the matched Lower strike equals the existing Lower strike, keep it open (0 exit/re-entry orders on that side) and only roll the Higher leg.</li>
                   <li>If the stepped Higher short leg reaches its morning hedge strike, the engine buys a shifted hedge <strong>1 strike further OTM first</strong>, then closes the old hedge &amp; replaced shorts, and sells the new shorts.</li>
                 </ul>
               </div>
               <div>
-                <div className="font-black text-slate-900 mb-1">4. 0.75% Margin Profit-Lock &amp; 15:20:00 IST EOD Exit (Pure XTS Live)</div>
-                <p><strong>0.75% Margin Profit-Lock:</strong> Margin is calculated at <strong>₹1,00,000 per lot</strong>. If <code>day_net_pnl ≥ 0.75% × (Lots × ₹1,00,000)</code> (₹750 per lot) at any time, automatically squares off all legs (Short legs first, then Hedges) and stops for the day. <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
+                <div className="font-black text-slate-900 mb-1">4. Editable % Margin Profit-Lock, Partial Booking &amp; 15:20:00 IST EOD Exit</div>
+                <p><strong>Editable Profit-Lock % (Default 0.75%):</strong> Margin is calculated at <strong>₹1,00,000 per lot</strong>. You can update the Target % anytime (including mid-trade). If <code>day_net_pnl ≥ Target% × (Peak Lots × ₹1,00,000)</code>, all legs square off automatically (Shorts first, then Hedges). <strong>Partial Booking:</strong> Book 25%, 50%, 100%, Custom %, or Custom Lots anytime while running (Shorts closed first, then Hedges). <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
               </div>
             </div>
           </div>

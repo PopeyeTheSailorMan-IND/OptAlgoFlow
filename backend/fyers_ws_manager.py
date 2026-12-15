@@ -191,9 +191,10 @@ class FyersWebSocketManager:
         except Exception:
             pass
         try:
-            from delta_neutral_engine import delta_neutral_engine
-            for fs in delta_neutral_engine.get_locked_fyers_symbols():
-                pos_symbols.add(fs)
+            from delta_neutral_engine import delta_neutral_engines
+            for dn_eng in delta_neutral_engines.values():
+                for fs in dn_eng.get_locked_fyers_symbols():
+                    pos_symbols.add(fs)
         except Exception:
             pass
         return list(pos_symbols)

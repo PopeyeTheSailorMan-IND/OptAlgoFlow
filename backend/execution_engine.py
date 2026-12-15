@@ -10,8 +10,10 @@ from pathlib import Path
 
 from config import settings, BASE_DIR
 from models import (
-    OrderRequest, StraddleOrderRequest, PositionItem, RollPositionRequest,
-    TargetSLRequest, StraddleRuleRequest, StraddleBookNowRequest
+    OrderRequest, StraddleOrderRequest, StrangleOrderRequest,
+    PositionItem, RollPositionRequest, TargetSLRequest,
+    StraddleRuleRequest, StraddleBookNowRequest,
+    StrangleRuleRequest, StrangleBookNowRequest,
 )
 from instrument_master import instrument_master
 from telegram_notifier import telegram_notifier
@@ -39,9 +41,11 @@ class ExecutionEngine:
         self.paper_trades_file = self.data_dir / "paper_trades.json"
         self.live_targets_file = self.data_dir / "live_targets_sl.json"
         self.live_straddle_rules_file = self.data_dir / "live_straddle_targets_sl.json"
+        self.live_strangle_rules_file = self.data_dir / "live_strangle_targets_sl.json"
         self.global_targets_file = self.data_dir / "global_targets_sl.json"
         self.live_targets_sl: Dict[str, Dict] = {}
         self.live_straddle_rules: List[Dict[str, Any]] = []
+        self.live_strangle_rules: List[Dict[str, Any]] = []
         self._straddle_book_locks: Dict[str, asyncio.Lock] = {}
         self.paper_initial_capital = 1000000.0  # Default ₹10 Lakhs Virtual Paper Capital
         self.global_targets_sl: Dict[str, Dict[str, Any]] = {
@@ -60,6 +64,7 @@ class ExecutionEngine:
         self._load_persisted_paper_state()
         self._load_persisted_live_targets_sl()
         self._load_persisted_live_straddle_rules()
+        self._load_persisted_live_strangle_rules()
         self._load_persisted_global_targets_sl()
 
     def record_ui_order_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -145,26 +150,43 @@ class ExecutionEngine:
         except Exception as e:
             print(f"[ExecutionEngine] Error saving live Target/SL state: {e}")
 
+    def _load_rules_list(self, file_path: Path, label: str) -> List[Dict[str, Any]]:
+        """Loads persisted combined Target/SL rules list from disk."""
+        try:
+            if file_path.exists():
+                with open(file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                rules = data if isinstance(data, list) else []
+                print(f"[ExecutionEngine] Loaded {len(rules)} live {label} Target/SL rule(s) from disk.")
+                return rules
+        except Exception as e:
+            print(f"[ExecutionEngine] Error loading live {label} Target/SL state: {e}")
+        return []
+
+    def _save_rules_list(self, file_path: Path, rules: List[Dict[str, Any]], label: str) -> None:
+        """Saves active live combined Target/SL rules list to disk."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(rules, f, indent=2)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error saving live {label} Target/SL state: {e}")
+
     def _load_persisted_live_straddle_rules(self):
         """Loads persisted combined straddle Target/SL rules from disk."""
-        try:
-            if self.live_straddle_rules_file.exists():
-                with open(self.live_straddle_rules_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                self.live_straddle_rules = data if isinstance(data, list) else []
-                print(f"[ExecutionEngine] Loaded {len(self.live_straddle_rules)} live Straddle Target/SL rule(s) from disk.")
-        except Exception as e:
-            print(f"[ExecutionEngine] Error loading live Straddle Target/SL state: {e}")
-            self.live_straddle_rules = []
+        self.live_straddle_rules = self._load_rules_list(self.live_straddle_rules_file, "Straddle")
 
     def _save_persisted_live_straddle_rules(self):
         """Saves active live combined straddle Target/SL rules to disk."""
-        try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.live_straddle_rules_file, "w", encoding="utf-8") as f:
-                json.dump(self.live_straddle_rules, f, indent=2)
-        except Exception as e:
-            print(f"[ExecutionEngine] Error saving live Straddle Target/SL state: {e}")
+        self._save_rules_list(self.live_straddle_rules_file, self.live_straddle_rules, "Straddle")
+
+    def _load_persisted_live_strangle_rules(self):
+        """Loads persisted combined strangle Target/SL rules from disk."""
+        self.live_strangle_rules = self._load_rules_list(self.live_strangle_rules_file, "Strangle")
+
+    def _save_persisted_live_strangle_rules(self):
+        """Saves active live combined strangle Target/SL rules to disk."""
+        self._save_rules_list(self.live_strangle_rules_file, self.live_strangle_rules, "Strangle")
 
     def _sync_legacy_global_attrs(self):
         live_cfg = self.global_targets_sl["live"]
@@ -538,9 +560,10 @@ class ExecutionEngine:
                 if "RANGEFLOW" in u_tag: strategy_name = "RANGEFLOW"
                 elif "DELTA_NEUTRAL" in u_tag: strategy_name = "DELTA_NEUTRAL"
                 elif "STRADDLE" in u_tag: strategy_name = "STRADDLE"
+                elif "STRANGLE" in u_tag: strategy_name = "STRANGLE"
                 else: strategy_name = u_tag
                 
-            MAX_STRATEGY_LOTS = {"RANGEFLOW": 10, "DELTA_NEUTRAL": 500, "STRADDLE": 500, "MARTINGALE": 500, "MANUAL": 500}
+            MAX_STRATEGY_LOTS = {"RANGEFLOW": 10, "DELTA_NEUTRAL": 500, "STRADDLE": 500, "STRANGLE": 500, "MARTINGALE": 500, "MANUAL": 500}
             lot_cap = MAX_STRATEGY_LOTS.get(strategy_name, 500)
             if req.lots > lot_cap:
                 err_msg = f"Pre-Trade Risk Violation: {strategy_name} lots ({req.lots}) exceeds allocated limit ({lot_cap} lots)."
@@ -761,94 +784,166 @@ class ExecutionEngine:
         - STRICT GATE: If any BUY hedge leg fails, main CE and PE SELL legs are ABORTED immediately.
         - Immediately fires CE and PE SELL legs concurrently once hedges are verified placed.
         """
-        instrument = self.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
-        req.instrument = instrument
-        action = req.action.upper()
-        lot_size = self.get_lot_size(instrument, req.strike, req.ce_symbol or req.pe_symbol)
-        # Strictly compute quantity from lots × instrument lot_size (65 for NIFTY, 20 for SENSEX)
-        if req.lots and req.lots > 0:
-            total_qty = req.lots * lot_size
+        return await self._execute_paired_legs_order(
+            pair_type="STRADDLE",
+            instrument=req.instrument,
+            ce_strike=req.strike,
+            pe_strike=req.strike,
+            ce_symbol=req.ce_symbol,
+            pe_symbol=req.pe_symbol,
+            ce_ltp=req.ce_ltp,
+            pe_ltp=req.pe_ltp,
+            action=req.action,
+            lots=req.lots,
+            qty=req.qty,
+            use_hedge=req.use_hedge,
+            hedge_distance=req.hedge_distance,
+            hedge_ce_symbol=req.hedge_ce_symbol,
+            hedge_pe_symbol=req.hedge_pe_symbol,
+            hedge_ce_ltp=req.hedge_ce_ltp,
+            hedge_pe_ltp=req.hedge_pe_ltp,
+            is_paper=req.is_paper,
+        )
+
+    async def execute_strangle_order(self, req: StrangleOrderRequest) -> Dict:
+        """
+        Executes Strangle (distinct PE & CE strikes):
+        - If HEDGE is active and action is SELL: fires BUY OTM hedge legs relative to each short leg FIRST.
+        - Immediately fires CE and PE legs concurrently.
+        """
+        return await self._execute_paired_legs_order(
+            pair_type="STRANGLE",
+            instrument=req.instrument,
+            ce_strike=req.ce_strike,
+            pe_strike=req.pe_strike,
+            ce_symbol=req.ce_symbol,
+            pe_symbol=req.pe_symbol,
+            ce_ltp=req.ce_ltp,
+            pe_ltp=req.pe_ltp,
+            action=req.action,
+            lots=req.lots,
+            qty=req.qty,
+            use_hedge=req.use_hedge,
+            hedge_distance=req.hedge_distance,
+            hedge_ce_symbol=req.hedge_ce_symbol,
+            hedge_pe_symbol=req.hedge_pe_symbol,
+            hedge_ce_ltp=req.hedge_ce_ltp,
+            hedge_pe_ltp=req.hedge_pe_ltp,
+            is_paper=req.is_paper,
+        )
+
+    async def _execute_paired_legs_order(
+        self,
+        *,
+        pair_type: str,
+        instrument: str,
+        ce_strike: int,
+        pe_strike: int,
+        ce_symbol: str,
+        pe_symbol: str,
+        ce_ltp: float,
+        pe_ltp: float,
+        action: str,
+        lots: int,
+        qty: Optional[int],
+        use_hedge: bool,
+        hedge_distance: Optional[int],
+        hedge_ce_symbol: Optional[str],
+        hedge_pe_symbol: Optional[str],
+        hedge_ce_ltp: Optional[float],
+        hedge_pe_ltp: Optional[float],
+        is_paper: bool,
+    ) -> Dict:
+        """Shared execution pipeline for 1-Click Straddle & Strangle orders with optional auto-hedging."""
+        instrument = self.resolve_instrument(instrument, ce_strike or pe_strike, ce_symbol or pe_symbol)
+        action = action.upper()
+        lot_size = self.get_lot_size(instrument, ce_strike or pe_strike, ce_symbol or pe_symbol)
+        if lots and lots > 0:
+            total_qty = lots * lot_size
         else:
-            total_qty = req.qty or lot_size
+            total_qty = qty or lot_size
             if total_qty % lot_size != 0:
                 total_qty = max(lot_size, (total_qty // lot_size) * lot_size)
         product_type = settings.PRODUCT_TYPES.get(instrument, "INTRADAY")
-        
+
         hedge_orders = []
         hedge_tasks = []
         hedge_syms = []
-        
-        # 1. Fire BUY hedge orders FIRST, then immediately dispatch CE & PE SELL legs concurrently
-        if req.use_hedge and action == "SELL":
+
+        # 1. Fire BUY hedge orders FIRST, then immediately dispatch CE & PE legs concurrently
+        if use_hedge and action == "SELL":
             step = 100 if instrument == "SENSEX" else 50
-            offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
-            ce_hedge_strike = req.strike + (offset * step)
-            pe_hedge_strike = req.strike - (offset * step)
-            
-            if not req.hedge_ce_symbol:
+            offset = hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+            ce_hedge_strike = ce_strike + (offset * step)
+            pe_hedge_strike = pe_strike - (offset * step)
+
+            if not hedge_ce_symbol:
                 contract_ce = instrument_master.find_contract(instrument, ce_hedge_strike, "CE")
-                req.hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{instrument} {ce_hedge_strike} CE"
-            req.hedge_ce_ltp = self._resolve_hedge_ltp_fast(instrument, ce_hedge_strike, "CE", req.hedge_ce_ltp)
+                hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{instrument} {ce_hedge_strike} CE"
+            resolved_ce_h_ltp = self._resolve_hedge_ltp_fast(instrument, ce_hedge_strike, "CE", hedge_ce_ltp)
 
-            if not req.hedge_pe_symbol:
+            if not hedge_pe_symbol:
                 contract_pe = instrument_master.find_contract(instrument, pe_hedge_strike, "PE")
-                req.hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{instrument} {pe_hedge_strike} PE"
-            req.hedge_pe_ltp = self._resolve_hedge_ltp_fast(instrument, pe_hedge_strike, "PE", req.hedge_pe_ltp)
+                hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{instrument} {pe_hedge_strike} PE"
+            resolved_pe_h_ltp = self._resolve_hedge_ltp_fast(instrument, pe_hedge_strike, "PE", hedge_pe_ltp)
 
-            if req.hedge_ce_symbol:
-                hedge_syms.append(req.hedge_ce_symbol)
+            if hedge_ce_symbol:
+                hedge_syms.append(hedge_ce_symbol)
                 hedge_tasks.append(asyncio.create_task(self._execute_single_leg(
-                    symbol=req.hedge_ce_symbol,
+                    symbol=hedge_ce_symbol,
                     action="BUY",
                     qty=total_qty,
-                    ltp=max(0.5, req.hedge_ce_ltp or 5.0),
+                    ltp=max(0.5, resolved_ce_h_ltp or 5.0),
                     product_type=product_type,
                     instrument=instrument,
-                    is_paper=req.is_paper,
+                    is_paper=is_paper,
                     tag="HEDGE_CE",
-                    strike=ce_hedge_strike
+                    strike=ce_hedge_strike,
+                    opt_type="CE"
                 )))
-            if req.hedge_pe_symbol:
-                hedge_syms.append(req.hedge_pe_symbol)
+            if hedge_pe_symbol:
+                hedge_syms.append(hedge_pe_symbol)
                 hedge_tasks.append(asyncio.create_task(self._execute_single_leg(
-                    symbol=req.hedge_pe_symbol,
+                    symbol=hedge_pe_symbol,
                     action="BUY",
                     qty=total_qty,
-                    ltp=max(0.5, req.hedge_pe_ltp or 5.0),
+                    ltp=max(0.5, resolved_pe_h_ltp or 5.0),
                     product_type=product_type,
                     instrument=instrument,
-                    is_paper=req.is_paper,
+                    is_paper=is_paper,
                     tag="HEDGE_PE",
-                    strike=pe_hedge_strike
+                    strike=pe_hedge_strike,
+                    opt_type="PE"
                 )))
 
             if hedge_tasks:
-                print(f"[ExecutionEngine] 🛡️ STRADDLE AUTO-HEDGE: Firing {len(hedge_tasks)} BUY hedge leg(s) FIRST, dispatching CE & PE SELL legs immediately...")
-                # Yield briefly (20ms live / 0ms paper) so BUY hedge requests leave socket strictly before SELL legs
-                await asyncio.sleep(0 if req.is_paper else 0.02)
+                print(f"[ExecutionEngine] 🛡️ {pair_type} AUTO-HEDGE: Firing {len(hedge_tasks)} BUY hedge leg(s) FIRST, dispatching CE & PE SELL legs immediately...")
+                await asyncio.sleep(0 if is_paper else 0.02)
 
-        # 2. Main Straddle Orders (CE + PE legs) - run concurrently with hedge tasks
+        tag_base = f"STRADDLE_{ce_strike}" if pair_type == "STRADDLE" else f"STRANGLE_{pe_strike}_{ce_strike}"
         ce_task = asyncio.create_task(self._execute_single_leg(
-            symbol=req.ce_symbol,
+            symbol=ce_symbol,
             action=action,
             qty=total_qty,
-            ltp=max(0.5, req.ce_ltp),
+            ltp=max(0.5, ce_ltp),
             product_type=product_type,
             instrument=instrument,
-            is_paper=req.is_paper,
-            tag=f"STRADDLE_{req.strike}_CE",
-            strike=req.strike
+            is_paper=is_paper,
+            tag=f"{tag_base}_CE",
+            strike=ce_strike,
+            opt_type="CE"
         ))
         pe_task = asyncio.create_task(self._execute_single_leg(
-            symbol=req.pe_symbol,
+            symbol=pe_symbol,
             action=action,
             qty=total_qty,
-            ltp=max(0.5, req.pe_ltp),
+            ltp=max(0.5, pe_ltp),
             product_type=product_type,
             instrument=instrument,
-            is_paper=req.is_paper,
-            tag=f"STRADDLE_{req.strike}_PE",
-            strike=req.strike
+            is_paper=is_paper,
+            tag=f"{tag_base}_PE",
+            strike=pe_strike,
+            opt_type="PE"
         ))
 
         all_results = await asyncio.gather(*hedge_tasks, ce_task, pe_task, return_exceptions=True)
@@ -883,22 +978,27 @@ class ExecutionEngine:
                 return ok, {"success": ok, "symbol": sym, "action": action, "slices": slices_res, "error": err}
             return False, {"success": False, "symbol": sym, "action": action, "slices": [], "error": str(slices_res)}
 
-        ce_ok, ce_order = _eval_leg(ce_slices, req.ce_symbol)
-        pe_ok, pe_order = _eval_leg(pe_slices, req.pe_symbol)
+        ce_ok, ce_order = _eval_leg(ce_slices, ce_symbol)
+        pe_ok, pe_order = _eval_leg(pe_slices, pe_symbol)
         overall_ok = (not has_hedge_failure) and ce_ok and pe_ok
         errs = hedge_errs + [o["error"] for o in (ce_order, pe_order) if not o["success"] and o.get("error")]
 
-        return {
+        resp: Dict[str, Any] = {
             "success": overall_ok,
-            "straddle_strike": req.strike,
             "action": action,
-            "lots": req.lots,
+            "lots": lots,
             "qty": total_qty,
             "ce_order": ce_order,
             "pe_order": pe_order,
             "hedge_orders": hedge_orders,
-            "message": " | ".join(errs) if errs else "Straddle executed"
+            "message": " | ".join(errs) if errs else f"{pair_type.capitalize()} executed"
         }
+        if pair_type == "STRADDLE":
+            resp["straddle_strike"] = ce_strike
+        else:
+            resp["pe_strike"] = pe_strike
+            resp["ce_strike"] = ce_strike
+        return resp
 
     def _update_paper_position(
         self,
@@ -920,6 +1020,7 @@ class ExecutionEngine:
             u_tag = strategy_tag.upper()
             if "RANGEFLOW" in u_tag: norm_tag = "RANGEFLOW"
             elif "STRADDLE" in u_tag: norm_tag = "STRADDLE"
+            elif "STRANGLE" in u_tag: norm_tag = "STRANGLE"
             elif "MARTINGALE" in u_tag: norm_tag = "MARTINGALE"
             elif "VWAP" in u_tag: norm_tag = "VWAP"
             elif "MANUAL" in u_tag: norm_tag = "MANUAL"
@@ -1245,9 +1346,12 @@ class ExecutionEngine:
                                 tag="LIVE_SL_EXIT"
                             )))
 
-        # 3. Check Combined Straddle Target & SL Rules (Live mode only)
-        if self.live_straddle_rules and self.xts_client and self.xts_client.cached_positions:
-            self._evaluate_live_straddle_rules(price_map)
+        # 3. Check Combined Straddle & Strangle Target & SL Rules (Live mode only)
+        if self.xts_client and self.xts_client.cached_positions:
+            if self.live_straddle_rules:
+                self._evaluate_live_straddle_rules(price_map)
+            if self.live_strangle_rules:
+                self._evaluate_live_strangle_rules(price_map)
 
     def get_positions(self, is_paper: bool = True) -> List[PositionItem]:
         if is_paper:
@@ -1289,11 +1393,12 @@ class ExecutionEngine:
         except Exception:
             pass
         try:
-            from delta_neutral_engine import delta_neutral_engine
-            for leg_key in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
-                leg = delta_neutral_engine.legs.get(leg_key)
-                if leg and leg.get("symbol") == symbol:
-                    return "DELTA_NEUTRAL"
+            from delta_neutral_engine import delta_neutral_engines
+            for dn_eng in delta_neutral_engines.values():
+                for leg_key in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
+                    leg = dn_eng.legs.get(leg_key)
+                    if leg and leg.get("symbol") == symbol:
+                        return "DELTA_NEUTRAL"
         except Exception:
             pass
         if hasattr(self, "order_logs"):
@@ -1304,6 +1409,8 @@ class ExecutionEngine:
                         return "DELTA_NEUTRAL"
                     if "STRADDLE" in ltag:
                         return "STRADDLE"
+                    if "STRANGLE" in ltag:
+                        return "STRANGLE"
                     if "RANGEFLOW" in ltag:
                         return "RANGEFLOW"
                     if "MARTINGALE" in ltag:
@@ -2316,6 +2423,8 @@ class ExecutionEngine:
             return "DELTA_NEUTRAL"
         if "STRADDLE" in u_tag:
             return "STRADDLE"
+        if "STRANGLE" in u_tag:
+            return "STRANGLE"
         if "MARTINGALE" in u_tag:
             return "MARTINGALE"
         if "VWAP" in u_tag:
@@ -2610,14 +2719,20 @@ class ExecutionEngine:
             ltp = float(fallback_ltp)
         return ltp
 
-    def _find_live_short_straddle_legs(self, instrument: str, strike: int) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Finds open live XTS short CE and short PE raw positions for (instrument, strike)."""
+    def _find_live_short_pair_legs(
+        self,
+        instrument: str,
+        ce_strike: int,
+        pe_strike: int,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Finds open live XTS short CE (at ce_strike) and short PE (at pe_strike) raw positions."""
         if not self.xts_client or not self.xts_client.cached_positions:
             return None, None
         ce_pos = None
         pe_pos = None
         target_inst = instrument.upper()
-        target_strike = int(strike)
+        target_ce = int(ce_strike)
+        target_pe = int(pe_strike)
         for p in self.xts_client.cached_positions:
             net_qty = int(float(p.get("Quantity", p.get("OpenPositionQuantity", 0))))
             if net_qty >= 0:
@@ -2628,29 +2743,34 @@ class ExecutionEngine:
             if pos_inst != target_inst:
                 continue
             stk, opt_type = self._parse_strike_and_opt(sym)
-            if stk != target_strike:
+            if stk is None:
                 continue
-            if opt_type == "CE" and ce_pos is None:
+            if opt_type == "CE" and stk == target_ce and ce_pos is None:
                 ce_pos = p
-            elif opt_type == "PE" and pe_pos is None:
+            elif opt_type == "PE" and stk == target_pe and pe_pos is None:
                 pe_pos = p
         return ce_pos, pe_pos
 
-    def _find_live_hedge_legs(
+    def _find_live_short_straddle_legs(self, instrument: str, strike: int) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Finds open live XTS short CE and short PE raw positions for (instrument, strike)."""
+        return self._find_live_short_pair_legs(instrument, ce_strike=strike, pe_strike=strike)
+
+    def _find_live_pair_hedge_legs(
         self,
         instrument: str,
-        strike: int,
+        ce_strike: int,
+        pe_strike: int,
         hedge_distance: int = 20,
         hedge_ce_symbol: Optional[str] = None,
         hedge_pe_symbol: Optional[str] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Finds open live XTS LONG OTM hedge CE and PE positions matching a short straddle."""
+        """Finds open live XTS LONG OTM hedge CE (> ce_strike) and PE (< pe_strike) positions."""
         if not self.xts_client or not self.xts_client.cached_positions:
             return None, None
         target_inst = instrument.upper()
         step = 100 if target_inst == "SENSEX" else 50
-        expected_ce_strike = int(strike) + (int(hedge_distance or 20) * step)
-        expected_pe_strike = int(strike) - (int(hedge_distance or 20) * step)
+        expected_ce_strike = int(ce_strike) + (int(hedge_distance or 20) * step)
+        expected_pe_strike = int(pe_strike) - (int(hedge_distance or 20) * step)
 
         long_ces: List[Tuple[int, Dict[str, Any]]] = []
         long_pes: List[Tuple[int, Dict[str, Any]]] = []
@@ -2666,9 +2786,9 @@ class ExecutionEngine:
             stk, opt_type = self._parse_strike_and_opt(sym)
             if stk is None:
                 continue
-            if opt_type == "CE" and stk > int(strike):
+            if opt_type == "CE" and stk > int(ce_strike):
                 long_ces.append((stk, p))
-            elif opt_type == "PE" and stk < int(strike):
+            elif opt_type == "PE" and stk < int(pe_strike):
                 long_pes.append((stk, p))
 
         def _pick(candidates: List[Tuple[int, Dict[str, Any]]], pref_sym: Optional[str], pref_stk: int) -> Optional[Dict[str, Any]]:
@@ -2690,73 +2810,162 @@ class ExecutionEngine:
             _pick(long_pes, hedge_pe_symbol, expected_pe_strike),
         )
 
+    def _find_live_hedge_legs(
+        self,
+        instrument: str,
+        strike: int,
+        hedge_distance: int = 20,
+        hedge_ce_symbol: Optional[str] = None,
+        hedge_pe_symbol: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Finds open live XTS LONG OTM hedge CE and PE positions matching a short straddle."""
+        return self._find_live_pair_hedge_legs(
+            instrument,
+            ce_strike=strike,
+            pe_strike=strike,
+            hedge_distance=hedge_distance,
+            hedge_ce_symbol=hedge_ce_symbol,
+            hedge_pe_symbol=hedge_pe_symbol,
+        )
+
     def get_live_straddle_rules(self) -> List[Dict[str, Any]]:
         """Returns active live combined straddle Target/SL rules."""
         return list(self.live_straddle_rules)
 
-    def add_live_straddle_rule(self, req: StraddleRuleRequest) -> Dict[str, Any]:
-        """Validates and persists a combined straddle Target or SL rule (Live mode only)."""
-        if req.is_paper:
-            return {"success": False, "message": "Combined Straddle Target/SL is available in Live mode only."}
+    def get_live_strangle_rules(self) -> List[Dict[str, Any]]:
+        """Returns active live combined strangle Target/SL rules."""
+        return list(self.live_strangle_rules)
 
-        rule_type = (req.rule_type or "").strip().upper()
-        if rule_type not in ("TARGET", "SL"):
+    def _add_live_pair_rule(
+        self,
+        *,
+        pair_kind: str,
+        instrument: str,
+        ce_strike: int,
+        pe_strike: int,
+        ce_symbol: str,
+        pe_symbol: str,
+        rule_type: str,
+        trigger_price: float,
+        lots: int,
+        book_hedges: bool,
+        hedge_distance: Optional[int],
+        hedge_ce_symbol: Optional[str],
+        hedge_pe_symbol: Optional[str],
+        is_paper: bool,
+    ) -> Dict[str, Any]:
+        """Validates and persists a combined Straddle or Strangle Target/SL rule (Live mode only)."""
+        label_title = "Straddle" if pair_kind == "STRADDLE" else "Strangle"
+        if is_paper:
+            return {"success": False, "message": f"Combined {label_title} Target/SL is available in Live mode only."}
+
+        rtype = (rule_type or "").strip().upper()
+        if rtype not in ("TARGET", "SL"):
             return {"success": False, "message": "rule_type must be TARGET or SL."}
 
-        if req.lots <= 0 or req.trigger_price <= 0:
+        if lots <= 0 or trigger_price <= 0:
             return {"success": False, "message": "Lots and trigger price must be positive."}
 
-        real_inst = self.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
-        ce_raw, pe_raw = self._find_live_short_straddle_legs(real_inst, req.strike)
+        real_inst = self.resolve_instrument(instrument, ce_strike or pe_strike, ce_symbol or pe_symbol)
+        ce_raw, pe_raw = self._find_live_short_pair_legs(real_inst, ce_strike=ce_strike, pe_strike=pe_strike)
+        pair_desc = f"{real_inst} {ce_strike}" if pair_kind == "STRADDLE" else f"{real_inst} {pe_strike}PE+{ce_strike}CE"
         if not ce_raw or not pe_raw:
-            return {"success": False, "message": f"No open live short straddle found at {real_inst} {req.strike}."}
+            return {"success": False, "message": f"No open live short {label_title.lower()} found at {pair_desc}."}
 
-        lot_size = self.get_lot_size(real_inst, req.strike, req.ce_symbol)
+        lot_size = self.get_lot_size(real_inst, ce_strike or pe_strike, ce_symbol or pe_symbol)
         ce_lots = abs(int(int(float(ce_raw.get("Quantity", ce_raw.get("OpenPositionQuantity", 0)))) / lot_size))
         pe_lots = abs(int(int(float(pe_raw.get("Quantity", pe_raw.get("OpenPositionQuantity", 0)))) / lot_size))
         paired_lots = min(ce_lots, pe_lots)
         if paired_lots <= 0:
-            return {"success": False, "message": f"No paired short lots open at {real_inst} {req.strike}."}
+            return {"success": False, "message": f"No paired short lots open at {pair_desc}."}
 
-        ce_ltp = self._resolve_live_leg_ltp(real_inst, req.strike, "CE", req.ce_symbol, raw_pos=ce_raw)
-        pe_ltp = self._resolve_live_leg_ltp(real_inst, req.strike, "PE", req.pe_symbol, raw_pos=pe_raw)
-        live_straddle = round(ce_ltp + pe_ltp, 2) if (ce_ltp > 0 and pe_ltp > 0) else 0.0
-        trig = round_to_tick(float(req.trigger_price), 0.05)
+        ce_ltp = self._resolve_live_leg_ltp(real_inst, ce_strike, "CE", ce_symbol, raw_pos=ce_raw)
+        pe_ltp = self._resolve_live_leg_ltp(real_inst, pe_strike, "PE", pe_symbol, raw_pos=pe_raw)
+        live_combined = round(ce_ltp + pe_ltp, 2) if (ce_ltp > 0 and pe_ltp > 0) else 0.0
+        trig = round_to_tick(float(trigger_price), 0.05)
 
-        if live_straddle > 0:
-            if rule_type == "TARGET" and trig >= live_straddle:
+        if live_combined > 0:
+            if rtype == "TARGET" and trig >= live_combined:
                 return {
                     "success": False,
-                    "message": f"Combined Target (₹{trig:.2f}) must be below current Straddle LTP (₹{live_straddle:.2f})."
+                    "message": f"Combined Target (₹{trig:.2f}) must be below current {label_title} LTP (₹{live_combined:.2f})."
                 }
-            if rule_type == "SL" and trig <= live_straddle:
+            if rtype == "SL" and trig <= live_combined:
                 return {
                     "success": False,
-                    "message": f"Combined SL (₹{trig:.2f}) must be above current Straddle LTP (₹{live_straddle:.2f})."
+                    "message": f"Combined SL (₹{trig:.2f}) must be above current {label_title} LTP (₹{live_combined:.2f})."
                 }
 
-        rule = {
-            "id": f"STR-{uuid.uuid4().hex[:8].upper()}",
+        id_prefix = "STR" if pair_kind == "STRADDLE" else "STG"
+        rule: Dict[str, Any] = {
+            "id": f"{id_prefix}-{uuid.uuid4().hex[:8].upper()}",
             "instrument": real_inst,
-            "strike": int(req.strike),
-            "ce_symbol": req.ce_symbol,
-            "pe_symbol": req.pe_symbol,
-            "rule_type": rule_type,
+            "ce_strike": int(ce_strike),
+            "pe_strike": int(pe_strike),
+            "ce_symbol": ce_symbol,
+            "pe_symbol": pe_symbol,
+            "rule_type": rtype,
             "trigger_price": trig,
-            "lots": min(int(req.lots), paired_lots),
-            "book_hedges": bool(req.book_hedges),
-            "hedge_distance": int(req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES),
-            "hedge_ce_symbol": req.hedge_ce_symbol,
-            "hedge_pe_symbol": req.hedge_pe_symbol,
+            "lots": min(int(lots), paired_lots),
+            "book_hedges": bool(book_hedges),
+            "hedge_distance": int(hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES),
+            "hedge_ce_symbol": hedge_ce_symbol,
+            "hedge_pe_symbol": hedge_pe_symbol,
             "created_at": datetime.now().strftime("%H:%M:%S"),
         }
-        self.live_straddle_rules.append(rule)
-        self._save_persisted_live_straddle_rules()
+        if pair_kind == "STRADDLE":
+            rule["strike"] = int(ce_strike)
+            self.live_straddle_rules.append(rule)
+            self._save_persisted_live_straddle_rules()
+            rules_out = self.get_live_straddle_rules()
+        else:
+            self.live_strangle_rules.append(rule)
+            self._save_persisted_live_strangle_rules()
+            rules_out = self.get_live_strangle_rules()
+
         print(
-            f"[ExecutionEngine] ✓ Added Live Straddle {rule_type}: "
-            f"{real_inst} {req.strike} | {rule['lots']}L @ ₹{trig:.2f} | Hedges={rule['book_hedges']}"
+            f"[ExecutionEngine] ✓ Added Live {label_title} {rtype}: "
+            f"{pair_desc} | {rule['lots']}L @ ₹{trig:.2f} | Hedges={rule['book_hedges']}"
         )
-        return {"success": True, "rule": rule, "rules": self.get_live_straddle_rules()}
+        return {"success": True, "rule": rule, "rules": rules_out}
+
+    def add_live_straddle_rule(self, req: StraddleRuleRequest) -> Dict[str, Any]:
+        """Validates and persists a combined straddle Target or SL rule (Live mode only)."""
+        return self._add_live_pair_rule(
+            pair_kind="STRADDLE",
+            instrument=req.instrument,
+            ce_strike=req.strike,
+            pe_strike=req.strike,
+            ce_symbol=req.ce_symbol,
+            pe_symbol=req.pe_symbol,
+            rule_type=req.rule_type,
+            trigger_price=req.trigger_price,
+            lots=req.lots,
+            book_hedges=req.book_hedges,
+            hedge_distance=req.hedge_distance,
+            hedge_ce_symbol=req.hedge_ce_symbol,
+            hedge_pe_symbol=req.hedge_pe_symbol,
+            is_paper=req.is_paper,
+        )
+
+    def add_live_strangle_rule(self, req: StrangleRuleRequest) -> Dict[str, Any]:
+        """Validates and persists a combined strangle Target or SL rule (Live mode only)."""
+        return self._add_live_pair_rule(
+            pair_kind="STRANGLE",
+            instrument=req.instrument,
+            ce_strike=req.ce_strike,
+            pe_strike=req.pe_strike,
+            ce_symbol=req.ce_symbol,
+            pe_symbol=req.pe_symbol,
+            rule_type=req.rule_type,
+            trigger_price=req.trigger_price,
+            lots=req.lots,
+            book_hedges=req.book_hedges,
+            hedge_distance=req.hedge_distance,
+            hedge_ce_symbol=req.hedge_ce_symbol,
+            hedge_pe_symbol=req.hedge_pe_symbol,
+            is_paper=req.is_paper,
+        )
 
     def delete_live_straddle_rule(self, rule_id: str) -> Dict[str, Any]:
         """Removes a live straddle Target/SL rule by id."""
@@ -2767,14 +2976,25 @@ class ExecutionEngine:
         self._save_persisted_live_straddle_rules()
         return {"success": True, "rules": self.get_live_straddle_rules()}
 
+    def delete_live_strangle_rule(self, rule_id: str) -> Dict[str, Any]:
+        """Removes a live strangle Target/SL rule by id."""
+        before = len(self.live_strangle_rules)
+        self.live_strangle_rules = [r for r in self.live_strangle_rules if r.get("id") != rule_id]
+        if len(self.live_strangle_rules) == before:
+            return {"success": False, "message": "Strangle rule not found."}
+        self._save_persisted_live_strangle_rules()
+        return {"success": True, "rules": self.get_live_strangle_rules()}
+
     async def book_live_straddle_now(self, req: StraddleBookNowRequest) -> Dict[str, Any]:
         """Immediately books partial/full lots of a live short straddle via MPO (optionally closing hedges)."""
         if req.is_paper:
             return {"success": False, "message": "Combined Straddle booking is available in Live mode only."}
         real_inst = self.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
-        return await self._execute_straddle_book(
+        return await self._execute_pair_book(
+            pair_kind="STRADDLE",
             instrument=real_inst,
-            strike=req.strike,
+            ce_strike=req.strike,
+            pe_strike=req.strike,
             ce_symbol=req.ce_symbol,
             pe_symbol=req.pe_symbol,
             requested_lots=int(req.lots),
@@ -2788,43 +3008,85 @@ class ExecutionEngine:
             fallback_pe_ltp=float(req.pe_ltp or 0.0),
         )
 
-    def _evaluate_live_straddle_rules(self, price_map: Dict[str, float]) -> None:
-        """Checks live combined straddle Target & SL rules on each tick and schedules MPO exits."""
-        for rule in list(self.live_straddle_rules):
+    async def book_live_strangle_now(self, req: StrangleBookNowRequest) -> Dict[str, Any]:
+        """Immediately books partial/full lots of a live short strangle via MPO (optionally closing hedges)."""
+        if req.is_paper:
+            return {"success": False, "message": "Combined Strangle booking is available in Live mode only."}
+        real_inst = self.resolve_instrument(req.instrument, req.ce_strike or req.pe_strike, req.ce_symbol or req.pe_symbol)
+        return await self._execute_pair_book(
+            pair_kind="STRANGLE",
+            instrument=real_inst,
+            ce_strike=req.ce_strike,
+            pe_strike=req.pe_strike,
+            ce_symbol=req.ce_symbol,
+            pe_symbol=req.pe_symbol,
+            requested_lots=int(req.lots),
+            book_hedges=bool(req.book_hedges),
+            hedge_distance=int(req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES),
+            hedge_ce_symbol=req.hedge_ce_symbol,
+            hedge_pe_symbol=req.hedge_pe_symbol,
+            kind="BOOK",
+            trigger_price=None,
+            fallback_ce_ltp=float(req.ce_ltp or 0.0),
+            fallback_pe_ltp=float(req.pe_ltp or 0.0),
+        )
+
+    def _evaluate_live_pair_rules(self, pair_kind: str, price_map: Dict[str, float]) -> None:
+        """Checks live combined Straddle or Strangle Target & SL rules on each tick and schedules MPO exits."""
+        rules_list = self.live_straddle_rules if pair_kind == "STRADDLE" else self.live_strangle_rules
+        for rule in list(rules_list):
             rule_id = rule.get("id", "")
-            flight_key = f"STRADDLE_RULE:{rule_id}"
+            flight_key = f"{pair_kind}_RULE:{rule_id}"
             if flight_key in self._target_sl_in_flight:
                 continue
 
             inst = rule["instrument"]
-            strike = int(rule["strike"])
-            ce_raw, pe_raw = self._find_live_short_straddle_legs(inst, strike)
+            if pair_kind == "STRADDLE":
+                ce_stk = int(rule.get("ce_strike") or rule["strike"])
+                pe_stk = int(rule.get("pe_strike") or rule["strike"])
+            else:
+                ce_stk = int(rule["ce_strike"])
+                pe_stk = int(rule["pe_strike"])
+
+            ce_raw, pe_raw = self._find_live_short_pair_legs(inst, ce_strike=ce_stk, pe_strike=pe_stk)
             if not ce_raw or not pe_raw:
                 continue
 
-            ce_ltp = self._resolve_live_leg_ltp(inst, strike, "CE", rule.get("ce_symbol", ""), price_map, ce_raw)
-            pe_ltp = self._resolve_live_leg_ltp(inst, strike, "PE", rule.get("pe_symbol", ""), price_map, pe_raw)
+            ce_ltp = self._resolve_live_leg_ltp(inst, ce_stk, "CE", rule.get("ce_symbol", ""), price_map, ce_raw)
+            pe_ltp = self._resolve_live_leg_ltp(inst, pe_stk, "PE", rule.get("pe_symbol", ""), price_map, pe_raw)
             if ce_ltp <= 0 or pe_ltp <= 0:
                 continue
 
-            straddle_ltp = round(ce_ltp + pe_ltp, 2)
+            combined_ltp = round(ce_ltp + pe_ltp, 2)
             trig = float(rule["trigger_price"])
             rtype = rule["rule_type"]
-            hit = (rtype == "TARGET" and straddle_ltp <= trig) or (rtype == "SL" and straddle_ltp >= trig)
+            hit = (rtype == "TARGET" and combined_ltp <= trig) or (rtype == "SL" and combined_ltp >= trig)
             if not hit:
                 continue
 
             self._target_sl_in_flight.add(flight_key)
+            pair_desc = f"{inst} {ce_stk}" if pair_kind == "STRADDLE" else f"{inst} {pe_stk}PE+{ce_stk}CE"
             print(
-                f"[LIVE STRADDLE {rtype} HIT] {inst} {strike} hit ₹{straddle_ltp:.2f} "
+                f"[LIVE {pair_kind} {rtype} HIT] {pair_desc} hit ₹{combined_ltp:.2f} "
                 f"(Trigger: ₹{trig:.2f})! Booking {rule['lots']}L via MPO."
             )
 
-            async def _exec_rule(r=rule, f_key=flight_key, c_ltp=ce_ltp, p_ltp=pe_ltp, s_ltp=straddle_ltp):
+            async def _exec_rule(
+                r=rule,
+                p_kind=pair_kind,
+                f_key=flight_key,
+                c_stk=ce_stk,
+                p_stk=pe_stk,
+                c_ltp=ce_ltp,
+                p_ltp=pe_ltp,
+                s_ltp=combined_ltp,
+            ):
                 try:
-                    res = await self._execute_straddle_book(
+                    res = await self._execute_pair_book(
+                        pair_kind=p_kind,
                         instrument=r["instrument"],
-                        strike=int(r["strike"]),
+                        ce_strike=c_stk,
+                        pe_strike=p_stk,
                         ce_symbol=r.get("ce_symbol", ""),
                         pe_symbol=r.get("pe_symbol", ""),
                         requested_lots=int(r["lots"]),
@@ -2836,22 +3098,35 @@ class ExecutionEngine:
                         trigger_price=float(r["trigger_price"]),
                         fallback_ce_ltp=c_ltp,
                         fallback_pe_ltp=p_ltp,
-                        live_straddle_ltp=s_ltp,
+                        live_combined_ltp=s_ltp,
                     )
                     if res.get("success"):
-                        self.live_straddle_rules = [x for x in self.live_straddle_rules if x.get("id") != r["id"]]
-                        self._save_persisted_live_straddle_rules()
+                        if p_kind == "STRADDLE":
+                            self.live_straddle_rules = [x for x in self.live_straddle_rules if x.get("id") != r["id"]]
+                            self._save_persisted_live_straddle_rules()
+                        else:
+                            self.live_strangle_rules = [x for x in self.live_strangle_rules if x.get("id") != r["id"]]
+                            self._save_persisted_live_strangle_rules()
                 except Exception as ex:
-                    print(f"[LIVE STRADDLE {r.get('rule_type')} ERROR] {ex}")
+                    print(f"[LIVE {p_kind} {r.get('rule_type')} ERROR] {ex}")
                 finally:
                     self._target_sl_in_flight.discard(f_key)
 
             asyncio.create_task(_exec_rule())
 
-    async def _execute_straddle_book(
+    def _evaluate_live_straddle_rules(self, price_map: Dict[str, float]) -> None:
+        self._evaluate_live_pair_rules("STRADDLE", price_map)
+
+    def _evaluate_live_strangle_rules(self, price_map: Dict[str, float]) -> None:
+        self._evaluate_live_pair_rules("STRANGLE", price_map)
+
+    async def _execute_pair_book(
         self,
+        *,
+        pair_kind: str,
         instrument: str,
-        strike: int,
+        ce_strike: int,
+        pe_strike: int,
         ce_symbol: str,
         pe_symbol: str,
         requested_lots: int,
@@ -2863,45 +3138,43 @@ class ExecutionEngine:
         trigger_price: Optional[float] = None,
         fallback_ce_ltp: float = 0.0,
         fallback_pe_ltp: float = 0.0,
-        live_straddle_ltp: Optional[float] = None,
+        live_combined_ltp: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Books paired live short straddle legs via MPO first, then optionally sells matching hedges."""
+        """Books paired live short Straddle/Strangle legs via MPO first, then optionally sells matching hedges."""
         if not self.xts_client or not self.xts_client.is_connected:
             return {"success": False, "message": "XTS is not connected."}
 
-        lock_key = f"{instrument}:{strike}"
+        label_title = "Straddle" if pair_kind == "STRADDLE" else "Strangle"
+        pair_desc = f"{instrument} {ce_strike}" if pair_kind == "STRADDLE" else f"{instrument} {pe_strike}PE+{ce_strike}CE"
+        lock_key = f"{pair_kind}:{instrument}:{pe_strike}:{ce_strike}"
         lock = self._straddle_book_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
-            # Refresh live XTS positions if cache is empty or another tranche just ran
             if not self.xts_client.cached_positions:
                 await self.xts_client.get_positions(force=True)
 
-            ce_raw, pe_raw = self._find_live_short_straddle_legs(instrument, strike)
+            ce_raw, pe_raw = self._find_live_short_pair_legs(instrument, ce_strike=ce_strike, pe_strike=pe_strike)
             if not ce_raw or not pe_raw:
-                msg = f"No open live short straddle found at {instrument} {strike}."
-                return {"success": False, "message": msg}
+                return {"success": False, "message": f"No open live short {label_title.lower()} found at {pair_desc}."}
 
             ce_xts_sym = str(ce_raw.get("TradingSymbol", ce_symbol))
             pe_xts_sym = str(pe_raw.get("TradingSymbol", pe_symbol))
-            lot_size = self.get_lot_size(instrument, strike=strike, symbol=ce_xts_sym)
+            lot_size = self.get_lot_size(instrument, strike=ce_strike or pe_strike, symbol=ce_xts_sym)
             ce_open_lots = abs(int(int(float(ce_raw.get("Quantity", ce_raw.get("OpenPositionQuantity", 0)))) / lot_size))
             pe_open_lots = abs(int(int(float(pe_raw.get("Quantity", pe_raw.get("OpenPositionQuantity", 0)))) / lot_size))
             exit_lots = min(max(1, int(requested_lots)), ce_open_lots, pe_open_lots)
             if exit_lots <= 0:
-                return {"success": False, "message": f"No paired short straddle lots remaining at {instrument} {strike}."}
+                return {"success": False, "message": f"No paired short {label_title.lower()} lots remaining at {pair_desc}."}
 
             exit_qty = exit_lots * lot_size
-            ce_ltp = self._resolve_live_leg_ltp(instrument, strike, "CE", ce_symbol or ce_xts_sym, raw_pos=ce_raw, fallback_ltp=fallback_ce_ltp)
-            pe_ltp = self._resolve_live_leg_ltp(instrument, strike, "PE", pe_symbol or pe_xts_sym, raw_pos=pe_raw, fallback_ltp=fallback_pe_ltp)
-            ce_ltp = max(0.5, ce_ltp)
-            pe_ltp = max(0.5, pe_ltp)
-            combined_ltp = round(live_straddle_ltp if (live_straddle_ltp and live_straddle_ltp > 0) else (ce_ltp + pe_ltp), 2)
+            ce_ltp = max(0.5, self._resolve_live_leg_ltp(instrument, ce_strike, "CE", ce_symbol or ce_xts_sym, raw_pos=ce_raw, fallback_ltp=fallback_ce_ltp))
+            pe_ltp = max(0.5, self._resolve_live_leg_ltp(instrument, pe_strike, "PE", pe_symbol or pe_xts_sym, raw_pos=pe_raw, fallback_ltp=fallback_pe_ltp))
+            combined_ltp = round(live_combined_ltp if (live_combined_ltp and live_combined_ltp > 0) else (ce_ltp + pe_ltp), 2)
 
             ce_prod = str(ce_raw.get("ProductType", "")).strip().upper() or settings.PRODUCT_TYPES.get(instrument, "NRML")
             pe_prod = str(pe_raw.get("ProductType", "")).strip().upper() or settings.PRODUCT_TYPES.get(instrument, "NRML")
-            tag_prefix = f"STRADDLE_{kind}_{strike}"
+            tag_prefix = f"STRADDLE_{kind}_{ce_strike}" if pair_kind == "STRADDLE" else f"STRANGLE_{kind}_{pe_strike}_{ce_strike}"
 
-            # 1. Close Short Straddle Legs FIRST (concurrent BUY CE + BUY PE with MPO)
+            # 1. Close Short Legs FIRST (concurrent BUY CE + BUY PE with MPO)
             ce_slices, pe_slices = await asyncio.gather(
                 self._execute_single_leg(
                     symbol=ce_xts_sym,
@@ -2912,7 +3185,7 @@ class ExecutionEngine:
                     instrument=instrument,
                     is_paper=False,
                     tag=f"{tag_prefix}_CE",
-                    strike=strike,
+                    strike=ce_strike,
                     opt_type="CE",
                 ),
                 self._execute_single_leg(
@@ -2924,7 +3197,7 @@ class ExecutionEngine:
                     instrument=instrument,
                     is_paper=False,
                     tag=f"{tag_prefix}_PE",
-                    strike=strike,
+                    strike=pe_strike,
                     opt_type="PE",
                 ),
             )
@@ -2940,8 +3213,11 @@ class ExecutionEngine:
             hedge_err_msgs: List[str] = []
             if legs_ok and book_hedges:
                 await asyncio.sleep(0.02)
-                h_ce_raw, h_pe_raw = self._find_live_hedge_legs(
-                    instrument, strike, hedge_distance, hedge_ce_symbol, hedge_pe_symbol
+                h_ce_raw, h_pe_raw = self._find_live_pair_hedge_legs(
+                    instrument, ce_strike=ce_strike, pe_strike=pe_strike,
+                    hedge_distance=hedge_distance,
+                    hedge_ce_symbol=hedge_ce_symbol,
+                    hedge_pe_symbol=hedge_pe_symbol,
                 )
                 hedge_tasks = []
                 hedge_meta = []
@@ -2989,23 +3265,22 @@ class ExecutionEngine:
             if legs_ok:
                 await self.xts_client.get_positions(force=True)
 
-            # Build summary + emit UI HUD/Toast event + Telegram alert
             kind_upper = kind.upper()
             if kind_upper == "TARGET":
-                kind_icon, kind_label, ev_kind = "🎯", "STRADDLE TARGET", "STRADDLE_TARGET"
+                kind_icon, kind_label, ev_kind = "🎯", f"{pair_kind} TARGET", f"{pair_kind}_TARGET"
             elif kind_upper == "SL":
-                kind_icon, kind_label, ev_kind = "🛑", "STRADDLE SL", "STRADDLE_SL"
+                kind_icon, kind_label, ev_kind = "🛑", f"{pair_kind} SL", f"{pair_kind}_SL"
             else:
-                kind_icon, kind_label, ev_kind = "⚡", "STRADDLE BOOK", "STRADDLE_BOOK"
+                kind_icon, kind_label, ev_kind = "⚡", f"{pair_kind} BOOK", f"{pair_kind}_BOOK"
 
             hedge_note = f" + Closed {', '.join(hedge_closed_msgs)}" if hedge_closed_msgs else ""
             hedge_warn = f" | Hedge warning: {'; '.join(hedge_err_msgs)}" if hedge_err_msgs else ""
             if legs_ok:
                 trig_str = f" | Trigger: ₹{trigger_price:.2f}" if trigger_price is not None else ""
-                title = f"{kind_icon} ⚡ [LIVE] {kind_label} • {instrument} {strike}"
+                title = f"{kind_icon} ⚡ [LIVE] {kind_label} • {pair_desc}"
                 message = (
                     f"Booked {exit_lots}L CE+PE ({exit_qty} Qty/leg){hedge_note} via XTS MPO. "
-                    f"Straddle LTP: ₹{combined_ltp:.2f} (CE ₹{ce_ltp:.2f} + PE ₹{pe_ltp:.2f}){trig_str}{hedge_warn}"
+                    f"{label_title} LTP: ₹{combined_ltp:.2f} (CE ₹{ce_ltp:.2f} + PE ₹{pe_ltp:.2f}){trig_str}{hedge_warn}"
                 )
             else:
                 errs = []
@@ -3013,15 +3288,16 @@ class ExecutionEngine:
                     errs.append(f"CE: {ce_failed[0].get('message', 'Failed') if ce_failed else 'Failed'}")
                 if not pe_ok:
                     errs.append(f"PE: {pe_failed[0].get('message', 'Failed') if pe_failed else 'Failed'}")
-                title = f"{kind_icon} ⚡ [LIVE] {kind_label} Failed • {instrument} {strike}"
+                title = f"{kind_icon} ⚡ [LIVE] {kind_label} Failed • {pair_desc}"
                 message = " | ".join(errs)
 
+            sym_label = f"{instrument} {ce_strike} STRADDLE" if pair_kind == "STRADDLE" else f"{instrument} {pe_strike}P+{ce_strike}C STRANGLE"
             self.record_ui_order_event({
                 "kind": ev_kind,
                 "is_paper": False,
                 "success": legs_ok,
                 "action": kind_label,
-                "symbol": f"{instrument} {strike} STRADDLE",
+                "symbol": sym_label,
                 "qty": exit_qty,
                 "lots": exit_lots,
                 "price": combined_ltp,
@@ -3031,21 +3307,26 @@ class ExecutionEngine:
 
             if kind_upper in ("TARGET", "SL"):
                 tg_status = "Booked" if legs_ok else "FAILED"
+                strike_tg = f"{instrument} {ce_strike} CE+PE" if pair_kind == "STRADDLE" else f"{instrument} {pe_strike}PE + {ce_strike}CE"
                 asyncio.create_task(telegram_notifier.send_message(
-                    f"{kind_icon} <b>Straddle {kind_upper} {tg_status}!</b>\n"
-                    f"Strike: <b>{instrument} {strike} CE+PE</b>\n"
+                    f"{kind_icon} <b>{label_title} {kind_upper} {tg_status}!</b>\n"
+                    f"Strike: <b>{strike_tg}</b>\n"
                     f"Booked: <b>{exit_lots} Lot(s)</b> ({exit_qty} Qty/leg){hedge_note}\n"
-                    f"Trigger: <b>₹{trigger_price:.2f}</b> | Live Straddle: <b>₹{combined_ltp:.2f}</b>"
+                    f"Trigger: <b>₹{trigger_price:.2f}</b> | Live {label_title}: <b>₹{combined_ltp:.2f}</b>"
                     + (f"\n⚠️ {'; '.join(hedge_err_msgs)}" if hedge_err_msgs else "")
                 ))
 
-            return {
+            out: Dict[str, Any] = {
                 "success": legs_ok,
                 "lots_booked": exit_lots if legs_ok else 0,
-                "straddle_ltp": combined_ltp,
                 "hedges_closed": hedge_closed_msgs,
                 "hedge_errors": hedge_err_msgs,
                 "message": message,
             }
+            if pair_kind == "STRADDLE":
+                out["straddle_ltp"] = combined_ltp
+            else:
+                out["strangle_ltp"] = combined_ltp
+            return out
 
 execution_engine = ExecutionEngine()

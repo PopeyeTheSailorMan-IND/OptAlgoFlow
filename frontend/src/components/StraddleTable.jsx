@@ -314,7 +314,7 @@ export default function StraddleTable({
             <th className="py-2 px-3 text-indigo-800 font-bold bg-indigo-50/70 border-r border-indigo-100" title="Straddle price change from the latest 3-min checkpoint (09:15, 09:18, 09:21...)">
               3m Chg
             </th>
-            <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/70 border-r border-indigo-100">Decay (%)</th>
+            <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/70 border-r border-indigo-100 whitespace-nowrap">Decay (%)</th>
             <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/90">1-Click Straddle</th>
           </tr>
         </thead>
@@ -663,17 +663,17 @@ export default function StraddleTable({
                   })()}
 
                   {/* 11. Straddle Decay (%) */}
-                  <td className="py-2 px-3 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30">
+                  <td className="py-2 px-3 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30 whitespace-nowrap">
                     <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-bold transition-all ${
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold transition-all whitespace-nowrap ${
                         decayPositive
                           ? 'text-emerald-700 bg-emerald-100/70'
                           : 'text-rose-700 bg-rose-100/70'
                       }`}
                     >
-                      {decayPositive ? '▼ ' : '▲ '}
-                      {decayPositive ? '+' : ''}{row.straddle_decay_pct.toFixed(2)}%
-                      <span className="text-[10px] font-normal ml-1 opacity-75">
+                      <span>{decayPositive ? '▼' : '▲'}</span>
+                      <span>{decayPositive ? '+' : ''}{row.straddle_decay_pct.toFixed(2)}%</span>
+                      <span className="text-[10px] font-normal opacity-75">
                         ({row.straddle_decay_pts > 0 ? '+' : ''}{row.straddle_decay_pts.toFixed(1)} pts)
                       </span>
                     </span>

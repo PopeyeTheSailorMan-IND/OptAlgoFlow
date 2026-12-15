@@ -39,7 +39,8 @@ async def test_api():
     expected_keys = [
         "ce_low", "ce_high", "ce_ltp", "strike", 
         "pe_ltp", "pe_high", "pe_low", 
-        "straddle_ltp", "straddle_decay_pct"
+        "straddle_ltp", "straddle_decay_pct",
+        "ce_3m_ref_ltp", "pe_3m_ref_ltp"
     ]
     for k in expected_keys:
         assert k in first_row, f"Missing key {k} in strike row"
@@ -172,6 +173,39 @@ async def test_api():
         for s in slices:
             assert s["qty"] % 65 == 0, f"Straddle {leg_name} slice {s['qty']} is not a multiple of 65!"
     print(f"✓ 1-Click Straddle Auto-slicing verified: 25 lots (1625 qty) single order & 26 lots (1690 qty) sliced into {[s['qty'] for s in std_slice_data['ce_order']['slices']]}")
+
+    # 5c. 1-Click Strangle Order Execution with HEDGE + Strategy Square-Off
+    pe_otm_row = [r for r in strikes if r["strike"] < atm_row["strike"]][-2]
+    ce_otm_row = [r for r in strikes if r["strike"] > atm_row["strike"]][1]
+    strangle_payload = {
+        "instrument": "NIFTY",
+        "pe_strike": pe_otm_row["strike"],
+        "ce_strike": ce_otm_row["strike"],
+        "pe_symbol": pe_otm_row["pe_symbol"],
+        "ce_symbol": ce_otm_row["ce_symbol"],
+        "pe_ltp": pe_otm_row["pe_ltp"],
+        "ce_ltp": ce_otm_row["ce_ltp"],
+        "action": "SELL",
+        "lots": 2,
+        "use_hedge": True,
+        "is_paper": True
+    }
+    res_strangle = client.post("/api/strangle-order", json=strangle_payload)
+    assert res_strangle.status_code == 200
+    stg_data = res_strangle.json()
+    assert stg_data["success"] is True
+    assert stg_data["pe_strike"] == pe_otm_row["strike"]
+    assert stg_data["ce_strike"] == ce_otm_row["strike"]
+    assert len(stg_data["hedge_orders"]) == 2
+    print(f"✓ 1-Click Strangle Sell executed: {stg_data['pe_strike']}PE + {stg_data['ce_strike']}CE with {len(stg_data['hedge_orders'])} hedges")
+
+    res_stg_rules = client.get("/api/strangle-rules")
+    assert res_stg_rules.status_code == 200 and res_stg_rules.json()["success"] is True
+    print("✓ /api/strangle-rules endpoint verified")
+
+    sq_stg = client.post("/api/square-off-strategy?strategy=STRANGLE&is_paper=true")
+    assert sq_stg.status_code == 200 and sq_stg.json()["success"] is True
+    print(f"✓ Strategy Square Off STRANGLE verified: {sq_stg.json().get('message')}")
 
     # 6. Positions & MTM Check
     pos_res = client.get("/api/positions?is_paper=true")

@@ -49,6 +49,25 @@ class StraddleOrderRequest(BaseModel):
     hedge_pe_ltp: Optional[float] = 0.0
     is_paper: bool = False
 
+class StrangleOrderRequest(BaseModel):
+    instrument: str  # "NIFTY" or "SENSEX"
+    pe_strike: int
+    ce_strike: int
+    pe_symbol: str
+    ce_symbol: str
+    pe_ltp: float
+    ce_ltp: float
+    action: str = "SELL"  # "SELL" or "BUY"
+    lots: int
+    qty: Optional[int] = None
+    use_hedge: bool = False
+    hedge_distance: Optional[int] = 20  # Number of strikes OTM from each short leg
+    hedge_ce_symbol: Optional[str] = None
+    hedge_pe_symbol: Optional[str] = None
+    hedge_ce_ltp: Optional[float] = 0.0
+    hedge_pe_ltp: Optional[float] = 0.0
+    is_paper: bool = False
+
 class StrikeRow(BaseModel):
     strike: int
     is_atm: bool = False
@@ -81,6 +100,8 @@ class StrikeRow(BaseModel):
     straddle_3m_ref_ltp: float = 0.0
     straddle_3m_ref_time: str = ""
     straddle_3m_window_sec: int = 0
+    ce_3m_ref_ltp: float = 0.0
+    pe_3m_ref_ltp: float = 0.0
 
 class PositionItem(BaseModel):
     id: str
@@ -155,6 +176,39 @@ class StraddleRuleDeleteRequest(BaseModel):
 class StraddleBookNowRequest(BaseModel):
     instrument: str
     strike: int
+    ce_symbol: str
+    pe_symbol: str
+    lots: int
+    ce_ltp: Optional[float] = 0.0
+    pe_ltp: Optional[float] = 0.0
+    book_hedges: bool = True
+    hedge_distance: Optional[int] = 20
+    hedge_ce_symbol: Optional[str] = None
+    hedge_pe_symbol: Optional[str] = None
+    is_paper: bool = False
+
+class StrangleRuleRequest(BaseModel):
+    instrument: str  # "NIFTY" or "SENSEX"
+    pe_strike: int
+    ce_strike: int
+    ce_symbol: str
+    pe_symbol: str
+    rule_type: str  # "TARGET" or "SL"
+    trigger_price: float
+    lots: int
+    book_hedges: bool = True
+    hedge_distance: Optional[int] = 20
+    hedge_ce_symbol: Optional[str] = None
+    hedge_pe_symbol: Optional[str] = None
+    is_paper: bool = False
+
+class StrangleRuleDeleteRequest(BaseModel):
+    rule_id: str
+
+class StrangleBookNowRequest(BaseModel):
+    instrument: str
+    pe_strike: int
+    ce_strike: int
     ce_symbol: str
     pe_symbol: str
     lots: int

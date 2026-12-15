@@ -185,6 +185,8 @@ class OptionChainEngine:
                     row.straddle_3m_ref_ltp = row.straddle_ltp
                     row.straddle_3m_ref_time = ""
                     row.straddle_3m_window_sec = 0
+                    row.ce_3m_ref_ltp = row.ce_ltp
+                    row.pe_3m_ref_ltp = row.pe_ltp
                     self.chain_cache[inst][strike] = row
                     self._record_straddle_3m_sample(inst, row, record=False)
                     self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
@@ -267,12 +269,16 @@ class OptionChainEngine:
         and computes live change against the latest saved checkpoint level.
         """
         ltp = float(row.straddle_ltp or 0.0)
+        ce_ltp = float(row.ce_ltp or 0.0)
+        pe_ltp = float(row.pe_ltp or 0.0)
         if ltp <= 0:
             row.straddle_3m_change_pts = 0.0
             row.straddle_3m_change_pct = 0.0
             row.straddle_3m_ref_ltp = 0.0
             row.straddle_3m_ref_time = ""
             row.straddle_3m_window_sec = 0
+            row.ce_3m_ref_ltp = 0.0
+            row.pe_3m_ref_ltp = 0.0
             return
 
         now = float(now_ts if now_ts is not None else time.time())
@@ -293,11 +299,15 @@ class OptionChainEngine:
                 "latest_bucket": bucket_label,
                 "latest_ts": bucket_ts,
                 "latest_ltp": round(ltp, 2),
+                "latest_ce_ltp": round(ce_ltp, 2),
+                "latest_pe_ltp": round(pe_ltp, 2),
                 "captured_time": exact_hms,
                 "history": {
                     bucket_label: {
                         "ts": bucket_ts,
                         "ltp": round(ltp, 2),
+                        "ce_ltp": round(ce_ltp, 2),
+                        "pe_ltp": round(pe_ltp, 2),
                         "captured_time": exact_hms,
                     }
                 },
@@ -309,16 +319,22 @@ class OptionChainEngine:
             entry["latest_bucket"] = bucket_label
             entry["latest_ts"] = bucket_ts
             entry["latest_ltp"] = round(ltp, 2)
+            entry["latest_ce_ltp"] = round(ce_ltp, 2)
+            entry["latest_pe_ltp"] = round(pe_ltp, 2)
             entry["captured_time"] = exact_hms
             hist = entry.setdefault("history", {})
             hist[bucket_label] = {
                 "ts": bucket_ts,
                 "ltp": round(ltp, 2),
+                "ce_ltp": round(ce_ltp, 2),
+                "pe_ltp": round(pe_ltp, 2),
                 "captured_time": exact_hms,
             }
             self._checkpoints_dirty = True
 
         ref_ltp = float(entry.get("latest_ltp") or ltp)
+        ref_ce = float(entry.get("latest_ce_ltp") or ce_ltp)
+        ref_pe = float(entry.get("latest_pe_ltp") or pe_ltp)
         ref_ts = float(entry.get("latest_ts") or bucket_ts)
         ref_time = str(entry.get("latest_bucket") or bucket_label)
         diff_pts = round(ltp - ref_ltp, 2)
@@ -330,6 +346,8 @@ class OptionChainEngine:
         row.straddle_3m_ref_ltp = round(ref_ltp, 2)
         row.straddle_3m_ref_time = ref_time
         row.straddle_3m_window_sec = win_sec
+        row.ce_3m_ref_ltp = round(ref_ce, 2)
+        row.pe_3m_ref_ltp = round(ref_pe, 2)
 
     def set_tick_notifier(self, loop, event) -> None:
         """Registers an asyncio Event notified thread-safely whenever new ticks arrive."""

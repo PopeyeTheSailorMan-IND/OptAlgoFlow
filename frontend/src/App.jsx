@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import Header from './components/Header';
 import TickerBar from './components/TickerBar';
 import StraddleTable from './components/StraddleTable';
+import StrangleTable from './components/StrangleTable';
 import PositionDrawer from './components/PositionDrawer';
 import SettingsModal from './components/SettingsModal';
 import RangeFlowView from './components/RangeFlowView';
@@ -12,13 +13,17 @@ import DeltaNeutralView from './components/DeltaNeutralView';
 import MtmChartModal from './components/MtmChartModal';
 import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
-import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight } from 'lucide-react';
+import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight, Sparkles } from 'lucide-react';
 import { calculatePortfolioGreeks, playAlertChime, sendDesktopNotification } from './utils/greeksHelper';
 
 const API_BASE = typeof window !== 'undefined' && window.location.port !== '3000' ? '' : 'http://127.0.0.1:8000';
 const WS_URL = typeof window !== 'undefined' && window.location.port !== '3000'
   ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/stream`
   : 'ws://127.0.0.1:8000/ws/stream';
+
+// Temporarily hidden from Dashboard per user request (flip to true to restore)
+const SHOW_VWAP_TAB = false;
+const SHOW_MARTINGALE_TAB = false;
 
 const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
 const DEFAULT_FONT_SETTINGS = {
@@ -154,12 +159,14 @@ export default function App() {
   const [globalTargetPct, setGlobalTargetPct] = useState(100);
   const [globalSlPct, setGlobalSlPct] = useState(100);
   const [straddleRulesLive, setStraddleRulesLive] = useState([]);
+  const [strangleRulesLive, setStrangleRulesLive] = useState([]);
   const isAutoBookingRef = useRef(false);
-  const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'martingale' | 'delta_neutral' | 'greeks'
+  const [activeTab, setActiveTab] = useState('straddle'); // 'straddle' | 'rangeflow' | 'vwap' | 'martingale' | 'delta_neutral_nifty' | 'delta_neutral_sensex' | 'greeks'
   const [rangeflowData, setRangeflowData] = useState(null);
   const [vwapData, setVwapData] = useState(null);
   const [niftyMartingaleData, setNiftyMartingaleData] = useState(null);
-  const [deltaNeutralData, setDeltaNeutralData] = useState(null);
+  const [deltaNeutralNiftyData, setDeltaNeutralNiftyData] = useState(null);
+  const [deltaNeutralSensexData, setDeltaNeutralSensexData] = useState(null);
 
   const wsRef = useRef(null);
   const lastWsMsgAtRef = useRef(Date.now());
@@ -565,16 +572,22 @@ export default function App() {
     }
   };
 
-  const fetchDeltaNeutralStatus = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/delta-neutral/status`);
-      if (res.ok) {
-        const data = await res.json();
-        setDeltaNeutralData(data);
-      }
-    } catch (e) {
-      console.warn('Failed to fetch delta-neutral status:', e);
-    }
+  const fetchDeltaNeutralStatus = async (instOverride = null) => {
+    const targets = instOverride ? [String(instOverride).toUpperCase()] : ['NIFTY', 'SENSEX'];
+    await Promise.all(
+      targets.map(async (inst) => {
+        try {
+          const res = await fetch(`${API_BASE}/api/delta-neutral/status?instrument=${encodeURIComponent(inst)}`);
+          if (res.ok) {
+            const data = await res.json();
+            if (inst === 'SENSEX') setDeltaNeutralSensexData(data);
+            else setDeltaNeutralNiftyData(data);
+          }
+        } catch (e) {
+          console.warn(`Failed to fetch delta-neutral (${inst}) status:`, e);
+        }
+      })
+    );
   };
 
   const fetchStraddleRules = async () => {
@@ -589,6 +602,18 @@ export default function App() {
     }
   };
 
+  const fetchStrangleRules = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/strangle-rules`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.rules)) setStrangleRulesLive(data.rules);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch strangle rules:', e);
+    }
+  };
+
   // Initial mount load: keep concurrent requests <= 5 so Chrome never starves the /ws/stream handshake
   useEffect(() => {
     fetchStatus();
@@ -598,6 +623,7 @@ export default function App() {
     fetchMtm();
     fetchFeedHealth();
     fetchStraddleRules();
+    fetchStrangleRules();
   }, []);
 
   // Sync strategy Paper vs Live mode on mount and whenever user switches Paper vs Live mode
@@ -662,7 +688,9 @@ export default function App() {
       if (msg.rangeflow) setRangeflowData(msg.rangeflow);
       if (msg.sensex_vwap) setVwapData(msg.sensex_vwap);
       if (msg.nifty_martingale) setNiftyMartingaleData(msg.nifty_martingale);
-      if (msg.delta_neutral) setDeltaNeutralData(msg.delta_neutral);
+      if (msg.delta_neutral_nifty) setDeltaNeutralNiftyData(msg.delta_neutral_nifty);
+      else if (msg.delta_neutral) setDeltaNeutralNiftyData(msg.delta_neutral);
+      if (msg.delta_neutral_sensex) setDeltaNeutralSensexData(msg.delta_neutral_sensex);
 
       const globalCfg = isPaperModeRef.current ? msg.global_mtm_paper : msg.global_mtm_live;
       if (globalCfg) {
@@ -687,6 +715,9 @@ export default function App() {
       if (Array.isArray(msg.straddle_rules_live)) {
         setStraddleRulesLive(msg.straddle_rules_live);
       }
+      if (Array.isArray(msg.strangle_rules_live)) {
+        setStrangleRulesLive(msg.strangle_rules_live);
+      }
 
       if (Array.isArray(msg.order_events) && msg.order_events.length > 0) {
         if (lastOrderEventIdRef.current === null) {
@@ -708,7 +739,11 @@ export default function App() {
           const evKind = String(ev.kind || '');
           const isTarget = evKind.includes('TARGET');
           const isBook = evKind.includes('BOOK');
-          const hudSub = isTarget ? 'Target Confirmed' : isBook ? 'Straddle Booked' : 'SL Confirmed';
+          const hudSub = isTarget
+            ? 'Target Confirmed'
+            : isBook
+              ? (evKind.includes('STRANGLE') ? 'Strangle Booked' : 'Straddle Booked')
+              : 'SL Confirmed';
           const hudTheme = ev.success ? (isTarget || isBook ? 'emerald' : 'amber') : 'rose';
           triggerOrderHud(
             ev.action || (isTarget ? 'TARGET EXIT' : isBook ? 'STRADDLE BOOK' : 'SL EXIT'),
@@ -1082,6 +1117,146 @@ export default function App() {
       return false;
     } catch (e) {
       showToast('Straddle Book Error', e.message, 'error');
+      return false;
+    }
+  };
+
+  // 4c. 1-Click Strangle Order Execution & Combined Rules / Book
+  const handleStrangleOrder = async (pair, action) => {
+    try {
+      const inst = resolveOrderInstrument(
+        pair?.ceRow?.ce_symbol || pair?.peRow?.pe_symbol,
+        pair?.ceStrike || pair?.peStrike,
+        activeInstrumentRef.current
+      );
+      const isSensex = inst === 'SENSEX';
+      const lotSize = isSensex ? 20 : 65;
+      const totalQty = universalLots * lotSize;
+      const combinedLtp = (Number(pair?.ceRow?.ce_ltp) || 0) + (Number(pair?.peRow?.pe_ltp) || 0);
+
+      triggerOrderHud(
+        `STRANGLE ${action}`,
+        `${inst} ${pair.peStrike}P+${pair.ceStrike}C`,
+        totalQty,
+        combinedLtp,
+        action.toUpperCase() === 'BUY' ? 'emerald' : 'rose',
+        `${universalLots}L × ${lotSize}`
+      );
+
+      const payload = {
+        instrument: inst,
+        pe_strike: pair.peStrike,
+        ce_strike: pair.ceStrike,
+        pe_symbol: pair.peRow.pe_symbol,
+        ce_symbol: pair.ceRow.ce_symbol,
+        pe_ltp: pair.peRow.pe_ltp,
+        ce_ltp: pair.ceRow.ce_ltp,
+        action,
+        lots: universalLots,
+        qty: totalQty,
+        use_hedge: useHedge,
+        hedge_distance: hedgeDistance,
+        is_paper: isPaperMode
+      };
+
+      const res = await fetch(`${API_BASE}/api/strangle-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        const hedgeMsg = data.hedge_orders?.length > 0 ? ` + ${data.hedge_orders.length} Hedge Leg(s)` : '';
+        const modeTag = isPaperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+        showToast(
+          `${modeTag}1-Click Strangle ${action} (${pair.peStrike}P + ${pair.ceStrike}C)`,
+          `Simultaneously executed PE & CE legs (${universalLots} Lots / ${totalQty} Qty)${hedgeMsg} ${isPaperMode ? '(System Saved)' : 'via XTS'}.`,
+          'success'
+        );
+        fetchPositions();
+      } else {
+        const errDetail = data.message || (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(', ') : data.detail) || 'Strangle order failed at broker';
+        showToast('Strangle Order Failed', errDetail, 'error', 6500);
+        fetchPositions();
+      }
+    } catch (e) {
+      showToast('Strangle Order Failed', e.message, 'error');
+    }
+  };
+
+  const handleAddStrangleRule = async (payload) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/strangle-rules`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, is_paper: isPaperModeRef.current })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (Array.isArray(data.rules)) setStrangleRulesLive(data.rules);
+        const r = data.rule;
+        showToast(
+          `${r.rule_type === 'TARGET' ? '🎯' : '🛑'} Strangle ${r.rule_type} Set`,
+          `${r.instrument} ${r.pe_strike}P+${r.ce_strike}C: Book ${r.lots}L when Strangle ${r.rule_type === 'TARGET' ? '≤' : '≥'} ₹${Number(r.trigger_price).toFixed(2)}${r.book_hedges ? ' (+ Hedges)' : ''}.`,
+          'success'
+        );
+        return true;
+      }
+      showToast('Strangle Rule Rejected', data.message || 'Could not save rule', 'error');
+      return false;
+    } catch (e) {
+      showToast('Strangle Rule Error', e.message, 'error');
+      return false;
+    }
+  };
+
+  const handleDeleteStrangleRule = async (ruleId) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/strangle-rules/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule_id: ruleId })
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.rules)) {
+        setStrangleRulesLive(data.rules);
+        showToast('Strangle Rule Removed', 'Combined Strangle Target/SL rule deleted.', 'info', 2500);
+      }
+    } catch (e) {
+      showToast('Delete Failed', e.message, 'error');
+    }
+  };
+
+  const handleBookStrangleNow = async (payload) => {
+    try {
+      const inst = payload.instrument || activeInstrumentRef.current;
+      const lotSize = inst === 'SENSEX' ? 20 : 65;
+      const combinedLtp = (Number(payload.ce_ltp) || 0) + (Number(payload.pe_ltp) || 0);
+      triggerOrderHud(
+        'STRANGLE BOOK',
+        `${inst} ${payload.pe_strike}P+${payload.ce_strike}C`,
+        (Number(payload.lots) || 1) * lotSize,
+        combinedLtp,
+        'emerald',
+        `Booking ${payload.lots}L${payload.book_hedges ? ' + Hedges' : ''}`
+      );
+      const res = await fetch(`${API_BASE}/api/strangle-book-now`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, is_paper: isPaperModeRef.current })
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast('⚡ [LIVE] Strangle Booked', data.message, 'success');
+        await Promise.all([fetchPositions(), fetchMtm()]);
+        return true;
+      }
+      showToast('Strangle Book Failed', data.message || 'Booking failed at broker', 'error', 6000);
+      fetchPositions();
+      return false;
+    } catch (e) {
+      showToast('Strangle Book Error', e.message, 'error');
       return false;
     }
   };
@@ -1702,72 +1877,115 @@ export default function App() {
     }
   };
 
-  // DELTA NEUTRAL STRANGLE HANDLERS (Pure XTS Live)
-  const handleUpdateDeltaNeutralConfig = async (config) => {
+  // DELTA NEUTRAL STRANGLE HANDLERS (Pure XTS Live — Separate NIFTY & SENSEX Engines)
+  const applyDeltaNeutralState = (inst, data) => {
+    if (!data) return;
+    const key = String(inst || data.fixed_instrument || data.active_instrument || 'NIFTY').toUpperCase();
+    if (key === 'SENSEX') setDeltaNeutralSensexData(data);
+    else setDeltaNeutralNiftyData(data);
+  };
+
+  const handleUpdateDeltaNeutralConfig = async (instrument, config) => {
+    const inst = String(instrument || 'NIFTY').toUpperCase();
     try {
-      const res = await fetch(`${API_BASE}/api/delta-neutral/config`, {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/config?instrument=${encodeURIComponent(inst)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config)
+        body: JSON.stringify({ ...config, instrument: inst })
       });
       const data = await res.json();
       if (data.success && data.data) {
-        setDeltaNeutralData(data.data);
+        applyDeltaNeutralState(inst, data.data);
       }
     } catch (err) {
-      console.error('Failed to update Delta Neutral config:', err);
-      showToast('Config Error', 'Could not update Delta Neutral settings.', 'error');
+      console.error(`Failed to update Delta Neutral (${inst}) config:`, err);
+      showToast('Config Error', `Could not update ${inst} Delta Neutral settings.`, 'error');
     }
   };
 
-  const handleStartDeltaNeutral = async (params = {}) => {
+  const handleStartDeltaNeutral = async (instrument, params = {}) => {
+    const inst = String(instrument || 'NIFTY').toUpperCase();
     try {
-      const res = await fetch(`${API_BASE}/api/delta-neutral/start`, {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/start?instrument=${encodeURIComponent(inst)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params)
+        body: JSON.stringify({ ...params, instrument: inst })
       });
       const data = await res.json();
-      if (data.data) setDeltaNeutralData(data.data);
+      if (data.data) applyDeltaNeutralState(inst, data.data);
       if (data.success) {
-        showToast('Delta Neutral Started', data.message || 'Automation armed (Pure XTS Live).', 'success');
+        showToast(`${inst} Delta Neutral Started`, data.message || 'Automation armed (Pure XTS Live).', 'success');
         fetchPositions();
       } else {
-        showToast('Start Blocked', data.message || 'Could not start Delta Neutral automation.', 'error');
+        showToast('Start Blocked', data.message || `Could not start ${inst} Delta Neutral automation.`, 'error');
       }
     } catch (err) {
-      console.error('Failed to start Delta Neutral:', err);
+      console.error(`Failed to start Delta Neutral (${inst}):`, err);
       showToast('Start Error', err.message, 'error');
     }
   };
 
-  const handleStopDeltaNeutral = async () => {
+  const handleStopDeltaNeutral = async (instrument) => {
+    const inst = String(instrument || 'NIFTY').toUpperCase();
     try {
-      const res = await fetch(`${API_BASE}/api/delta-neutral/stop`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/api/delta-neutral/stop?instrument=${encodeURIComponent(inst)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instrument: inst })
+      });
       const data = await res.json();
-      if (data.data) setDeltaNeutralData(data.data);
-      showToast('Automation Stopped', data.message || 'Delta Neutral automation paused.', 'info');
+      if (data.data) applyDeltaNeutralState(inst, data.data);
+      showToast(`${inst} Automation Stopped`, data.message || 'Delta Neutral automation paused.', 'info');
     } catch (err) {
-      console.error('Failed to stop Delta Neutral:', err);
+      console.error(`Failed to stop Delta Neutral (${inst}):`, err);
       showToast('Stop Error', err.message, 'error');
     }
   };
 
-  const handleSquareOffDeltaNeutral = async () => {
-    triggerOrderHud('SQUARE OFF', 'Delta Neutral Strangle', 0, 0, 'rose', 'Closing Shorts & Hedges');
+  const handleSquareOffDeltaNeutral = async (instrument) => {
+    const inst = String(instrument || 'NIFTY').toUpperCase();
+    triggerOrderHud('SQUARE OFF', `${inst} Delta Neutral`, 0, 0, 'rose', 'Closing Shorts & Hedges');
     try {
-      const res = await fetch(`${API_BASE}/api/delta-neutral/square-off`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/api/delta-neutral/square-off?instrument=${encodeURIComponent(inst)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instrument: inst })
+      });
       const data = await res.json();
-      if (data.data) setDeltaNeutralData(data.data);
+      if (data.data) applyDeltaNeutralState(inst, data.data);
       if (data.success) {
-        showToast('Squared Off', data.message || 'All Delta Neutral legs squared off via XTS.', 'success');
+        showToast(`${inst} Squared Off`, data.message || `All ${inst} Delta Neutral legs squared off via XTS.`, 'success');
       } else {
         showToast('Square Off Alert', data.message || 'Square off encountered an error.', 'error');
       }
       fetchPositions();
     } catch (err) {
-      console.error('Failed to square off Delta Neutral:', err);
+      console.error(`Failed to square off Delta Neutral (${inst}):`, err);
       showToast('Square Off Error', err.message, 'error');
+    }
+  };
+
+  const handleBookDeltaNeutral = async (instrument, mode, value) => {
+    const inst = String(instrument || 'NIFTY').toUpperCase();
+    const label = mode === 'LOTS' ? `${value}L` : `${value}%`;
+    triggerOrderHud('BOOK', `${inst} Delta Neutral (${label})`, 0, 0, 'amber', `Booking ${label} Shorts & Hedges`);
+    try {
+      const res = await fetch(`${API_BASE}/api/delta-neutral/book?instrument=${encodeURIComponent(inst)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instrument: inst, mode, value })
+      });
+      const data = await res.json();
+      if (data.data) applyDeltaNeutralState(inst, data.data);
+      if (data.success) {
+        showToast(`${inst} Booked (${label})`, data.message || 'Position booked via XTS.', 'success');
+      } else {
+        showToast('Book Alert', data.message || 'Booking encountered an error.', 'error');
+      }
+      fetchPositions();
+    } catch (err) {
+      console.error(`Failed to book Delta Neutral (${inst}):`, err);
+      showToast('Book Error', err.message, 'error');
     }
   };
 
@@ -1866,7 +2084,6 @@ export default function App() {
             setHedgeDistance={setHedgeDistance}
             strikeRange={strikeRange}
             setStrikeRange={handleStrikeRangeChange}
-            onSquareOffAll={handleSquareOffAll}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenMtmChart={() => setIsMtmChartOpen(true)}
             onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
@@ -1906,6 +2123,17 @@ export default function App() {
                 Straddle Matrix
               </button>
               <button
+                onClick={() => setActiveTab('strangle')}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'strangle'
+                    ? 'bg-white text-indigo-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                Strangle Matrix
+              </button>
+              <button
                 onClick={() => {
                   setActiveTab('rangeflow');
                   if (activeInstrument !== 'SENSEX') {
@@ -1929,77 +2157,105 @@ export default function App() {
                   </span>
                 )}
               </button>
+              {SHOW_VWAP_TAB && (
+                <button
+                  onClick={() => {
+                    setActiveTab('vwap');
+                    if (activeInstrument !== 'SENSEX') {
+                      handleInstrumentChange('SENSEX');
+                    }
+                  }}
+                  className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                    activeTab === 'vwap'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                  }`}
+                >
+                  <TrendingDown className="w-3.5 h-3.5" />
+                  10m VWAP Breakdown (SENSEX)
+                  {vwapData?.is_active && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                  )}
+                  {vwapData?.day_trades > 0 && (
+                    <span className="bg-indigo-400 text-slate-900 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                      {vwapData.day_trades} TRD
+                    </span>
+                  )}
+                </button>
+              )}
+              {SHOW_MARTINGALE_TAB && (
+                <button
+                  onClick={() => {
+                    setActiveTab('martingale');
+                    if (activeInstrument !== 'NIFTY') {
+                      handleInstrumentChange('NIFTY');
+                    }
+                  }}
+                  className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                    activeTab === 'martingale'
+                      ? 'bg-gradient-to-r from-amber-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-amber-300'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5 text-amber-300" />
+                  <span>NIFTY Martingale Buy</span>
+                  {niftyMartingaleData?.is_active && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                  )}
+                  {((niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)) > 0 && (
+                    <span className="bg-amber-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                      {(niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)} LEGS
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 onClick={() => {
-                  setActiveTab('vwap');
-                  if (activeInstrument !== 'SENSEX') {
-                    handleInstrumentChange('SENSEX');
-                  }
-                }}
-                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
-                  activeTab === 'vwap'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
-                }`}
-              >
-                <TrendingDown className="w-3.5 h-3.5" />
-                10m VWAP Breakdown (SENSEX)
-                {vwapData?.is_active && (
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
-                )}
-                {vwapData?.day_trades > 0 && (
-                  <span className="bg-indigo-400 text-slate-900 text-[10px] px-1.5 py-0.2 rounded-full font-black">
-                    {vwapData.day_trades} TRD
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => {
-                  setActiveTab('martingale');
+                  setActiveTab('delta_neutral_nifty');
+                  fetchDeltaNeutralStatus('NIFTY');
                   if (activeInstrument !== 'NIFTY') {
                     handleInstrumentChange('NIFTY');
                   }
                 }}
                 className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
-                  activeTab === 'martingale'
-                    ? 'bg-gradient-to-r from-amber-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-amber-300'
+                  activeTab === 'delta_neutral_nifty'
+                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-xs font-black ring-1 ring-blue-300'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
                 }`}
               >
-                <Layers className="w-3.5 h-3.5 text-amber-300" />
-                <span>NIFTY Martingale Buy</span>
-                {niftyMartingaleData?.is_active && (
+                <Activity className="w-3.5 h-3.5 text-blue-300" />
+                <span>NIFTY Delta Neutral</span>
+                {deltaNeutralNiftyData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
-                {((niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)) > 0 && (
-                  <span className="bg-amber-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
-                    {(niftyMartingaleData?.ce_leg?.state === 'IN_TRADE' ? 1 : 0) + (niftyMartingaleData?.pe_leg?.state === 'IN_TRADE' ? 1 : 0)} LEGS
+                {deltaNeutralNiftyData?.state === 'IN_TRADE' && (
+                  <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    {deltaNeutralNiftyData?.active_lots || 1}L
                   </span>
                 )}
               </button>
               <button
                 onClick={() => {
-                  setActiveTab('delta_neutral');
-                  fetchDeltaNeutralStatus();
-                  const targetInst = deltaNeutralData?.active_instrument || deltaNeutralData?.schedule?.instrument;
-                  if (targetInst && activeInstrument !== targetInst) {
-                    handleInstrumentChange(targetInst);
+                  setActiveTab('delta_neutral_sensex');
+                  fetchDeltaNeutralStatus('SENSEX');
+                  if (activeInstrument !== 'SENSEX') {
+                    handleInstrumentChange('SENSEX');
                   }
                 }}
                 className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
-                  activeTab === 'delta_neutral'
-                    ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-xs font-black ring-1 ring-indigo-300'
+                  activeTab === 'delta_neutral_sensex'
+                    ? 'bg-gradient-to-r from-purple-600 to-violet-600 text-white shadow-xs font-black ring-1 ring-purple-300'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
                 }`}
               >
-                <Activity className="w-3.5 h-3.5 text-indigo-300" />
-                <span>Delta Neutral Strangle</span>
-                {deltaNeutralData?.is_active && (
+                <Activity className="w-3.5 h-3.5 text-purple-300" />
+                <span>SENSEX Delta Neutral</span>
+                {deltaNeutralSensexData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
-                {deltaNeutralData?.state === 'IN_TRADE' && (
+                {deltaNeutralSensexData?.state === 'IN_TRADE' && (
                   <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
-                    4 LEGS
+                    {deltaNeutralSensexData?.active_lots || 1}L
                   </span>
                 )}
               </button>
@@ -2151,6 +2407,29 @@ export default function App() {
               onBookStraddleNow={handleBookStraddleNow}
             />
           </div>
+        ) : activeTab === 'strangle' ? (
+          <div className="font-scope font-scope-straddle">
+            <StrangleTable
+              strikes={strikes}
+              allStrikes={strikesCacheRef.current?.[activeInstrument] || strikes}
+              atmStrike={atmStrike}
+              spotLtp={currentOverview?.spot_ltp}
+              expiry={currentOverview?.expiry}
+              strikeRange={strikeRange}
+              onSingleOrder={handleSingleOrder}
+              onStrangleOrder={handleStrangleOrder}
+              universalLots={universalLots}
+              activeInstrument={activeInstrument}
+              useHedge={useHedge}
+              hedgeDistance={hedgeDistance}
+              positions={positions}
+              isPaperMode={isPaperMode}
+              strangleRules={strangleRulesLive}
+              onAddStrangleRule={handleAddStrangleRule}
+              onDeleteStrangleRule={handleDeleteStrangleRule}
+              onBookStrangleNow={handleBookStrangleNow}
+            />
+          </div>
         ) : activeTab === 'rangeflow' ? (
           <div className="font-scope font-scope-strategy">
             <RangeFlowView
@@ -2193,15 +2472,33 @@ export default function App() {
               showToast={showToast}
             />
           </div>
-        ) : activeTab === 'delta_neutral' ? (
+        ) : activeTab === 'delta_neutral_nifty' ? (
           <div className="font-scope font-scope-strategy">
             <DeltaNeutralView
-              deltaNeutralData={deltaNeutralData}
+              key="NIFTY"
+              instrument="NIFTY"
+              deltaNeutralData={deltaNeutralNiftyData}
               apiBase={API_BASE}
-              onStartAutomation={handleStartDeltaNeutral}
-              onStopAutomation={handleStopDeltaNeutral}
-              onSquareOffAll={handleSquareOffDeltaNeutral}
-              onUpdateConfig={handleUpdateDeltaNeutralConfig}
+              onStartAutomation={(params) => handleStartDeltaNeutral('NIFTY', params)}
+              onStopAutomation={() => handleStopDeltaNeutral('NIFTY')}
+              onSquareOffAll={() => handleSquareOffDeltaNeutral('NIFTY')}
+              onBookPosition={(mode, value) => handleBookDeltaNeutral('NIFTY', mode, value)}
+              onUpdateConfig={(cfg) => handleUpdateDeltaNeutralConfig('NIFTY', cfg)}
+              showToast={showToast}
+            />
+          </div>
+        ) : activeTab === 'delta_neutral_sensex' ? (
+          <div className="font-scope font-scope-strategy">
+            <DeltaNeutralView
+              key="SENSEX"
+              instrument="SENSEX"
+              deltaNeutralData={deltaNeutralSensexData}
+              apiBase={API_BASE}
+              onStartAutomation={(params) => handleStartDeltaNeutral('SENSEX', params)}
+              onStopAutomation={() => handleStopDeltaNeutral('SENSEX')}
+              onSquareOffAll={() => handleSquareOffDeltaNeutral('SENSEX')}
+              onBookPosition={(mode, value) => handleBookDeltaNeutral('SENSEX', mode, value)}
+              onUpdateConfig={(cfg) => handleUpdateDeltaNeutralConfig('SENSEX', cfg)}
               showToast={showToast}
             />
           </div>

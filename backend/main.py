@@ -29,7 +29,11 @@ from models import (
     GlobalMtmTargetSLRequest,
     StraddleRuleRequest,
     StraddleRuleDeleteRequest,
-    StraddleBookNowRequest
+    StraddleBookNowRequest,
+    StrangleOrderRequest,
+    StrangleRuleRequest,
+    StrangleRuleDeleteRequest,
+    StrangleBookNowRequest,
 )
 from fyers_auth import auth_manager
 from fyers_client import fyers_client_wrapper
@@ -43,7 +47,13 @@ from telegram_notifier import telegram_notifier
 from rangeflow_engine import rangeflow_engine
 from sensex_vwap_engine import sensex_vwap_engine
 from nifty_martingale_engine import nifty_martingale_engine
-from delta_neutral_engine import delta_neutral_engine
+from delta_neutral_engine import (
+    delta_neutral_engine,
+    nifty_delta_neutral_engine,
+    sensex_delta_neutral_engine,
+    delta_neutral_engines,
+    get_delta_neutral_engine,
+)
 from mtm_recorder import mtm_recorder
 from fastapi.responses import HTMLResponse, Response
 
@@ -470,13 +480,14 @@ async def background_tick_stream():
                     last_err_log_at = now
                     print(f"[Stream] NiftyMartingale tick error: {e}")
 
-            # Feed Live Market Tick into Delta Neutral Strangle Engine
-            try:
-                await delta_neutral_engine.on_market_tick(fyers_client_wrapper=fyers_client_wrapper)
-            except Exception as e:
-                if (now - last_err_log_at) >= 5.0:
-                    last_err_log_at = now
-                    print(f"[Stream] DeltaNeutral tick error: {e}")
+            # Feed Live Market Tick into both independent Delta Neutral Strangle Engines (NIFTY & SENSEX)
+            for dn_inst, dn_eng in delta_neutral_engines.items():
+                try:
+                    await dn_eng.on_market_tick(fyers_client_wrapper=fyers_client_wrapper)
+                except Exception as e:
+                    if (now - last_err_log_at) >= 5.0:
+                        last_err_log_at = now
+                        print(f"[Stream] DeltaNeutral ({dn_inst}) tick error: {e}")
             
             # Build current price map for position updates (active chain + extra OTM position/hedge ticks)
             price_map = dict(option_chain_engine.extra_symbol_ltps)
@@ -597,11 +608,18 @@ async def background_tick_stream():
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
                 # Stream active strike range (default ATM +- 10, matching fast smooth cadence)
-                # Always include strikes that have open live positions or active straddle rules
+                # Always include strikes that have open live positions or active straddle/strangle rules
                 stream_range = max(10, option_chain_engine.active_strike_range)
                 extra_nifty = {int(r["strike"]) for r in execution_engine.live_straddle_rules if r.get("instrument") == "NIFTY" and r.get("strike")}
                 extra_sensex = {int(r["strike"]) for r in execution_engine.live_straddle_rules if r.get("instrument") == "SENSEX" and r.get("strike")}
-                for p in positions_live:
+                for r in execution_engine.live_strangle_rules:
+                    target_set = extra_nifty if r.get("instrument") == "NIFTY" else extra_sensex if r.get("instrument") == "SENSEX" else None
+                    if target_set is not None:
+                        if r.get("ce_strike"):
+                            target_set.add(int(r["ce_strike"]))
+                        if r.get("pe_strike"):
+                            target_set.add(int(r["pe_strike"]))
+                for p in (positions_live + positions_paper):
                     if p.get("strike"):
                         if p.get("instrument") == "NIFTY":
                             extra_nifty.add(int(p["strike"]))
@@ -643,6 +661,7 @@ async def background_tick_stream():
                     "global_mtm_live": execution_engine.get_global_mtm_target_sl(is_paper=False),
                     "global_mtm_paper": execution_engine.get_global_mtm_target_sl(is_paper=True),
                     "straddle_rules_live": execution_engine.get_live_straddle_rules(),
+                    "strangle_rules_live": execution_engine.get_live_strangle_rules(),
                     "order_events": execution_engine.get_ui_order_events(limit=20),
                     "feed_health": {
                         "status": feed_health.get("status"),
@@ -668,7 +687,9 @@ async def background_tick_stream():
                     payload_dict["sensex_vwap"] = sensex_vwap_engine.get_status()
                 # Always stream NIFTY Martingale rates live so strike picker & LTP cards update tick-by-tick even in Standby
                 payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
-                payload_dict["delta_neutral"] = delta_neutral_engine.get_status()
+                payload_dict["delta_neutral_nifty"] = nifty_delta_neutral_engine.get_status()
+                payload_dict["delta_neutral_sensex"] = sensex_delta_neutral_engine.get_status()
+                payload_dict["delta_neutral"] = payload_dict["delta_neutral_nifty"]
 
                 payload = json.dumps(payload_dict)
                 _latest_ws_payload = payload
@@ -695,9 +716,12 @@ async def background_tick_stream():
         if elapsed < 0.045:
             await asyncio.sleep(0.045 - elapsed)
         wait_timeout = 1.5
-        secs_to_dn = delta_neutral_engine.seconds_until_next_boundary()
-        if secs_to_dn is not None and secs_to_dn < wait_timeout:
-            wait_timeout = max(0.01, secs_to_dn)
+        dn_waits = [eng.seconds_until_next_boundary() for eng in delta_neutral_engines.values()]
+        dn_waits = [w for w in dn_waits if w is not None]
+        if dn_waits:
+            secs_to_dn = min(dn_waits)
+            if secs_to_dn < wait_timeout:
+                wait_timeout = max(0.01, secs_to_dn)
         try:
             await asyncio.wait_for(tick_event.wait(), timeout=wait_timeout)
         except asyncio.TimeoutError:
@@ -908,6 +932,33 @@ async def execute_order(req: OrderRequest):
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return result
 
+def _resolve_pair_hedge_legs(req, inst: str, ce_strike: int, pe_strike: int) -> None:
+    """Populates missing OTM hedge symbols and LTPs on a Straddle/Strangle order request."""
+    if not (req.use_hedge and req.action.upper() == "SELL"):
+        return
+    offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
+    ce_hedge_strike, _ = option_chain_engine.get_hedge_strike(inst, ce_strike, req.action, offset_strikes=offset)
+    _, pe_hedge_strike = option_chain_engine.get_hedge_strike(inst, pe_strike, req.action, offset_strikes=offset)
+    chain = option_chain_engine.chain_cache.get(inst, {})
+
+    if not req.hedge_ce_symbol:
+        if ce_hedge_strike in chain:
+            req.hedge_ce_symbol = chain[ce_hedge_strike].ce_symbol
+            req.hedge_ce_ltp = max(0.5, chain[ce_hedge_strike].ce_ltp)
+        else:
+            contract_ce = instrument_master.find_contract(req.instrument, ce_hedge_strike, "CE")
+            req.hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{req.instrument} {ce_hedge_strike} CE"
+            req.hedge_ce_ltp = execution_engine._resolve_hedge_ltp_fast(inst, ce_hedge_strike, "CE", None)
+
+    if not req.hedge_pe_symbol:
+        if pe_hedge_strike in chain:
+            req.hedge_pe_symbol = chain[pe_hedge_strike].pe_symbol
+            req.hedge_pe_ltp = max(0.5, chain[pe_hedge_strike].pe_ltp)
+        else:
+            contract_pe = instrument_master.find_contract(req.instrument, pe_hedge_strike, "PE")
+            req.hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{req.instrument} {pe_hedge_strike} PE"
+            req.hedge_pe_ltp = execution_engine._resolve_hedge_ltp_fast(inst, pe_hedge_strike, "PE", None)
+
 @app.post("/api/straddle-order")
 async def execute_straddle_order(req: StraddleOrderRequest):
     """
@@ -919,35 +970,29 @@ async def execute_straddle_order(req: StraddleOrderRequest):
     t0 = time.perf_counter()
     inst = execution_engine.resolve_instrument(req.instrument, req.strike, req.ce_symbol or req.pe_symbol)
     req.instrument = inst
-    # If hedge is requested but hedge symbols not supplied, auto-compute hedge strikes
-    if req.use_hedge and req.action.upper() == "SELL":
-        offset = req.hedge_distance or settings.DEFAULT_HEDGE_OFFSET_STRIKES
-        ce_hedge_strike, pe_hedge_strike = option_chain_engine.get_hedge_strike(
-            inst, req.strike, req.action, offset_strikes=offset
-        )
-        chain = option_chain_engine.chain_cache.get(inst, {})
-        
-        if not req.hedge_ce_symbol:
-            if ce_hedge_strike in chain:
-                req.hedge_ce_symbol = chain[ce_hedge_strike].ce_symbol
-                req.hedge_ce_ltp = max(0.5, chain[ce_hedge_strike].ce_ltp)
-            else:
-                contract_ce = instrument_master.find_contract(req.instrument, ce_hedge_strike, "CE")
-                req.hedge_ce_symbol = contract_ce["tsym"] if contract_ce else f"{req.instrument} {ce_hedge_strike} CE"
-                req.hedge_ce_ltp = execution_engine._resolve_hedge_ltp_fast(inst, ce_hedge_strike, "CE", None)
-                
-        if not req.hedge_pe_symbol:
-            if pe_hedge_strike in chain:
-                req.hedge_pe_symbol = chain[pe_hedge_strike].pe_symbol
-                req.hedge_pe_ltp = max(0.5, chain[pe_hedge_strike].pe_ltp)
-            else:
-                contract_pe = instrument_master.find_contract(req.instrument, pe_hedge_strike, "PE")
-                req.hedge_pe_symbol = contract_pe["tsym"] if contract_pe else f"{req.instrument} {pe_hedge_strike} PE"
-                req.hedge_pe_ltp = execution_engine._resolve_hedge_ltp_fast(inst, pe_hedge_strike, "PE", None)
+    _resolve_pair_hedge_legs(req, inst, req.strike, req.strike)
 
     result = await execution_engine.execute_straddle_order(req)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     print(f"[API] /api/straddle-order {req.action} {req.instrument} {req.strike} completed in {elapsed_ms:.1f}ms (success={result.get('success')})")
+    asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    return result
+
+@app.post("/api/strangle-order")
+async def execute_strangle_order(req: StrangleOrderRequest):
+    """
+    1-Click Strangle Order (distinct PE & CE strikes):
+    - If HEDGE active: fires BUY OTM hedge legs relative to each short leg FIRST, then dispatches CE and PE legs concurrently.
+    """
+    import time
+    t0 = time.perf_counter()
+    inst = execution_engine.resolve_instrument(req.instrument, req.ce_strike or req.pe_strike, req.ce_symbol or req.pe_symbol)
+    req.instrument = inst
+    _resolve_pair_hedge_legs(req, inst, req.ce_strike, req.pe_strike)
+
+    result = await execution_engine.execute_strangle_order(req)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[API] /api/strangle-order {req.action} {req.instrument} {req.pe_strike}P+{req.ce_strike}C completed in {elapsed_ms:.1f}ms (success={result.get('success')})")
     asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
     return result
 
@@ -1100,6 +1145,39 @@ async def book_straddle_now(req: StraddleBookNowRequest):
         return await execution_engine.book_live_straddle_now(req)
     except Exception as e:
         print(f"[API] book_straddle_now error: {e}")
+        return {"success": False, "message": str(e)}
+
+@app.get("/api/strangle-rules")
+async def get_strangle_rules():
+    """Returns active live combined strangle Target & SL rules."""
+    return {"success": True, "rules": execution_engine.get_live_strangle_rules()}
+
+@app.post("/api/strangle-rules")
+async def add_strangle_rule(req: StrangleRuleRequest):
+    """Creates a persisted live combined strangle Target or SL rule."""
+    try:
+        return execution_engine.add_live_strangle_rule(req)
+    except Exception as e:
+        print(f"[API] add_strangle_rule error: {e}")
+        return {"success": False, "message": str(e)}
+
+@app.post("/api/strangle-rules/delete")
+async def delete_strangle_rule(req: StrangleRuleDeleteRequest):
+    """Deletes a live combined strangle Target or SL rule."""
+    return execution_engine.delete_live_strangle_rule(req.rule_id)
+
+@app.delete("/api/strangle-rules/{rule_id}")
+async def delete_strangle_rule_by_id(rule_id: str):
+    """Deletes a live combined strangle Target or SL rule by ID."""
+    return execution_engine.delete_live_strangle_rule(rule_id)
+
+@app.post("/api/strangle-book-now")
+async def book_strangle_now(req: StrangleBookNowRequest):
+    """Immediately books partial/full lots of a live short strangle via MPO (optionally closing hedges)."""
+    try:
+        return await execution_engine.book_live_strangle_now(req)
+    except Exception as e:
+        print(f"[API] book_strangle_now error: {e}")
         return {"success": False, "message": str(e)}
 
 @app.post("/api/save-market-data")
@@ -1310,23 +1388,28 @@ async def reset_nifty_martingale():
 # =============================================================
 
 @app.get("/api/delta-neutral/status")
-async def get_delta_neutral_status():
+async def get_delta_neutral_status(instrument: Optional[str] = Query(default=None)):
     """Returns current Delta Neutral Strangle status, schedule, active legs, trigger metrics & P&L."""
-    return delta_neutral_engine.get_status()
+    eng = get_delta_neutral_engine(instrument)
+    return eng.get_status()
 
 @app.post("/api/delta-neutral/config")
-async def update_delta_neutral_config(payload: Dict[str, Any]):
-    """Updates Delta Neutral Strangle config (lots, tomorrow_is_holiday, custom_holidays)."""
-    updated = delta_neutral_engine.update_config(payload)
+async def update_delta_neutral_config(payload: Dict[str, Any], instrument: Optional[str] = Query(default=None)):
+    """Updates Delta Neutral Strangle config (lots, profit_lock_margin_pct, tomorrow_is_holiday, custom_holidays)."""
+    inst = payload.get("instrument") or instrument
+    eng = get_delta_neutral_engine(inst)
+    updated = eng.update_config(payload)
     return {"success": True, "data": updated}
 
 @app.post("/api/delta-neutral/start")
-async def start_delta_neutral_automation(payload: Dict[str, Any] = None):
+async def start_delta_neutral_automation(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
     """Starts Delta Neutral Strangle automation (waits for 09:16 IST or enters immediately if >= 09:16)."""
     body = payload or {}
+    inst = body.get("instrument") or instrument
+    eng = get_delta_neutral_engine(inst)
     lots = body.get("lots")
     tomorrow_is_holiday = body.get("tomorrow_is_holiday")
-    result = await delta_neutral_engine.start_automation(
+    result = await eng.start_automation(
         lots=lots,
         tomorrow_is_holiday=tomorrow_is_holiday,
         fyers_client_wrapper=fyers_client_wrapper,
@@ -1336,49 +1419,74 @@ async def start_delta_neutral_automation(payload: Dict[str, Any] = None):
     return result
 
 @app.post("/api/delta-neutral/stop")
-async def stop_delta_neutral_automation():
+async def stop_delta_neutral_automation(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
     """Stops Delta Neutral Strangle automation without closing open positions."""
-    return delta_neutral_engine.stop_automation()
+    body = payload or {}
+    eng = get_delta_neutral_engine(body.get("instrument") or instrument)
+    return eng.stop_automation()
 
 @app.post("/api/delta-neutral/square-off")
-async def square_off_delta_neutral():
+async def square_off_delta_neutral(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
     """Immediately squares off all active Delta Neutral Strangle legs (Short legs first, then Fixed Hedges)."""
-    return await delta_neutral_engine.square_off_all(reason="MANUAL_SQUARE_OFF", disable_automation=True)
+    body = payload or {}
+    eng = get_delta_neutral_engine(body.get("instrument") or instrument)
+    return await eng.square_off_all(reason="MANUAL_SQUARE_OFF", disable_automation=True)
+
+@app.post("/api/delta-neutral/book")
+async def book_delta_neutral_position(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
+    """Partially or fully books active Delta Neutral lots (25%, 50%, 100%, custom %, or custom lots)."""
+    body = payload or {}
+    eng = get_delta_neutral_engine(body.get("instrument") or instrument)
+    mode = body.get("mode", "PCT")
+    value = body.get("value", 100)
+    return await eng.book_position(mode=mode, value=value)
 
 @app.get("/api/delta-neutral/calendar")
-async def get_delta_neutral_calendar():
+async def get_delta_neutral_calendar(instrument: Optional[str] = Query(default=None)):
     """Returns saved daily P&L calendar entries and lifetime strategy totals for Delta Neutral."""
-    return {"success": True, **delta_neutral_engine.get_calendar_data()}
+    eng = get_delta_neutral_engine(instrument)
+    return {"success": True, **eng.get_calendar_data()}
 
 @app.post("/api/delta-neutral/calendar/save")
-async def save_delta_neutral_calendar(payload: Dict[str, Any] = None):
+async def save_delta_neutral_calendar(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
     """Saves today's (or specified date's) Delta Neutral P&L & expenses into persistent calendar and syncs CSV."""
-    res = delta_neutral_engine.save_day_to_calendar(payload or {})
-    return {**res, "status": delta_neutral_engine.get_status()}
+    body = payload or {}
+    eng = get_delta_neutral_engine(body.get("instrument") or instrument)
+    res = eng.save_day_to_calendar(body)
+    return {**res, "status": eng.get_status()}
 
 @app.delete("/api/delta-neutral/calendar/{date_str}")
-async def delete_delta_neutral_calendar_entry(date_str: str):
+async def delete_delta_neutral_calendar_entry(date_str: str, instrument: Optional[str] = Query(default=None)):
     """Deletes a specific date entry from the Delta Neutral P&L calendar."""
-    res = delta_neutral_engine.delete_calendar_entry(date_str)
-    return {**res, "status": delta_neutral_engine.get_status()}
+    eng = get_delta_neutral_engine(instrument)
+    res = eng.delete_calendar_entry(date_str)
+    return {**res, "status": eng.get_status()}
 
 @app.get("/api/delta-neutral/trade-logs")
-async def get_delta_neutral_trade_logs(date: Optional[str] = Query(default=None)):
+async def get_delta_neutral_trade_logs(
+    date: Optional[str] = Query(default=None),
+    instrument: Optional[str] = Query(default=None),
+):
     """Returns historical + today's Delta Neutral trade logs with expense breakdown & summary."""
-    return {"success": True, **delta_neutral_engine.get_historical_trade_logs(date_filter=date)}
+    eng = get_delta_neutral_engine(instrument)
+    return {"success": True, **eng.get_historical_trade_logs(date_filter=date)}
 
 @app.post("/api/delta-neutral/trade-logs/save-csv")
-async def save_delta_neutral_trade_logs_csv():
+async def save_delta_neutral_trade_logs_csv(payload: Dict[str, Any] = None, instrument: Optional[str] = Query(default=None)):
     """Explicitly syncs today's Delta Neutral trade logs to persistent CSV on disk."""
-    return delta_neutral_engine.save_trade_logs_csv()
+    body = payload or {}
+    eng = get_delta_neutral_engine(body.get("instrument") or instrument)
+    return eng.save_trade_logs_csv()
 
 @app.get("/api/delta-neutral/trade-logs/csv")
 async def download_delta_neutral_trade_logs_csv(
     scope: str = Query(default="all"),
     date: Optional[str] = Query(default=None),
+    instrument: Optional[str] = Query(default=None),
 ):
     """Downloads Delta Neutral historical or single-day trade logs as a properly formatted CSV file."""
-    csv_text, filename = delta_neutral_engine.export_trade_logs_csv_text(scope=scope, date_str=date)
+    eng = get_delta_neutral_engine(instrument)
+    csv_text, filename = eng.export_trade_logs_csv_text(scope=scope, date_str=date)
     return Response(
         content=csv_text,
         media_type="text/csv; charset=utf-8",
