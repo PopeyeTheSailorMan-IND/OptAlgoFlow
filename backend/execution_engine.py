@@ -14,6 +14,7 @@ from models import (
     PositionItem, RollPositionRequest, TargetSLRequest,
     StraddleRuleRequest, StraddleBookNowRequest,
     StrangleRuleRequest, StrangleBookNowRequest,
+    SquareOffSelectedRequest,
 )
 from instrument_master import instrument_master
 from telegram_notifier import telegram_notifier
@@ -1654,29 +1655,31 @@ class ExecutionEngine:
                 errs.append(str(r))
         return errs
 
-    async def square_off_all(self, is_paper: bool = True, pct: int = 100) -> Dict:
-        """
-        Emergency / Auto / Instant partial square off open positions (pct: 25, 50, 75, 100):
-        1. In live mode, forces fresh XTS positions + live option LTPs first so quantities & MPOs are never stale.
-        2. Fires ALL SHORT legs concurrently first, verifies fills if long hedges exist, then fires LONG legs.
-        3. Never closes protective hedges if short buy-back failed; reports real success/error status.
-        """
-        pct_val = max(1, min(100, int(pct or 100)))
-        if not is_paper:
-            await self._ensure_live_positions_and_ltps()
+    async def _execute_bulk_square_off(
+        self,
+        pos_targets: List[Tuple[PositionItem, Optional[int]]],
+        pct_val: Optional[int],
+        is_paper: bool,
+        tag: str,
+        empty_message: str,
+        success_message: str,
+        failure_prefix: str,
+    ) -> Dict:
+        """Closes a list of (PositionItem, optional_custom_lots) safely: short legs first, then long hedges."""
+        if not pos_targets:
+            return {"success": False, "pct": pct_val, "message": empty_message, "count": 0, "details": []}
 
-        positions = self.get_positions(is_paper)
-        if not positions:
-            return {"success": False, "pct": pct_val, "message": "No open positions to square off.", "count": 0, "details": []}
-
-        def _build_req(pos: PositionItem) -> OrderRequest:
+        def _build_req(pos: PositionItem, custom_lots: Optional[int]) -> OrderRequest:
             opposing_action = "SELL" if pos.qty > 0 else "BUY"
             lot_size = self.get_lot_size(pos.instrument, strike=pos.strike, symbol=pos.symbol)
             abs_qty = abs(int(pos.qty or 0))
             total_lots = abs(int(pos.lots or 0))
             if total_lots <= 0 and abs_qty > 0:
                 total_lots = max(1, abs_qty // lot_size)
-            if pct_val >= 100:
+            if custom_lots is not None:
+                lots_to_close = min(total_lots, max(1, int(custom_lots)))
+                qty_to_close = abs_qty if (lots_to_close >= total_lots and abs_qty > 0) else lots_to_close * lot_size
+            elif pct_val is None or pct_val >= 100:
                 lots_to_close = total_lots
                 qty_to_close = abs_qty if abs_qty > 0 else lots_to_close * lot_size
             else:
@@ -1694,11 +1697,11 @@ class ExecutionEngine:
                 opt_type=pos.option_type if pos.option_type in ("CE", "PE") else None,
                 product_type=pos.product_type,
                 is_paper=is_paper,
-                tag=f"AUTO_BOOK_{pct_val}PCT" if pct_val < 100 else "PANIC_SQUARE_OFF"
+                tag=tag,
             )
 
-        short_reqs = [_build_req(p) for p in positions if p.qty < 0]
-        long_reqs = [_build_req(p) for p in positions if p.qty >= 0]
+        short_reqs = [_build_req(p, lots) for p, lots in pos_targets if p.qty < 0]
+        long_reqs = [_build_req(p, lots) for p, lots in pos_targets if p.qty >= 0]
 
         results: List[Any] = []
         if short_reqs:
@@ -1712,7 +1715,7 @@ class ExecutionEngine:
                     "success": False,
                     "pct": pct_val,
                     "message": f"Short leg exit failed ({' | '.join(short_errs)}). Protective long hedges kept open.",
-                    "count": len(positions),
+                    "count": len(pos_targets),
                     "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results],
                 }
             if not is_paper and long_reqs:
@@ -1736,14 +1739,79 @@ class ExecutionEngine:
         return {
             "success": overall_ok,
             "pct": pct_val,
-            "message": (
-                f"Successfully booked {pct_val}% across {len(positions)} position(s)."
-                if overall_ok
-                else f"Booking {pct_val}% failed: {' | '.join(all_errs)}"
-            ),
-            "count": len(positions),
-            "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results]
+            "message": success_message if overall_ok else f"{failure_prefix}: {' | '.join(all_errs)}",
+            "count": len(pos_targets),
+            "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results],
         }
+
+    async def square_off_all(self, is_paper: bool = True, pct: int = 100) -> Dict:
+        """
+        Emergency / Auto / Instant partial square off open positions (pct: 25, 50, 75, 100):
+        1. In live mode, forces fresh XTS positions + live option LTPs first so quantities & MPOs are never stale.
+        2. Fires ALL SHORT legs concurrently first, verifies fills if long hedges exist, then fires LONG legs.
+        3. Never closes protective hedges if short buy-back failed; reports real success/error status.
+        """
+        pct_val = max(1, min(100, int(pct or 100)))
+        if not is_paper:
+            await self._ensure_live_positions_and_ltps()
+
+        positions = self.get_positions(is_paper)
+        return await self._execute_bulk_square_off(
+            pos_targets=[(p, None) for p in positions],
+            pct_val=pct_val,
+            is_paper=is_paper,
+            tag=f"AUTO_BOOK_{pct_val}PCT" if pct_val < 100 else "PANIC_SQUARE_OFF",
+            empty_message="No open positions to square off.",
+            success_message=f"Successfully booked {pct_val}% across {len(positions)} position(s).",
+            failure_prefix=f"Booking {pct_val}% failed",
+        )
+
+    async def square_off_selected(self, req: SquareOffSelectedRequest) -> Dict:
+        """
+        Selectively books user-checked positions from the Net Position table (by pct or per-position lots).
+        Closes SHORT legs first and verifies fills before closing selected LONG hedges.
+        """
+        is_paper = bool(req.is_paper)
+        pct_val = max(1, min(100, int(req.pct))) if req.pct is not None else None
+        if not is_paper:
+            await self._ensure_live_positions_and_ltps()
+
+        positions = self.get_positions(is_paper)
+        if not positions:
+            return {"success": False, "pct": pct_val, "message": "No open positions to book.", "count": 0, "details": []}
+
+        id_lots: Dict[str, Optional[int]] = {}
+        sym_lots: Dict[str, Optional[int]] = {}
+        for item in req.items:
+            if item.id:
+                id_lots[item.id] = item.lots
+            if item.symbol:
+                sym_lots[item.symbol] = item.lots
+        for sym in req.symbols:
+            if sym and sym not in sym_lots:
+                sym_lots[sym] = None
+
+        matched: List[Tuple[PositionItem, Optional[int]]] = []
+        for p in positions:
+            if p.id in id_lots:
+                matched.append((p, id_lots[p.id] if pct_val is None else None))
+            elif p.symbol in sym_lots:
+                matched.append((p, sym_lots[p.symbol] if pct_val is None else None))
+
+        if not matched:
+            return {"success": False, "pct": pct_val, "message": "None of the selected positions are currently open.", "count": 0, "details": []}
+
+        label = f"{pct_val}%" if pct_val is not None else "custom lots"
+        tag = f"SELECTED_BOOK_{pct_val}PCT" if pct_val is not None else "SELECTED_BOOK_LOTS"
+        return await self._execute_bulk_square_off(
+            pos_targets=matched,
+            pct_val=pct_val,
+            is_paper=is_paper,
+            tag=tag,
+            empty_message="No matching open positions selected.",
+            success_message=f"Successfully booked {label} across {len(matched)} selected position(s).",
+            failure_prefix=f"Selected booking ({label}) failed",
+        )
 
     async def square_off_strategy(self, strategy: str, is_paper: bool = True) -> Dict:
         """
@@ -1755,71 +1823,15 @@ class ExecutionEngine:
             await self._ensure_live_positions_and_ltps()
         positions = self.get_positions(is_paper)
         matching = [p for p in positions if getattr(p, "strategy_tag", "MANUAL") == target_tag]
-        if not matching:
-            return {
-                "success": False,
-                "message": f"No open positions found for strategy '{target_tag}'.",
-                "count": 0
-            }
-
-        def _build_req(pos: PositionItem) -> OrderRequest:
-            opposing_action = "SELL" if pos.qty > 0 else "BUY"
-            return OrderRequest(
-                symbol=pos.symbol,
-                action=opposing_action,
-                qty=abs(pos.qty),
-                lots=abs(pos.lots),
-                current_ltp=pos.ltp,
-                instrument=pos.instrument,
-                strike=pos.strike,
-                opt_type=pos.option_type if pos.option_type in ("CE", "PE") else None,
-                product_type=pos.product_type,
-                is_paper=is_paper,
-                tag=f"SQUARE_OFF_{target_tag}"
-            )
-
-        short_reqs = [_build_req(p) for p in matching if p.qty < 0]
-        long_reqs = [_build_req(p) for p in matching if p.qty >= 0]
-        results: List[Any] = []
-        if short_reqs:
-            short_results = list(await asyncio.gather(*[self.execute_order(r) for r in short_reqs], return_exceptions=True))
-            results.extend(short_results)
-            short_errs = self._collect_order_failures(short_results)
-            if short_errs and long_reqs:
-                if not is_paper and self.xts_client and self.xts_client.is_connected:
-                    await self.xts_client.get_positions(force=True)
-                return {
-                    "success": False,
-                    "message": f"Short leg exit failed ({' | '.join(short_errs)}). Protective hedges kept open.",
-                    "count": len(matching),
-                    "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results]
-                }
-            if not is_paper and long_reqs:
-                short_slices = []
-                for r in short_results:
-                    if isinstance(r, dict) and isinstance(r.get("slices"), list):
-                        short_slices.extend(r["slices"])
-                if short_slices:
-                    await self.resolve_order_fills(short_slices, fallback_ltp=1.0, is_paper=False, wait_seconds=1.2)
-        if long_reqs:
-            results.extend(await asyncio.gather(*[self.execute_order(r) for r in long_reqs], return_exceptions=True))
-
-        if not is_paper and self.xts_client and self.xts_client.is_connected:
-            await self.xts_client.get_positions(force=True)
-            asyncio.create_task(self.xts_client.get_balance(force=True))
-
-        all_errs = self._collect_order_failures(results)
-        overall_ok = len(results) > 0 and len(all_errs) == 0
-        return {
-            "success": overall_ok,
-            "message": (
-                f"Successfully squared off {len(matching)} {target_tag} position(s)."
-                if overall_ok
-                else f"Square off {target_tag} failed: {' | '.join(all_errs)}"
-            ),
-            "count": len(matching),
-            "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results]
-        }
+        return await self._execute_bulk_square_off(
+            pos_targets=[(p, None) for p in matching],
+            pct_val=100,
+            is_paper=is_paper,
+            tag=f"SQUARE_OFF_{target_tag}",
+            empty_message=f"No open positions found for strategy '{target_tag}'.",
+            success_message=f"Successfully squared off {len(matching)} {target_tag} position(s).",
+            failure_prefix=f"Square off {target_tag} failed",
+        )
 
     def _resolve_live_product_type(self, symbol: str, requested_product_type: Optional[str]) -> str:
         """Resolves XTS productType (NRML/MIS/CNC), matching open position's ProductType on exits."""

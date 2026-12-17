@@ -590,10 +590,16 @@ class OptionChainEngine:
             print(f"[OptionChainEngine] Error calling FYERS quotes: {e}")
         return {}
 
-    def sync_extra_position_quotes(self, fyers_client_wrapper, fyers_symbols: List[str]) -> int:
+    def sync_extra_position_quotes(
+        self,
+        fyers_client_wrapper,
+        fyers_symbols: List[str],
+        include_in_chain: bool = False,
+    ) -> int:
         """
-        Fetches live FYERS /quotes ONLY for open position contracts outside chain_cache
-        (e.g. non-weekly/monthly expiries or deep OTM hedges). Automatically resolves weekly vs monthly symbol format.
+        Fetches live FYERS /quotes for open position contracts (out-of-range OTM hedges and
+        non-weekly expiries, or all provided symbols when include_in_chain=True).
+        Automatically resolves weekly vs monthly symbol format.
         """
         if not fyers_symbols or not fyers_client_wrapper:
             return 0
@@ -601,13 +607,14 @@ class OptionChainEngine:
             return 0
 
         with self._sync_lock:
-            in_chain = set(self.symbol_to_strike.keys()) if self.fetched_strike_range > 0 else set()
+            in_chain = set(self.symbol_to_strike.keys()) if (self.fetched_strike_range > 0 and not include_in_chain) else set()
         extra = [s for s in dict.fromkeys(fyers_symbols) if s and s not in in_chain and (s.startswith("NSE:") or s.startswith("BSE:"))]
         if not extra:
             return 0
 
         updated_count = 0
         confirmed_valid: set = set()
+        now_ts = time.time()
 
         def _process_quotes_resp(res_obj: Dict) -> None:
             nonlocal updated_count
@@ -624,8 +631,22 @@ class OptionChainEngine:
                         pending = self._pending_symbol_candidates.get(sym)
                         if pending:
                             self.resolved_xts_to_fyers[pending[0]] = sym
-                        if float(lp) > 0:
-                            self.extra_symbol_ltps[sym] = float(lp)
+                        lp_val = float(lp)
+                        if lp_val > 0:
+                            info = self.symbol_to_strike.get(sym)
+                            if info:
+                                row = self.chain_cache.get(info["instrument"], {}).get(info["strike"])
+                                if row:
+                                    if info["is_ce"]:
+                                        row.ce_ltp = lp_val
+                                    else:
+                                        row.pe_ltp = lp_val
+                                    row.straddle_ltp = round(row.ce_ltp + row.pe_ltp, 2)
+                                    row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
+                                    if row.straddle_prev_close > 0:
+                                        row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
+                                    self._last_ws_tick_at[sym] = now_ts
+                            self.extra_symbol_ltps[sym] = lp_val
                             updated_count += 1
 
         try:

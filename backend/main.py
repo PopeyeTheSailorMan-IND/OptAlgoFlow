@@ -34,6 +34,7 @@ from models import (
     StrangleRuleRequest,
     StrangleRuleDeleteRequest,
     StrangleBookNowRequest,
+    SquareOffSelectedRequest,
 )
 from fyers_auth import auth_manager
 from fyers_client import fyers_client_wrapper
@@ -1065,6 +1066,12 @@ async def square_off_all(is_paper: bool = True, pct: int = Query(100, descriptio
     result = await execution_engine.square_off_all(is_paper=is_paper, pct=pct)
     return result
 
+@app.post("/api/square-off-selected")
+async def square_off_selected(req: SquareOffSelectedRequest):
+    """Books selected open positions from the Net Positions table (by pct or per-position lots)."""
+    result = await execution_engine.square_off_selected(req)
+    return result
+
 @app.post("/api/square-off-strategy")
 async def square_off_strategy(strategy: str = Query(..., description="Strategy name e.g. RANGEFLOW, STRADDLE, MANUAL"), is_paper: bool = True):
     """Squares off only positions matching the specified strategy tag."""
@@ -1395,7 +1402,7 @@ async def get_delta_neutral_status(instrument: Optional[str] = Query(default=Non
 
 @app.post("/api/delta-neutral/config")
 async def update_delta_neutral_config(payload: Dict[str, Any], instrument: Optional[str] = Query(default=None)):
-    """Updates Delta Neutral Strangle config (lots, profit_lock_margin_pct, tomorrow_is_holiday, custom_holidays)."""
+    """Updates Delta Neutral Strangle config (lots, position_margin, margin_per_lot, profit_lock_margin_pct, tomorrow_is_holiday, custom_holidays)."""
     inst = payload.get("instrument") or instrument
     eng = get_delta_neutral_engine(inst)
     updated = eng.update_config(payload)

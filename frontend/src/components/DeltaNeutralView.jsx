@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -83,6 +83,10 @@ export default function DeltaNeutralView({
   const [profitLockPctInput, setProfitLockPctInput] = useState(
     pnl.profit_lock_margin_pct !== undefined ? pnl.profit_lock_margin_pct : 0.75
   );
+  const [positionMarginInput, setPositionMarginInput] = useState(
+    pnl.deployed_margin !== undefined ? pnl.deployed_margin : (dn.lots || 1) * (pnl.margin_per_lot || 100000)
+  );
+  const marginInputFocusedRef = useRef(false);
   const [bookCustomMode, setBookCustomMode] = useState('PCT'); // 'PCT' | 'LOTS'
   const [bookCustomVal, setBookCustomVal] = useState('25');
   const [bookingBusy, setBookingBusy] = useState(false);
@@ -144,6 +148,12 @@ export default function DeltaNeutralView({
       setProfitLockPctInput(pnl.profit_lock_margin_pct);
     }
   }, [pnl.profit_lock_margin_pct, dn.config_updated_at]);
+
+  useEffect(() => {
+    if (!marginInputFocusedRef.current && pnl.deployed_margin !== undefined) {
+      setPositionMarginInput(pnl.deployed_margin);
+    }
+  }, [pnl.deployed_margin, dn.config_updated_at]);
 
   const fetchCalendarData = useCallback(async () => {
     try {
@@ -220,10 +230,16 @@ export default function DeltaNeutralView({
   const diffPct = Number(metrics.delta_diff_pct || 0);
   const progressPct = Math.min(100, Math.max(0, (diffPct / 90) * 100));
   const adjCount = Number(dn.adjustment_count || 0);
+  const lastAdjTime = dn.last_adjustment_time || (() => {
+    const nonAdj = new Set(['INITIAL_ENTRY', 'PARTIAL_BOOK', 'MANUAL_SQUARE_OFF', 'PROFIT_LOCK_MARGIN', 'PROFIT_LOCK_75', 'EOD_1520']);
+    const hit = adjustmentHistory.find((item) => item && !nonAdj.has(String(item.type || '')) && Number(item.step || 0) > 0 && item.time);
+    return hit ? String(hit.time) : '';
+  })();
   const premiumFloor = Number(metrics.premium_floor || 0);
   const floorActive = Boolean(metrics.floor_active);
   const profitLockTarget = Number(pnl.profit_lock_target || 0);
-  const deployedMargin = Number(pnl.deployed_margin || (lotsInput * 100000));
+  const marginPerLot = Number(pnl.margin_per_lot || 100000);
+  const deployedMargin = Number(pnl.deployed_margin || (lotsInput * marginPerLot));
   const profitLockMarginPct = Number(pnl.profit_lock_margin_pct ?? 0.75);
   const initialCredit = Number(pnl.initial_credit || 0);
   const profitLockProgress = Number(pnl.profit_lock_progress_pct || 0);
@@ -296,6 +312,30 @@ export default function DeltaNeutralView({
 
   const activeOpenLots = Number(dn.active_lots || 0);
 
+  const handleSavePositionMargin = async () => {
+    const val = Number(positionMarginInput);
+    if (!Number.isFinite(val) || val <= 0) {
+      showToast?.('Invalid Margin', 'Enter a positive position margin in ₹.', 'error');
+      return;
+    }
+    const clean = Math.round(val * 100) / 100;
+    const projectedTarget = Math.round(clean * (profitLockMarginPct / 100) * 100) / 100;
+    if (isActive && state === 'IN_TRADE' && hasOpenLegs && Number(pnl.day_net_pnl || 0) >= projectedTarget) {
+      const ok = window.confirm(
+        `Setting margin to ₹${clean.toLocaleString('en-IN')} gives a ${profitLockMarginPct}% target of ₹${projectedTarget.toLocaleString('en-IN')}, which is at/below your current Day Net P&L (₹${Number(pnl.day_net_pnl || 0).toLocaleString('en-IN')}).\n\nThis will immediately trigger full profit booking on the next tick. Continue?`
+      );
+      if (!ok) return;
+    }
+    await onUpdateConfig?.({ position_margin: clean });
+    const peakLots = Math.max(1, Number(dn.entry_lots || dn.active_lots || lotsInput || 1));
+    const perLot = Math.round(clean / peakLots);
+    showToast?.(
+      `${engineInst} Position Margin Updated`,
+      `Margin set to ₹${clean.toLocaleString('en-IN')} (₹${perLot.toLocaleString('en-IN')}/Lot) · ${profitLockMarginPct}% Lock: ₹${projectedTarget.toLocaleString('en-IN')}.`,
+      'success'
+    );
+  };
+
   const handleSaveProfitLockPct = async () => {
     const val = Number(profitLockPctInput);
     if (!Number.isFinite(val) || val < 0.01 || val > 100) {
@@ -304,7 +344,8 @@ export default function DeltaNeutralView({
     }
     const clean = Math.round(val * 10000) / 10000;
     const peakLots = Math.max(1, Number(dn.entry_lots || dn.active_lots || lotsInput || 1));
-    const projectedTarget = Math.round(peakLots * 100000 * (clean / 100) * 100) / 100;
+    const effectiveMargin = Number(pnl.deployed_margin || (peakLots * marginPerLot));
+    const projectedTarget = Math.round(effectiveMargin * (clean / 100) * 100) / 100;
     if (isActive && state === 'IN_TRADE' && hasOpenLegs && Number(pnl.day_net_pnl || 0) >= projectedTarget) {
       const ok = window.confirm(
         `Setting target to ${clean}% (₹${projectedTarget.toLocaleString('en-IN')}) is at/below your current Day Net P&L (₹${Number(pnl.day_net_pnl || 0).toLocaleString('en-IN')}).\n\nThis will immediately trigger full profit booking on the next tick. Continue?`
@@ -314,7 +355,7 @@ export default function DeltaNeutralView({
     await onUpdateConfig?.({ profit_lock_margin_pct: clean });
     showToast?.(
       `${engineInst} Profit-Lock Updated`,
-      `Daily target set to ${clean}% (₹${projectedTarget.toLocaleString('en-IN')} on ${peakLots}L margin).`,
+      `Daily target set to ${clean}% (₹${projectedTarget.toLocaleString('en-IN')} on ₹${effectiveMargin.toLocaleString('en-IN')} margin).`,
       'success'
     );
   };
@@ -903,9 +944,18 @@ export default function DeltaNeutralView({
                 ±90% Adjustment Trigger
               </span>
             </div>
-            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-              ADJ COUNT: {adjCount} (UNLIMITED)
-            </span>
+            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                ADJ COUNT: {adjCount} (UNLIMITED)
+              </span>
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-bold font-mono px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200"
+                title="Time of last adjustment"
+              >
+                <Clock className="w-2.5 h-2.5" />
+                {lastAdjTime || '--'}
+              </span>
+            </div>
           </div>
 
           <div className="flex items-baseline justify-between my-2">
@@ -1010,7 +1060,7 @@ export default function DeltaNeutralView({
               {profitLockTarget > 0 && (
                 <div
                   className="text-[11px] font-mono"
-                  title={`${profitLockMarginPct}% of ₹${deployedMargin.toLocaleString('en-IN')} Margin (₹1,00,000/Lot)`}
+                  title={`${profitLockMarginPct}% of ₹${deployedMargin.toLocaleString('en-IN')} Margin (₹${Math.round(marginPerLot).toLocaleString('en-IN')}/Lot)`}
                 >
                   <span className="font-bold text-emerald-700">
                     {profitLockMarginPct}% Lock: {formatInr(profitLockTarget)}
@@ -1018,6 +1068,33 @@ export default function DeltaNeutralView({
                   <span className="text-slate-400 ml-1">({profitLockProgress.toFixed(0)}%)</span>
                 </div>
               )}
+              <div className="flex items-center justify-end gap-1">
+                <span
+                  className="text-[10px] font-bold text-slate-500"
+                  title={`₹${Math.round(marginPerLot).toLocaleString('en-IN')}/Lot`}
+                >
+                  Margin ₹
+                </span>
+                <input
+                  type="number"
+                  min={1000}
+                  step="1000"
+                  value={positionMarginInput}
+                  onFocus={() => { marginInputFocusedRef.current = true; }}
+                  onBlur={() => { marginInputFocusedRef.current = false; }}
+                  onChange={(e) => setPositionMarginInput(e.target.value)}
+                  className="w-24 px-1.5 py-0.5 text-[11px] font-mono font-bold bg-white border border-slate-300 rounded-md text-right"
+                  title={`Enter total margin for position (currently ₹${Math.round(marginPerLot).toLocaleString('en-IN')}/Lot)`}
+                />
+                <button
+                  type="button"
+                  onClick={handleSavePositionMargin}
+                  className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold hover:bg-indigo-700"
+                  title="Update position margin & recalculate Profit-Lock target live"
+                >
+                  Set
+                </button>
+              </div>
               <div className="flex items-center justify-end gap-1">
                 <span className="text-[10px] font-bold text-slate-500">Target %</span>
                 <input
@@ -1943,7 +2020,7 @@ export default function DeltaNeutralView({
               </div>
               <div>
                 <div className="font-black text-slate-900 mb-1">4. Editable % Margin Profit-Lock, Partial Booking &amp; 15:20:00 IST EOD Exit</div>
-                <p><strong>Editable Profit-Lock % (Default 0.75%):</strong> Margin is calculated at <strong>₹1,00,000 per lot</strong>. You can update the Target % anytime (including mid-trade). If <code>day_net_pnl ≥ Target% × (Peak Lots × ₹1,00,000)</code>, all legs square off automatically (Shorts first, then Hedges). <strong>Partial Booking:</strong> Book 25%, 50%, 100%, Custom %, or Custom Lots anytime while running (Shorts closed first, then Hedges). <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
+                <p><strong>Editable Profit-Lock % (Default 0.75%) &amp; Position Margin:</strong> Default margin is <strong>₹1,00,000 per lot</strong> and can be edited anytime via <strong>Margin ₹</strong> (to match daily/expiry broker margin) alongside <strong>Target %</strong>. If <code>day_net_pnl ≥ Target% × Deployed Margin</code> (including realized P&amp;L from morning adjustments &amp; partial bookings), all legs square off automatically (Shorts first, then Hedges). <strong>Partial Booking:</strong> Book 25%, 50%, 100%, Custom %, or Custom Lots anytime while running (Shorts closed first, then Hedges). <strong>15:20:00 EOD Exit:</strong> Unconditionally closes short legs first, then fixed morning hedges via XTS Interactive API.</p>
               </div>
             </div>
           </div>

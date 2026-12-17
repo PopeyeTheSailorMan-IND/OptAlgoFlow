@@ -276,13 +276,13 @@ export default function StraddleTable({
         <thead className="bg-slate-100/95 shadow-xs">
           {/* Tier 1: Primary Group Headers */}
           <tr className="border-b border-slate-300 text-xs font-black uppercase tracking-wider">
-            <th colSpan={5} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
+            <th colSpan={3} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
               CALL OPTIONS (CE)
             </th>
             <th className="py-2 px-4 bg-slate-200 text-slate-900 border-r border-slate-300 font-extrabold">
               STRIKE
             </th>
-            <th colSpan={5} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
+            <th colSpan={3} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
               PUT OPTIONS (PE)
             </th>
             <th colSpan={4} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
@@ -293,8 +293,6 @@ export default function StraddleTable({
           {/* Tier 2: Specific Column Names */}
           <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600 tracking-wider uppercase">
             {/* Call Side */}
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">Low</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">High</th>
             <th className="py-2 px-2 text-blue-700 font-semibold bg-blue-50/60 border-r border-blue-100">Delta</th>
             <th className="py-2 px-3 text-blue-900 font-bold bg-blue-50/80 border-r border-blue-100">CE LTP</th>
             <th className="py-2 px-2 bg-blue-50/80 border-r border-slate-300">Buy / Sell</th>
@@ -305,9 +303,7 @@ export default function StraddleTable({
             {/* Put Side */}
             <th className="py-2 px-2 bg-rose-50/80 border-r border-rose-100">Buy / Sell</th>
             <th className="py-2 px-3 text-rose-900 font-bold bg-rose-50/80 border-r border-rose-100">PE LTP</th>
-            <th className="py-2 px-2 text-rose-700 font-semibold bg-rose-50/60 border-r border-rose-100">Delta</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50">High</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50 border-r border-slate-300">Low</th>
+            <th className="py-2 px-2 text-rose-700 font-semibold bg-rose-50/60 border-r border-slate-300">Delta</th>
 
             {/* Straddle Side */}
             <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/70">Straddle LTP</th>
@@ -325,17 +321,13 @@ export default function StraddleTable({
             // Skeleton loader to maintain table height smoothly with no layout shifts
             Array.from({ length: 11 }).map((_, idx) => (
               <tr key={`skeleton-${idx}`} className="animate-pulse bg-slate-50/50">
-                <td className="py-2.5 px-2 bg-blue-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
-                <td className="py-2.5 px-2 bg-blue-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
                 <td className="py-2.5 px-2 bg-blue-50/30 border-r border-blue-100"><div className="h-4 bg-blue-200/60 rounded mx-auto w-10" /></td>
                 <td className="py-2.5 px-3 bg-blue-50/40 border-r border-blue-100"><div className="h-4 bg-blue-200/70 rounded mx-auto w-14" /></td>
                 <td className="py-2 px-2 border-r border-slate-300 bg-blue-50/30"><div className="h-5 bg-slate-200 rounded mx-auto w-14" /></td>
                 <td className="py-2.5 px-4 bg-slate-100/60 border-r border-slate-300"><div className="h-5 bg-slate-300/80 rounded mx-auto w-16" /></td>
                 <td className="py-2 px-2 border-r border-rose-100 bg-rose-50/30"><div className="h-5 bg-slate-200 rounded mx-auto w-14" /></td>
                 <td className="py-2.5 px-3 bg-rose-50/40 border-r border-rose-100"><div className="h-4 bg-rose-200/70 rounded mx-auto w-14" /></td>
-                <td className="py-2.5 px-2 bg-rose-50/30 border-r border-rose-100"><div className="h-4 bg-rose-200/60 rounded mx-auto w-10" /></td>
-                <td className="py-2.5 px-2 bg-rose-50/20"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
-                <td className="py-2.5 px-2 bg-rose-50/20 border-r border-slate-300"><div className="h-4 bg-slate-200/70 rounded mx-auto w-12" /></td>
+                <td className="py-2.5 px-2 bg-rose-50/30 border-r border-slate-300"><div className="h-4 bg-rose-200/60 rounded mx-auto w-10" /></td>
                 <td className="py-2.5 px-3 bg-indigo-50/30"><div className="h-4 bg-indigo-200/70 rounded mx-auto w-16" /></td>
                 <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
@@ -384,21 +376,11 @@ export default function StraddleTable({
                     hasPosition
                       ? 'bg-amber-50/30'
                       : isAtm
-                        ? 'bg-amber-50/60 ring-1 ring-amber-300/60 font-semibold'
+                        ? 'bg-violet-50/60 ring-1 ring-violet-300/70 font-semibold'
                         : ''
                   }`}
                 >
-                  {/* 1. CE Low */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-blue-50/20">
-                    ₹{row.ce_low.toFixed(2)}
-                  </td>
-
-                  {/* 2. CE High */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-blue-50/20">
-                    ₹{row.ce_high.toFixed(2)}
-                  </td>
-
-                  {/* 3. CE Delta */}
+                  {/* 1. CE Delta */}
                   <td
                     className="py-2 px-2 tabular-nums font-semibold text-blue-700 bg-blue-50/30 border-r border-blue-100"
                     title={`CE Delta: ${ceDeltaStr} | Implied Vol: ${ceIvStr}`}
@@ -475,17 +457,19 @@ export default function StraddleTable({
                     className={`py-2 px-4 tabular-nums font-extrabold border-r border-slate-300 transition-colors ${
                       hasPosition
                         ? 'bg-amber-100/60 text-amber-950 ring-1 ring-amber-300'
-                        : 'text-slate-900 bg-slate-100/60'
+                        : isAtm
+                          ? 'bg-violet-100/70 text-violet-950'
+                          : 'text-slate-900 bg-slate-100/60'
                     }`}
                   >
                     <div className="flex items-center justify-center gap-1.5">
                       <span>{row.strike}</span>
                       {isAtm && (
-                        <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-amber-400 text-amber-950 uppercase tracking-wider shadow-xs animate-pulse">
+                        <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-violet-600 text-white uppercase tracking-wider shadow-xs animate-pulse">
                           ATM
                         </span>
                       )}
-                      {hasPosition && !isAtm && (
+                      {hasPosition && (
                         <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded-full bg-amber-500 text-amber-950 uppercase tracking-wider shadow-xs">
                           POS
                         </span>
@@ -559,20 +543,10 @@ export default function StraddleTable({
 
                   {/* 8. PE Delta */}
                   <td
-                    className="py-2 px-2 tabular-nums font-semibold text-rose-700 bg-rose-50/30 border-r border-rose-100"
+                    className="py-2 px-2 tabular-nums font-semibold text-rose-700 bg-rose-50/30 border-r border-slate-300"
                     title={`PE Delta: ${peDeltaStr} | Implied Vol: ${peIvStr}`}
                   >
                     {peDeltaStr}
-                  </td>
-
-                  {/* 9. PE High */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20">
-                    ₹{row.pe_high.toFixed(2)}
-                  </td>
-
-                  {/* 10. PE Low */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20 border-r border-slate-300">
-                    ₹{row.pe_low.toFixed(2)}
                   </td>
 
                   {/* 10. Straddle LTP (Golden Glass Capsule Frame if both CE & PE in position + live tick flash) */}

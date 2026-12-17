@@ -220,6 +220,17 @@ class StrangleBookNowRequest(BaseModel):
     hedge_pe_symbol: Optional[str] = None
     is_paper: bool = False
 
+class SelectedPositionBookItem(BaseModel):
+    id: Optional[str] = None
+    symbol: str
+    lots: Optional[int] = None
+
+class SquareOffSelectedRequest(BaseModel):
+    items: List[SelectedPositionBookItem] = []
+    symbols: List[str] = []
+    pct: Optional[int] = None
+    is_paper: bool = True
+
 class MarketOverview(BaseModel):
     instrument: str   # "NIFTY" or "SENSEX"
     spot_symbol: str

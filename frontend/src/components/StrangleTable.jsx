@@ -604,13 +604,13 @@ export default function StrangleTable({
         <thead className="bg-slate-100/95 shadow-xs">
           {/* Tier 1: Primary Group Headers */}
           <tr className="border-b border-slate-300 text-xs font-black uppercase tracking-wider">
-            <th colSpan={6} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
+            <th colSpan={4} className="py-2 px-3 bg-blue-100/90 text-blue-900 border-r border-slate-300">
               CALL OPTIONS (OTM CE)
             </th>
             <th className="py-2 px-3 bg-slate-200 text-slate-900 border-r border-slate-300 font-extrabold">
               {matchMode === 'symmetric' ? 'OFFSET / GAP' : 'GAP / DIFF'}
             </th>
-            <th colSpan={6} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
+            <th colSpan={4} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
               PUT OPTIONS (OTM PE)
             </th>
             <th colSpan={4} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
@@ -621,8 +621,6 @@ export default function StrangleTable({
           {/* Tier 2: Specific Column Names */}
           <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600 tracking-wider uppercase">
             {/* Call Side */}
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">Low</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-blue-50/50">High</th>
             <th className="py-2 px-2 text-blue-700 font-semibold bg-blue-50/60 border-r border-blue-100">Delta</th>
             <th className="py-2 px-3 text-blue-900 font-bold bg-blue-50/80 border-r border-blue-100">CE LTP</th>
             <th className="py-2 px-2 bg-blue-50/80 border-r border-blue-100">B / S</th>
@@ -637,9 +635,7 @@ export default function StrangleTable({
             <th className="py-2 px-3 text-rose-950 font-extrabold bg-rose-100/60 border-r border-rose-100">PE Strike</th>
             <th className="py-2 px-2 bg-rose-50/80 border-r border-rose-100">B / S</th>
             <th className="py-2 px-3 text-rose-900 font-bold bg-rose-50/80 border-r border-rose-100">PE LTP</th>
-            <th className="py-2 px-2 text-rose-700 font-semibold bg-rose-50/60 border-r border-rose-100">Delta</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50">High</th>
-            <th className="py-2 px-2 text-slate-500 font-semibold bg-rose-50/50 border-r border-slate-300">Low</th>
+            <th className="py-2 px-2 text-rose-700 font-semibold bg-rose-50/60 border-r border-slate-300">Delta</th>
 
             {/* Strangle Side */}
             <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/70">Strangle LTP</th>
@@ -658,7 +654,7 @@ export default function StrangleTable({
           {isLoading ? (
             Array.from({ length: 6 }).map((_, idx) => (
               <tr key={`skeleton-${idx}`} className="animate-pulse bg-slate-50/50">
-                {Array.from({ length: 17 }).map((__, cIdx) => (
+                {Array.from({ length: 13 }).map((__, cIdx) => (
                   <td key={cIdx} className="py-2.5 px-2">
                     <div className="h-4 bg-slate-200/70 rounded mx-auto w-12" />
                   </td>
@@ -725,11 +721,7 @@ export default function StrangleTable({
                         : ''
                   }`}
                 >
-                  {/* 1. CE Low */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-blue-50/20">₹{Number(ceRow.ce_low || 0).toFixed(2)}</td>
-                  {/* 2. CE High */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-blue-50/20">₹{Number(ceRow.ce_high || 0).toFixed(2)}</td>
-                  {/* 3. CE Delta */}
+                  {/* 1. CE Delta */}
                   <td
                     className="py-2 px-2 tabular-nums font-semibold text-blue-700 bg-blue-50/30 border-r border-blue-100"
                     title={`CE Delta: ${ceDeltaStr} | Implied Vol: ${ceIvStr}`}
@@ -881,21 +873,15 @@ export default function StrangleTable({
                       )}
                     </div>
                   </td>
-                  {/* 11. PE Delta */}
+                  {/* 9. PE Delta */}
                   <td
-                    className="py-2 px-2 tabular-nums font-semibold text-rose-700 bg-rose-50/30 border-r border-rose-100"
+                    className="py-2 px-2 tabular-nums font-semibold text-rose-700 bg-rose-50/30 border-r border-slate-300"
                     title={`PE Delta: ${peDeltaStr} | Implied Vol: ${peIvStr}`}
                   >
                     {peDeltaStr}
                   </td>
-                  {/* 12. PE High */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20">₹{Number(peRow.pe_high || 0).toFixed(2)}</td>
-                  {/* 13. PE Low */}
-                  <td className="py-2 px-2 tabular-nums text-slate-500 bg-rose-50/20 border-r border-slate-300">
-                    ₹{Number(peRow.pe_low || 0).toFixed(2)}
-                  </td>
 
-                  {/* 14. Combined Strangle LTP */}
+                  {/* 10. Combined Strangle LTP */}
                   <td
                     className={`relative py-1.5 px-2 tabular-nums font-extrabold transition-colors ${
                       bothInPosition ? 'bg-amber-50/50' : 'text-indigo-900 bg-indigo-50/30'

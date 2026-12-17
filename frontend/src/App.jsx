@@ -1369,6 +1369,45 @@ export default function App() {
     }
   };
 
+  // 6-selected. Book only checked positions in Net Position Table (25%, 50%, custom %, or per-row lots)
+  const handleBookSelectedPositions = async ({ items = [], pct = null } = {}) => {
+    if (!Array.isArray(items) || items.length === 0) return { success: false, message: 'No positions selected.' };
+    const paperMode = isPaperModeRef.current;
+    const pctNum = pct !== null && pct !== undefined ? Math.max(1, Math.min(100, parseInt(pct, 10) || 100)) : null;
+    const label = pctNum !== null ? `${pctNum}%` : 'ROW LOTS';
+    triggerOrderHud(
+      `BOOK ${label}`,
+      `${items.length} SELECTED`,
+      0,
+      0,
+      pctNum === 100 ? 'rose' : 'amber',
+      `Booking ${items.length} Selected Position(s)`
+    );
+    try {
+      const res = await fetch(`${API_BASE}/api/square-off-selected`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items,
+          pct: pctNum,
+          is_paper: paperMode
+        })
+      });
+      const data = await res.json();
+      const modeTag = paperMode ? '📝 [PAPER] ' : '⚡ [LIVE] ';
+      if (res.ok && data.success) {
+        showToast(`${modeTag}SELECTED BOOKED (${label})`, data.message, 'success');
+      } else {
+        showToast(`${modeTag}SELECTED BOOK FAILED`, data.message || 'Could not book selected positions', 'error', 6500);
+      }
+      await Promise.all([fetchPositions(), fetchMtm()]);
+      return data;
+    } catch (e) {
+      showToast('Selected Book Error', e.message, 'error');
+      return { success: false, message: e.message };
+    }
+  };
+
   // 6a. Strategy-Specific Square Off (Closes only that strategy's open legs)
   const handleSquareOffStrategy = async (stratName) => {
     if (!window.confirm(`Are you sure you want to square off all ${stratName} positions in ${isPaperMode ? 'PAPER' : 'LIVE'} mode?`)) {
@@ -2533,6 +2572,7 @@ export default function App() {
           onExitPosition={handleExitPosition}
           onSquareOffAll={handleSquareOffAll}
           onQuickBook={handleBookPct}
+          onBookSelected={handleBookSelectedPositions}
           onSquareOffStrategy={handleSquareOffStrategy}
           isPaperMode={isPaperMode}
           strikesCache={strikesCacheRef.current}

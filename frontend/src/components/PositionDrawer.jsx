@@ -294,6 +294,7 @@ export default function PositionDrawer({
   onExitPosition,
   onSquareOffAll,
   onQuickBook,
+  onBookSelected,
   onSquareOffStrategy,
   isPaperMode,
   strikesCache = { NIFTY: [], SENSEX: [] },
@@ -316,6 +317,9 @@ export default function PositionDrawer({
   const [activeDrawerTab, setActiveDrawerTab] = useState('positions'); // 'positions' | 'orders' | 'trades'
   const [selectedStrategy, setSelectedStrategy] = useState('ALL'); // 'ALL' | 'RANGEFLOW' | 'STRADDLE' | 'MANUAL'
   const [bookingPct, setBookingPct] = useState(null);
+  const [selectedPosKeys, setSelectedPosKeys] = useState([]);
+  const [customBookPct, setCustomBookPct] = useState('25');
+  const [bookingSelectedBusy, setBookingSelectedBusy] = useState(false);
 
   // Order Book & Trade Book state
   const [orderBook, setOrderBook] = useState([]);
@@ -590,6 +594,15 @@ export default function PositionDrawer({
   const totalBookedRealized = filteredBookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0);
 
   const strategyPnl = filteredPositions.reduce((acc, p) => acc + (p.pnl || 0), 0);
+  const getPosKey = (pos) => pos?.id || pos?.symbol;
+
+  useEffect(() => {
+    const validKeys = new Set(positions.map((p) => getPosKey(p)));
+    setSelectedPosKeys((prev) => {
+      const next = prev.filter((k) => validKeys.has(k));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [positions]);
 
   // Ranked positions sorting:
   // 1. SHORT First, then LONG
@@ -622,6 +635,55 @@ export default function PositionDrawer({
       return strikeB - strikeA;
     });
   }, [filteredPositions]);
+
+  const selectedPosSet = React.useMemo(() => new Set(selectedPosKeys), [selectedPosKeys]);
+  const selectedVisiblePositions = sortedPositions.filter((p) => selectedPosSet.has(getPosKey(p)));
+  const allVisibleSelected = sortedPositions.length > 0 && selectedVisiblePositions.length === sortedPositions.length;
+  const someVisibleSelected = selectedVisiblePositions.length > 0 && !allVisibleSelected;
+  const selectedPnl = selectedVisiblePositions.reduce((acc, p) => acc + (p.pnl || 0), 0);
+
+  const toggleSelectPos = (posKey) => {
+    setSelectedPosKeys((prev) =>
+      prev.includes(posKey) ? prev.filter((k) => k !== posKey) : [...prev, posKey]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    const visibleKeys = sortedPositions.map((p) => getPosKey(p));
+    if (allVisibleSelected) {
+      const visSet = new Set(visibleKeys);
+      setSelectedPosKeys((prev) => prev.filter((k) => !visSet.has(k)));
+    } else {
+      setSelectedPosKeys((prev) => Array.from(new Set([...prev, ...visibleKeys])));
+    }
+  };
+
+  const handleBookSelectedAction = async ({ pct = null, useRowLots = false } = {}) => {
+    if (!onBookSelected || selectedVisiblePositions.length === 0 || bookingSelectedBusy) return;
+    let pctVal = null;
+    if (!useRowLots) {
+      const parsed = parseInt(pct, 10);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
+        if (showToast) showToast('Invalid %', 'Enter a booking percentage between 1 and 100.', 'error');
+        return;
+      }
+      pctVal = parsed;
+    }
+    const items = selectedVisiblePositions.map((pos) => {
+      const pAction = getPosActionState(pos);
+      return {
+        id: pos.id || pos.symbol,
+        symbol: pos.symbol,
+        lots: useRowLots ? pAction.actionLots : undefined
+      };
+    });
+    setBookingSelectedBusy(true);
+    try {
+      await onBookSelected({ items, pct: pctVal });
+    } finally {
+      setBookingSelectedBusy(false);
+    }
+  };
 
   // Helper: extract strike and build Closer / Away strike candidates with LTP
   const getStrikeCandidates = (pos) => {
@@ -1254,10 +1316,135 @@ export default function PositionDrawer({
               </div>
               )}
 
+              {/* Selective Booking Toolbar (Select All + 25% / 50% / 75% / 100% / Custom % / Row Lots) */}
+              {positions.length > 0 && (
+                <div className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border mb-2 text-xs transition-colors ${
+                  selectedVisiblePositions.length > 0
+                    ? 'bg-indigo-50/90 border-indigo-300 shadow-2xs'
+                    : 'bg-slate-50/90 border-slate-200'
+                }`}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={toggleSelectAllVisible}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer active:scale-95 ${
+                        allVisibleSelected
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-2xs'
+                          : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+                      }`}
+                      title={allVisibleSelected ? 'Deselect all visible positions' : 'Select all visible positions'}
+                    >
+                      <span className={`w-3.5 h-3.5 rounded flex items-center justify-center border text-[10px] ${
+                        allVisibleSelected
+                          ? 'bg-white text-indigo-700 border-white'
+                          : someVisibleSelected
+                            ? 'bg-indigo-100 text-indigo-700 border-indigo-400'
+                            : 'bg-white border-slate-400 text-transparent'
+                      }`}>
+                        {allVisibleSelected ? <Check className="w-2.5 h-2.5 stroke-[3]" /> : someVisibleSelected ? '–' : ''}
+                      </span>
+                      <span>{allVisibleSelected ? `All Selected (${sortedPositions.length})` : `Select All (${sortedPositions.length})`}</span>
+                    </button>
+
+                    {selectedVisiblePositions.length > 0 ? (
+                      <>
+                        <span className="text-[11px] font-bold text-indigo-900">
+                          {selectedVisiblePositions.length} Selected · P&amp;L:{' '}
+                          <b className={`tabular-nums ${selectedPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {isMtmHidden ? '••••••' : `${selectedPnl >= 0 ? '+' : '-'}₹${formatCurrency(selectedPnl)}`}
+                          </b>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPosKeys([])}
+                          className="text-[10px] font-bold text-slate-500 hover:text-rose-600 underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-slate-500 font-medium">
+                        Tick positions below to book 25%, 50% or custom % while keeping the rest open
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                      Book Selected:
+                    </span>
+                    {[25, 50, 75, 100].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        onClick={() => handleBookSelectedAction({ pct })}
+                        className={`px-2 py-1 text-[11px] font-extrabold rounded-md transition-all cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+                          pct === 100
+                            ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-2xs'
+                            : pct === 50
+                              ? 'bg-amber-500 hover:bg-amber-600 text-white shadow-2xs'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+                        }`}
+                        title={
+                          selectedVisiblePositions.length === 0
+                            ? 'Select at least 1 position first'
+                            : `Book ${pct}% of ${selectedVisiblePositions.length} selected position(s)`
+                        }
+                      >
+                        {bookingSelectedBusy ? '...' : `${pct}%`}
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-300">
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={customBookPct}
+                        onChange={(e) => setCustomBookPct(e.target.value)}
+                        className="w-12 px-1.5 py-0.5 text-[11px] font-mono font-bold text-right bg-white border border-slate-300 rounded-md"
+                        title="Custom booking % (1–100)"
+                      />
+                      <button
+                        type="button"
+                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        onClick={() => handleBookSelectedAction({ pct: customBookPct })}
+                        className="px-2 py-1 text-[10px] font-extrabold rounded-md bg-slate-800 hover:bg-slate-900 text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        title="Book custom % of selected positions"
+                      >
+                        Book %
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        onClick={() => handleBookSelectedAction({ useRowLots: true })}
+                        className="px-2 py-1 text-[10px] font-extrabold rounded-md bg-white border border-indigo-300 text-indigo-800 hover:bg-indigo-100 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        title="Book each selected row using its own Lots box"
+                      >
+                        Book Row Lots
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <table className="w-full text-center border-collapse text-xs">
               {positions.length > 0 && (
               <thead>
                 <tr className="border-b border-slate-200 text-slate-600 font-bold bg-slate-100/80 text-[11px] uppercase tracking-wider whitespace-nowrap">
+                  {/* 0. Selector Checkbox (Select All) */}
+                  <th className="py-2.5 px-2.5 text-center w-9">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = someVisibleSelected;
+                      }}
+                      onChange={toggleSelectAllVisible}
+                      className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer align-middle"
+                      title={allVisibleSelected ? 'Deselect All' : 'Select All'}
+                    />
+                  </th>
                   {/* 1. Symbol */}
                   <th className="py-2.5 px-3 text-left">Symbol</th>
                   {/* 2. Qnty */}
@@ -1320,11 +1507,14 @@ export default function PositionDrawer({
                     : null;
                   const showGroupHeader = idx === 0 || currentGroupKey !== prevGroupKey;
 
+                  const posKey = getPosKey(pos);
+                  const isPosSelected = selectedPosSet.has(posKey);
+
                   return (
-                    <React.Fragment key={pos.id || pos.symbol}>
+                    <React.Fragment key={posKey}>
                       {showGroupHeader && (
                         <tr className="bg-slate-100/95 border-y border-slate-200 text-slate-700 font-extrabold select-none">
-                          <td colSpan="11" className="py-1 px-3 text-left">
+                          <td colSpan="12" className="py-1 px-3 text-left">
                             <div className="flex items-center gap-2">
                               <span
                                 className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-black tracking-wider uppercase ${
@@ -1349,7 +1539,17 @@ export default function PositionDrawer({
                           </td>
                         </tr>
                       )}
-                      <tr className="hover:bg-slate-50/90 transition-colors">
+                      <tr className={`transition-colors ${isPosSelected ? 'bg-indigo-50/50 hover:bg-indigo-50/80' : 'hover:bg-slate-50/90'}`}>
+                        {/* 0. Selector Checkbox */}
+                        <td className="py-2 px-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isPosSelected}
+                            onChange={() => toggleSelectPos(posKey)}
+                            className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer align-middle"
+                            title={`Select ${pos.symbol}`}
+                          />
+                        </td>
                         {/* 1. Symbol */}
                         <td className="py-2 px-3 text-left font-bold text-slate-800 tabular-nums whitespace-nowrap">
                           <div className="flex flex-col gap-0.5">
@@ -1716,7 +1916,7 @@ export default function PositionDrawer({
                 {filteredBookedPositions.length > 0 && (
                   <>
                     <tr className="bg-slate-200/80 border-y border-slate-300 text-slate-800 font-extrabold select-none">
-                      <td colSpan="11" className="py-1.5 px-3 text-left">
+                      <td colSpan="12" className="py-1.5 px-3 text-left">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black tracking-wider uppercase bg-slate-800 text-white shadow-2xs">
@@ -1737,7 +1937,7 @@ export default function PositionDrawer({
                       </td>
                     </tr>
                     <tr className="bg-slate-100/90 border-b border-slate-200 text-slate-500 font-bold text-[10px] uppercase tracking-wider whitespace-nowrap">
-                      <th className="py-1.5 px-3 text-left">Booked Symbol</th>
+                      <th colSpan="2" className="py-1.5 px-3 text-left">Booked Symbol</th>
                       <th className="py-1.5 px-2">Booked Qty</th>
                       <th className="py-1.5 px-2">Buy Avg</th>
                       <th className="py-1.5 px-2">Sell Avg</th>
@@ -1751,7 +1951,7 @@ export default function PositionDrawer({
                       const isPartial = bp.status === 'PARTIAL';
                       return (
                         <tr key={bp.id || `booked_${bp.symbol}`} className="bg-slate-50/70 hover:bg-slate-100/80 transition-colors text-slate-700">
-                          <td className="py-2 px-3 text-left font-bold tabular-nums whitespace-nowrap">
+                          <td colSpan="2" className="py-2 px-3 text-left font-bold tabular-nums whitespace-nowrap">
                             <div className="flex flex-col gap-0.5">
                               <div className="flex items-center gap-1.5 flex-nowrap">
                                 <span
@@ -1834,7 +2034,7 @@ export default function PositionDrawer({
               </tbody>
               <tfoot className="bg-slate-50/95 font-bold border-t-2 border-slate-300 text-xs shadow-inner">
                 <tr>
-                  <td className="py-2.5 px-3 text-left font-extrabold text-slate-800">
+                  <td colSpan="2" className="py-2.5 px-3 text-left font-extrabold text-slate-800">
                     Total ({positions.length} Open {positions.length === 1 ? 'Leg' : 'Legs'})
                   </td>
                   <td className="py-2.5 px-2 tabular-nums font-extrabold">
