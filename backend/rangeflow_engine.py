@@ -913,6 +913,25 @@ class RangeFlowEngine:
         self.last_status_message = f"Position squared off ({reason}). Engine returned to IDLE (No Reversal Flip)."
         self._save_persisted_state()
 
+        if reason == "TARGET_HIT":
+            exit_ltp = float(main_leg.get("current_ltp", 0.0) or 0.0) if main_leg else 0.0
+            exit_qty = int(main_leg.get("qty", 0) or 0) if main_leg else 0
+            exit_sym = str(main_leg.get("symbol", "SENSEX RANGEFLOW")) if main_leg else "SENSEX RANGEFLOW"
+            mode_tag = "📝 [PAPER] " if is_paper_trade else "⚡ [LIVE] "
+            execution_engine.record_ui_order_event({
+                "kind": "RANGEFLOW_TARGET",
+                "is_paper": bool(is_paper_trade),
+                "success": True,
+                "action": "RANGEFLOW TARGET",
+                "symbol": exit_sym,
+                "qty": exit_qty,
+                "lots": int(exit_qty / max(1, self.lot_size)),
+                "price": round(exit_ltp, 2),
+                "target": round(float(completed_trade.get("target_price") or 0.0), 2),
+                "title": f"🎯 {mode_tag}RANGEFLOW TARGET HIT!",
+                "message": f"{exit_sym} booked @ ₹{exit_ltp:.2f} (Target: ₹{float(completed_trade.get('target_price') or 0.0):.2f})",
+            })
+
         telegram_notifier.notify_trade_event("RANGEFLOW TRADE EXITED", {
             "Reason": reason,
             "Main Leg": main_leg.get("symbol") if main_leg else "N/A",

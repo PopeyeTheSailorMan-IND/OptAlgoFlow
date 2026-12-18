@@ -176,8 +176,10 @@ def run_diagnostics(show_events_count: int = 10, trigger_reconnect: bool = False
         print("❌ CRITICAL: FYERS token is expired or missing. Please login via FYERS OAuth or 2FA.")
     elif is_stalled:
         print("⚠️  WARNING: Feed is STALLED. Run `python backend/diagnose_feed.py --reconnect` to auto-rectify.")
-    elif status == "CONNECTED":
+    elif status == "CONNECTED" and total_ticks > 0:
         print("✅ OPTIMAL: FYERS WebSocket v3 is actively connected and streaming tick-by-tick!")
+    elif status == "CONNECTED" and total_ticks == 0:
+        print("⚠️  WARNING: WebSocket reports CONNECTED but 0 ticks received yet.")
     else:
         print(f"ℹ️  STATUS: {status}. Awaiting market session or broker connection.")
     print("=" * 70 + "\n")

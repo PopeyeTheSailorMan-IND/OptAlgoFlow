@@ -12,6 +12,7 @@ from fyers_apiv3.fyersModel import Config
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 _ORIG_SESSION_REQUEST = requests.sessions.Session.request
 _REQUESTS_PATCHED = False
+_WS_PATCHED = False
 _POOL_LOCK = threading.Lock()
 _POOLED_CLIENTS: Dict[Tuple[bool, bool], httpx.Client] = {}
 _SYM_TOKEN_LOCK = threading.Lock()
@@ -260,6 +261,78 @@ def install_fyers_requests_patch() -> None:
 
 
 install_fyers_requests_patch()
+
+
+def install_fyers_websocket_patch() -> None:
+    """
+    Patches websocket-client's address resolution and socket connect loop so:
+    1. *.fyers.in prefers IPv4 (AF_INET) before IPv6 (AF_INET6) when available,
+       preventing 21s WinError 10060 timeouts on networks with broken IPv6 routing.
+    2. _open_socket retries the next resolved address on any socket connect error
+       (including TimeoutError / WSAETIMEDOUT) with a bounded 5s connect timeout,
+       then restores the caller's original socket timeout for steady-state recv().
+    """
+    global _WS_PATCHED
+    if _WS_PATCHED:
+        return
+    try:
+        import errno
+        import socket
+        import websocket._http as ws_http
+    except Exception:
+        return
+
+    orig_get_addrinfo_list = ws_http._get_addrinfo_list
+    orig_open_socket = getattr(ws_http, "_open_socket", None)
+
+    def _patched_get_addrinfo_list(hostname, port: int, is_secure: bool, proxy):
+        addrinfo_list, need_tunnel, auth = orig_get_addrinfo_list(hostname, port, is_secure, proxy)
+        host_l = str(hostname or "").lower()
+        if not need_tunnel and (host_l == "fyers.in" or host_l.endswith(".fyers.in")) and addrinfo_list:
+            ipv4 = [a for a in addrinfo_list if a[0] == socket.AF_INET]
+            other = [a for a in addrinfo_list if a[0] != socket.AF_INET]
+            if ipv4:
+                addrinfo_list = ipv4 + other
+        return addrinfo_list, need_tunnel, auth
+
+    def _patched_open_socket(addrinfo_list, sockopt, timeout):
+        last_err = None
+        connect_timeout = min(float(timeout), 5.0) if timeout is not None else 5.0
+        for addrinfo in addrinfo_list:
+            family, socktype, proto = addrinfo[:3]
+            address = addrinfo[4]
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(connect_timeout)
+                for opts in ws_http.DEFAULT_SOCKET_OPTION:
+                    sock.setsockopt(*opts)
+                for opts in sockopt:
+                    sock.setsockopt(*opts)
+                sock.connect(address)
+                sock.settimeout(timeout)
+                return sock
+            except OSError as error:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                error.remote_ip = str(address[0])
+                last_err = error
+                # Preserve immediate raise only for non-connection-fallback fatal errors if needed,
+                # otherwise fall through to try remaining IPv4/IPv6 addresses.
+                if getattr(error, "errno", None) == errno.EBADF:
+                    raise
+        if last_err is not None:
+            raise last_err
+        raise OSError("No reachable address in addrinfo_list")
+
+    ws_http._get_addrinfo_list = _patched_get_addrinfo_list
+    if callable(orig_open_socket):
+        ws_http._open_socket = _patched_open_socket
+    _WS_PATCHED = True
+
+
+install_fyers_websocket_patch()
 
 
 class ResilientFyersService:

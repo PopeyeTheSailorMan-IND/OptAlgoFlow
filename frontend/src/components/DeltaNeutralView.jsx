@@ -1998,7 +1998,7 @@ export default function DeltaNeutralView({
               </div>
               <div>
                 <div className="font-black text-slate-900 mb-1">2. Entry, Fixed Morning Hedges &amp; Initial Credit</div>
-                <p>Enters once per day at <strong>09:16:00 IST</strong> (or immediately if started after 09:16). Buys outer hedges FIRST (snapped to nearest listed strike, further OTM on tie), then sells highest-LTP OTM CE &amp; PE strikes inside range (closest to Spot on tie) and records <code>initial_credit = (Short_CE + Short_PE) × Qty</code>. <strong>Morning hedges stay fixed all day.</strong></p>
+                <p>Enters at <strong>09:16:00 IST</strong> (or immediately anytime between 09:16–15:20 IST when started; re-entry allowed after square off). Buys outer hedges FIRST (snapped to nearest listed strike, further OTM on tie), then sells highest-LTP OTM CE &amp; PE strikes inside range (closest to Spot on tie) and records <code>initial_credit = (Short_CE + Short_PE) × Qty</code>. <strong>Morning hedges stay fixed all day.</strong></p>
               </div>
               <div>
                 <div className="font-black text-slate-900 mb-1">3. ±90% Trigger, 30% Micro-Floor &amp; Skip Same Lower Strike (0s Cooldown)</div>

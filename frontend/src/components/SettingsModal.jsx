@@ -13,7 +13,10 @@ import {
   Activity,
   Minus,
   Plus,
-  CheckCircle2
+  CheckCircle2,
+  Volume2,
+  VolumeX,
+  Sparkles
 } from 'lucide-react';
 
 const DASHBOARD_PRESETS = [
@@ -146,7 +149,10 @@ export default function SettingsModal({
     strategyScale: 100
   },
   onUpdateFontSettings,
-  onResetFontSettings
+  onResetFontSettings,
+  mascotSoundEnabled = true,
+  onToggleMascotSound,
+  onTestMascotCelebration
 }) {
   const [activeTab, setActiveTab] = useState('display'); // 'display' | 'fyers' | 'xts'
   
@@ -417,6 +423,48 @@ export default function SettingsModal({
                   <div className="font-scope font-scope-positions bg-white rounded-lg border border-slate-200 px-3 py-2 flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-700">Net MTM</span>
                     <span className="text-sm font-extrabold text-emerald-700 tabular-nums">+₹18,450.00</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Popeye Mascot Controls */}
+              <div className="p-3 rounded-xl border border-emerald-200/90 bg-slate-950 text-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div>
+                    <div className="font-bold text-xs text-emerald-300 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Popeye The Sailor Man (Target Mascot)</span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-0.5">
+                      Drag Popeye anywhere on screen. Celebrates Live Position, Straddle/Strangle, Global MTM, Delta Neutral &amp; RangeFlow target hits.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onToggleMascotSound && onToggleMascotSound()}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        mascotSoundEnabled
+                          ? 'bg-slate-900 border-cyan-500/60 text-cyan-200 hover:bg-slate-800'
+                          : 'bg-slate-900 border-slate-700 text-slate-400 hover:bg-slate-800'
+                      }`}
+                    >
+                      {mascotSoundEnabled ? (
+                        <Volume2 className="w-3.5 h-3.5 text-cyan-400" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>{mascotSoundEnabled ? 'Sound ON' : 'Muted'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onTestMascotCelebration && onTestMascotCelebration()}
+                      className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Test Target Celebration</span>
+                    </button>
                   </div>
                 </div>
               </div>

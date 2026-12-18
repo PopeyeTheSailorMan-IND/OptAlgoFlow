@@ -151,17 +151,27 @@ class FyersWebSocketManager:
             return
 
         # FyersDataSocket.connect() calls on_open after a fixed 2s sleep even if handshake is still finishing
-        for _ in range(15):
+        connected_ready = not hasattr(ws_obj, "is_connected")
+        for _ in range(25):
             if conn_id is not None and conn_id != self._conn_seq:
                 return
             try:
                 if not hasattr(ws_obj, "is_connected") or ws_obj.is_connected():
+                    connected_ready = True
                     break
             except Exception:
                 break
             time.sleep(0.2)
 
         if conn_id is not None and conn_id != self._conn_seq:
+            return
+        if not connected_ready:
+            with self._lock:
+                if conn_id == self._conn_seq:
+                    self.is_running = False
+            feed_monitor.record_error("FYERS WS handshake did not complete within 5s (socket not ready).")
+            feed_monitor.record_connection_status("DISCONNECTED", {"reason": "handshake_timeout", "conn_id": conn_id})
+            print(f"[FYERS WS] Handshake timed out (conn_id={conn_id}); will retry via watchdog.")
             return
         feed_monitor.record_connection_status("CONNECTED", {"conn_id": conn_id})
         print(f"[FYERS WS] WebSocket Connected (conn_id={conn_id})! Subscribing to priority symbols...")

@@ -100,7 +100,7 @@ class DeltaNeutralStrangleEngine:
        - Wednesday: SENSEX ₹30–₹36 (±1500) [shifts to ₹20–₹24 if Thursday is Holiday]
        - Thursday:  SENSEX ₹20–₹24 (±1500) [compulsory SENSEX even if Friday is Holiday]
        - Friday:    NIFTY  ₹20–₹24 (±600)  [shifts to ₹15–₹18 if Monday is Holiday]
-    2. Entry (09:16:00 IST, or immediately if started after 09:16; max 1 session/day):
+    2. Entry (09:16:00 IST, or immediately anytime between 09:16–15:20 IST; re-entry allowed on Start):
        - Strictly OTM strikes with LTP > 0: highest LTP inside [min_p, max_p] (tie: closest to Spot),
          else minimum distance to range boundaries.
        - Buy fixed CE & PE outer hedges FIRST (snap to nearest listed strike, further OTM on tie).
@@ -170,6 +170,7 @@ class DeltaNeutralStrangleEngine:
         self.active_min_p: float = 0.0
         self.initial_credit: float = 0.0
         self.profit_lock_target: float = 0.0
+        self.profit_lock_baseline: float = 0.0
 
         # Active 4 legs: short_ce, short_pe, hedge_ce, hedge_pe
         self.legs: Dict[str, Optional[Dict[str, Any]]] = {
@@ -1117,6 +1118,7 @@ class DeltaNeutralStrangleEngine:
                 "active_min_p": self.active_min_p,
                 "initial_credit": self.initial_credit,
                 "profit_lock_target": self.profit_lock_target,
+                "profit_lock_baseline": self.profit_lock_baseline,
                 "legs": self.legs,
                 "realized_pnl": self.realized_pnl,
                 "unrealized_pnl": self.unrealized_pnl,
@@ -1181,6 +1183,7 @@ class DeltaNeutralStrangleEngine:
                 self.active_min_p = float(data.get("active_min_p", 0.0))
                 self.initial_credit = float(data.get("initial_credit", 0.0))
                 self.profit_lock_target = float(data.get("profit_lock_target", 0.0))
+                self.profit_lock_baseline = float(data.get("profit_lock_baseline", 0.0))
                 loaded_legs = data.get("legs", {})
                 for k in ("short_ce", "short_pe", "hedge_ce", "hedge_pe"):
                     self.legs[k] = loaded_legs.get(k)
@@ -1233,6 +1236,7 @@ class DeltaNeutralStrangleEngine:
         self.active_min_p = 0.0
         self.initial_credit = 0.0
         self.profit_lock_target = 0.0
+        self.profit_lock_baseline = 0.0
         self.legs = {"short_ce": None, "short_pe": None, "hedge_ce": None, "hedge_pe": None}
         self.higher_side = None
         self.lower_side = None
@@ -1981,6 +1985,7 @@ class DeltaNeutralStrangleEngine:
         self.entry_spot = round(spot, 2)
         self.entry_done_today = True
         self.adjustment_count = 0
+        self.last_adjustment_time = ""
 
         self.legs["hedge_ce"] = self._build_leg_record(hedge_ce_info, "HEDGE", "BUY", qty, lots, hce_res["fill_price"])
         self.legs["hedge_pe"] = self._build_leg_record(hedge_pe_info, "HEDGE", "BUY", qty, lots, hpe_res["fill_price"])
@@ -2771,6 +2776,22 @@ class DeltaNeutralStrangleEngine:
         self._sync_trade_logs_csv()
         if self.session_date in self.calendar_history:
             self.save_day_to_calendar({"date": self.session_date})
+        if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
+            booked_lots = int(self.entry_lots or self.lots or 0)
+            execution_engine.record_ui_order_event({
+                "kind": "DELTA_NEUTRAL_TARGET",
+                "is_paper": False,
+                "success": True,
+                "action": "PROFIT LOCK HIT",
+                "symbol": f"{self.active_instrument} DELTA NEUTRAL",
+                "qty": int(booked_lots * self.active_lot_size),
+                "lots": booked_lots,
+                "price": round(float(self.day_net_pnl), 2),
+                "pnl": round(float(self.day_net_pnl), 2),
+                "target": round(float(self.profit_lock_target), 2),
+                "title": f"🎯 ⚡ [LIVE] {self.active_instrument} DELTA NEUTRAL PROFIT-LOCK!",
+                "message": self.last_status_message,
+            })
         return {"success": True, "message": self.last_status_message, "data": self.get_status()}
 
     async def book_position(self, mode: str = "PCT", value: float = 100.0) -> Dict[str, Any]:
@@ -2986,11 +3007,12 @@ class DeltaNeutralStrangleEngine:
             now_ts = time.time()
 
             # 0. Daily Margin Profit-Lock Check (must hold continuously >= profit_lock_confirm_seconds)
+            lock_pnl = round(self.day_net_pnl - self.profit_lock_baseline, 2)
             if (
                 self.state == "IN_TRADE"
                 and self.has_open_legs()
                 and self.profit_lock_target > 0
-                and self.day_net_pnl >= self.profit_lock_target
+                and lock_pnl >= self.profit_lock_target
             ):
                 if self._profit_lock_candidate_since is None:
                     self._profit_lock_candidate_since = now_ts
@@ -3035,7 +3057,7 @@ class DeltaNeutralStrangleEngine:
                     and self.state == "IN_TRADE"
                     and self.has_open_legs()
                     and self.profit_lock_target > 0
-                    and self.day_net_pnl >= self.profit_lock_target
+                    and round(self.day_net_pnl - self.profit_lock_baseline, 2) >= self.profit_lock_target
                 )
                 if not verified_ok:
                     self._profit_lock_candidate_since = None
@@ -3063,7 +3085,7 @@ class DeltaNeutralStrangleEngine:
                 if spot <= 0:
                     return
 
-                # 2. Entry Check (>= 09:16:00 and < 15:20:00, single entry per day)
+                # 2. Entry Check (>= 09:16:00 and < 15:20:00)
                 if not self.entry_done_today and not self.has_open_legs():
                     if now_hms < self.entry_time:
                         if self.state != "ARMED_WAITING_0916":
@@ -3124,8 +3146,6 @@ class DeltaNeutralStrangleEngine:
         async with self._lock:
             if lots is not None:
                 self.lots = max(1, int(lots))
-                if not self.has_open_legs() and self.profit_lock_target > 0:
-                    self.profit_lock_target = self._compute_profit_lock_target()
             if tomorrow_is_holiday is not None:
                 self.tomorrow_is_holiday = bool(tomorrow_is_holiday)
 
@@ -3161,20 +3181,29 @@ class DeltaNeutralStrangleEngine:
             if self.has_open_legs():
                 self.state = "IN_TRADE"
                 self.last_status_message = f"Automation resumed on active {self.active_instrument} Strangle."
-            elif self.entry_done_today:
-                self.is_active = False
-                self.last_status_message = "Single Entry Guard: Today's session already completed."
-                self._save_persisted_state()
-                return {"success": False, "message": self.last_status_message, "data": self.get_status()}
-            elif now_hms < self.entry_time:
-                self.state = "ARMED_WAITING_0916"
-                self.last_status_message = (
-                    f"Armed ({self.lots} Lot{'s' if self.lots > 1 else ''}) for {schedule['instrument']} "
-                    f"[{schedule['rule_reason']}]. Entry triggers automatically at 09:16:00 IST."
-                )
             else:
-                self.state = "ARMED_WAITING_0916"
-                self.last_status_message = "Starting immediate entry (past 09:16 IST)..."
+                # Allow starting/re-entering anytime during the day (no Single Entry Guard block)
+                self.entry_done_today = False
+                self.entry_lots = 0
+                self.active_lots = self.lots
+                self.active_lot_size = int(schedule["lot_size"])
+                self.active_qty = self.lots * self.active_lot_size
+                self.last_adjustment_time = ""
+                self.profit_lock_target = self._compute_profit_lock_target(self.lots)
+                self.profit_lock_baseline = (
+                    round(self.realized_pnl, 2)
+                    if (self.profit_lock_target > 0 and self.realized_pnl >= self.profit_lock_target)
+                    else 0.0
+                )
+                if now_hms < self.entry_time:
+                    self.state = "ARMED_WAITING_0916"
+                    self.last_status_message = (
+                        f"Armed ({self.lots} Lot{'s' if self.lots > 1 else ''}) for {schedule['instrument']} "
+                        f"[{schedule['rule_reason']}]. Entry triggers automatically at 09:16:00 IST."
+                    )
+                else:
+                    self.state = "ARMED_WAITING_0916"
+                    self.last_status_message = "Starting immediate entry (past 09:16 IST)..."
 
             self._save_persisted_state()
 
@@ -3260,8 +3289,9 @@ class DeltaNeutralStrangleEngine:
             if self.profit_lock_target > 0
             else self._compute_profit_lock_target(effective_lots)
         )
+        lock_pnl = round(self.day_net_pnl - self.profit_lock_baseline, 2)
         profit_lock_progress = (
-            round(max(0.0, min(100.0, (self.day_net_pnl / active_lock_target) * 100.0)), 1)
+            round(max(0.0, min(100.0, (lock_pnl / active_lock_target) * 100.0)), 1)
             if active_lock_target > 0
             else 0.0
         )

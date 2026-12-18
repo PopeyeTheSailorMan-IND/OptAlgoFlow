@@ -13,6 +13,7 @@ import DeltaNeutralView from './components/DeltaNeutralView';
 import MtmChartModal from './components/MtmChartModal';
 import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
+import RetroMascot from './components/RetroMascot';
 import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight, Sparkles } from 'lucide-react';
 import { calculatePortfolioGreeks, playAlertChime, sendDesktopNotification } from './utils/greeksHelper';
 
@@ -26,6 +27,15 @@ const SHOW_VWAP_TAB = false;
 const SHOW_MARTINGALE_TAB = false;
 
 const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
+const MASCOT_SOUND_STORAGE_KEY = 'optalgoflow_mascot_sound';
+const MASCOT_TARGET_KINDS = new Set([
+  'TARGET',
+  'STRADDLE_TARGET',
+  'STRANGLE_TARGET',
+  'GLOBAL_TARGET',
+  'DELTA_NEUTRAL_TARGET',
+  'RANGEFLOW_TARGET'
+]);
 const DEFAULT_FONT_SETTINGS = {
   dashboardScale: 100,
   straddleScale: 100,
@@ -152,6 +162,126 @@ export default function App() {
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [latestMtmSnapshot, setLatestMtmSnapshot] = useState(null);
   const [toast, setToast] = useState(null);
+  const [mascotSoundEnabled, setMascotSoundEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem(MASCOT_SOUND_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [mascotQueue, setMascotQueue] = useState([]);
+  const [mascotHitsToday, setMascotHitsToday] = useState(0);
+
+  const handleToggleMascotSound = () => {
+    setMascotSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MASCOT_SOUND_STORAGE_KEY, String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleShiftMascotCelebration = () => {
+    setMascotQueue((prev) => prev.slice(1));
+  };
+
+  const buildMascotSpeech = (ev) => {
+    const kind = String(ev?.kind || 'TARGET').toUpperCase();
+    const sym = ev?.symbol ? String(ev.symbol).replace(/^(NSE:|BSE:)/, '') : '';
+    const priceNum = Number(ev?.price || 0);
+    const pnlNum = Number(ev?.pnl || 0);
+
+    if (kind === 'GLOBAL_TARGET') {
+      return {
+        speech: ev?.message || 'Daily Portfolio MTM Target achieved! Spinach power-up engaged!',
+        subline: 'ALL POSITIONS • GLOBAL TARGET LOCKED'
+      };
+    }
+    if (kind === 'DELTA_NEUTRAL_TARGET') {
+      const pnlStr = pnlNum ? `Net P&L +₹${pnlNum.toLocaleString('en-IN')}` : 'Margin Profit-Lock Hit';
+      return {
+        speech: `${sym || 'DELTA NEUTRAL'} locked its profit target! Strong to the finish!`,
+        subline: pnlStr
+      };
+    }
+    if (kind === 'RANGEFLOW_TARGET') {
+      return {
+        speech: `${sym || 'SENSEX RANGEFLOW'} smashed its target @ ₹${priceNum.toFixed(2)}!`,
+        subline: ev?.message || 'RANGEFLOW TARGET BOOKED'
+      };
+    }
+    if (kind === 'STRADDLE_TARGET' || kind === 'STRANGLE_TARGET') {
+      return {
+        speech: `${sym || kind.replace('_TARGET', '')} hit combined target @ ₹${priceNum.toFixed(2)}!`,
+        subline: `${ev?.lots ? `${ev.lots} Lot(s) Booked` : 'Target Confirmed'}`
+      };
+    }
+    return {
+      speech: `${sym || 'Position'} hit its target${priceNum > 0 ? ` @ ₹${priceNum.toFixed(2)}` : ''}!`,
+      subline: ev?.qty ? `${ev.qty} Qty Booked` : 'LIVE TARGET CONFIRMED'
+    };
+  };
+
+  const enqueueMascotTargetEvent = (ev) => {
+    const { speech, subline } = buildMascotSpeech(ev);
+    const uid = ev?.id || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setMascotQueue((prev) => [
+      ...prev,
+      {
+        uid,
+        id: ev?.id,
+        kind: String(ev?.kind || 'TARGET').toUpperCase(),
+        speech,
+        subline,
+        isTest: Boolean(ev?.isTest)
+      }
+    ]);
+    if (!ev?.isTest) {
+      setMascotHitsToday((c) => c + 1);
+    }
+  };
+
+  const handleTestMascotCelebration = () => {
+    const sampleEvents = [
+      {
+        kind: 'DELTA_NEUTRAL_TARGET',
+        symbol: 'NIFTY DELTA NEUTRAL',
+        pnl: 15750,
+        isTest: true
+      },
+      {
+        kind: 'RANGEFLOW_TARGET',
+        symbol: 'SENSEX 84200 PE',
+        price: 42.5,
+        message: 'SENSEX 84200 PE booked @ ₹42.50 (Target: ₹45.00)',
+        isTest: true
+      },
+      {
+        kind: 'STRADDLE_TARGET',
+        symbol: 'NIFTY 24500 STRADDLE',
+        lots: 4,
+        price: 118.4,
+        isTest: true
+      },
+      {
+        kind: 'GLOBAL_TARGET',
+        symbol: 'ALL POSITIONS',
+        message: 'Daily Global MTM Target +₹25,000 reached! Full portfolio booked!',
+        isTest: true
+      },
+      {
+        kind: 'TARGET',
+        symbol: 'NIFTY 24600 CE',
+        qty: 300,
+        price: 28.75,
+        isTest: true
+      }
+    ];
+    const pick = sampleEvents[Math.floor(Math.random() * sampleEvents.length)];
+    enqueueMascotTargetEvent(pick);
+  };
   const [lastTickTime, setLastTickTime] = useState(null);
   const [feedHealth, setFeedHealth] = useState(null);
   const [globalTargetMtm, setGlobalTargetMtm] = useState(null);
@@ -736,9 +866,12 @@ export default function App() {
           lastOrderEventIdRef.current = ev.id;
           if (Boolean(ev.is_paper) !== Boolean(isPaperModeRef.current)) continue;
           sawMatch = true;
-          const evKind = String(ev.kind || '');
+          const evKind = String(ev.kind || '').toUpperCase();
           const isTarget = evKind.includes('TARGET');
           const isBook = evKind.includes('BOOK');
+          if (!ev.is_paper && !isPaperModeRef.current && ev.success && MASCOT_TARGET_KINDS.has(evKind)) {
+            enqueueMascotTargetEvent(ev);
+          }
           const hudSub = isTarget
             ? 'Target Confirmed'
             : isBook
@@ -2631,6 +2764,19 @@ export default function App() {
         fontSettings={fontSettings}
         onUpdateFontSettings={handleUpdateFontSettings}
         onResetFontSettings={handleResetFontSettings}
+        mascotSoundEnabled={mascotSoundEnabled}
+        onToggleMascotSound={handleToggleMascotSound}
+        onTestMascotCelebration={handleTestMascotCelebration}
+      />
+
+      {/* Popeye the Sailor Man Target Mascot */}
+      <RetroMascot
+        celebrationQueue={mascotQueue}
+        onShiftCelebration={handleShiftMascotCelebration}
+        soundEnabled={mascotSoundEnabled}
+        onToggleSound={handleToggleMascotSound}
+        onTestCelebration={handleTestMascotCelebration}
+        targetHitsToday={mascotHitsToday}
       />
 
       {/* Live Feed & Pre-Market Diagnostics Dashboard Modal */}

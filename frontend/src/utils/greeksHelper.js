@@ -290,6 +290,93 @@ export function playAlertChime(frequency = 587.33, type = 'sine', duration = 0.2
   }
 }
 
+// Retro 8-bit Arcade / Sailor Chiptune Fanfare for Cyber-Popeye Target Celebrations
+let sharedRetroAudioCtx = null;
+
+export function playRetroTargetJingle(variant = 'TARGET') {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedRetroAudioCtx || sharedRetroAudioCtx.state === 'closed') {
+      sharedRetroAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedRetroAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    const now = ctx.currentTime + 0.02;
+    const isGrand =
+      variant === 'GLOBAL_TARGET' ||
+      variant === 'DELTA_NEUTRAL_TARGET' ||
+      variant === 'GRAND';
+
+    // Classic upbeat 8-bit hornpipe/power-up arpeggio notes (Hz)
+    const melody = isGrand
+      ? [
+          { f: 523.25, t: 0.0, d: 0.09 },  // C5
+          { f: 659.25, t: 0.09, d: 0.09 }, // E5
+          { f: 783.99, t: 0.18, d: 0.09 }, // G5
+          { f: 1046.5, t: 0.27, d: 0.14 }, // C6
+          { f: 783.99, t: 0.43, d: 0.09 }, // G5
+          { f: 1046.5, t: 0.53, d: 0.28 }, // C6 (hold)
+          { f: 1318.5, t: 0.82, d: 0.34 }  // E6 sparkle finish
+        ]
+      : [
+          { f: 587.33, t: 0.0, d: 0.08 },  // D5
+          { f: 739.99, t: 0.08, d: 0.08 }, // F#5
+          { f: 880.0, t: 0.16, d: 0.08 },  // A5
+          { f: 1174.66, t: 0.25, d: 0.24 }, // D6
+          { f: 1479.98, t: 0.50, d: 0.28 }  // F#6
+        ];
+
+    melody.forEach(({ f, t, d }) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(f, now + t);
+
+      gain.gain.setValueAtTime(0.001, now + t);
+      gain.gain.linearRampToValueAtTime(0.11, now + t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + t + d);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + t);
+      osc.stop(now + t + d + 0.01);
+    });
+
+    // Subtle 8-bit triangle bass punch on beat 1 & final beat
+    const bassNotes = isGrand
+      ? [
+          { f: 130.81, t: 0.0, d: 0.22 },
+          { f: 196.0, t: 0.27, d: 0.22 },
+          { f: 261.63, t: 0.53, d: 0.55 }
+        ]
+      : [
+          { f: 146.83, t: 0.0, d: 0.2 },
+          { f: 293.66, t: 0.25, d: 0.45 }
+        ];
+
+    bassNotes.forEach(({ f, t, d }) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now + t);
+
+      gain.gain.setValueAtTime(0.16, now + t);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + t + d);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + t);
+      osc.stop(now + t + d + 0.01);
+    });
+  } catch (e) {
+    // Ignore autoplay restrictions
+  }
+}
+
 // OS / Browser Native Desktop Notifications
 export function sendDesktopNotification(title, body) {
   try {

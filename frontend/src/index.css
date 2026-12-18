@@ -264,3 +264,86 @@ body {
     line-height: calc(2rem * var(--section-scale, 1));
   }
 }
+
+/* =====================================================================
+   Retro Game Mascot (Cyber-Popeye Algo-Bot) Animations & Pixel Box
+   ===================================================================== */
+.retro-pixel-font,
+.retro-pixel-font * {
+  font-family: 'Courier New', 'Lucida Console', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+}
+
+.retro-pixel-box {
+  box-shadow:
+    0 -3px 0 0 #10b981,
+    0 3px 0 0 #10b981,
+    -3px 0 0 0 #10b981,
+    3px 0 0 0 #10b981,
+    0 8px 25px rgba(2, 6, 23, 0.55);
+}
+
+.retro-pixel-box-gold {
+  box-shadow:
+    0 -3px 0 0 #f59e0b,
+    0 3px 0 0 #f59e0b,
+    -3px 0 0 0 #f59e0b,
+    3px 0 0 0 #f59e0b,
+    0 10px 30px rgba(245, 158, 11, 0.35);
+}
+
+@keyframes mascotIdleBob {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes mascotCelebrateJump {
+  0% { transform: scale(0.35) translateY(36px); opacity: 0; }
+  45% { transform: scale(1.08) translateY(-10px); opacity: 1; }
+  70% { transform: scale(0.97) translateY(2px); }
+  100% { transform: scale(1) translateY(0px); opacity: 1; }
+}
+
+@keyframes mascotFlexBounce {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  25% { transform: translateY(-5px) rotate(-2deg); }
+  75% { transform: translateY(-3px) rotate(2deg); }
+}
+
+@keyframes mascotPipePuff {
+  0% { transform: translate(0, 0) scale(0.8); opacity: 0.9; }
+  100% { transform: translate(6px, -10px) scale(1.3); opacity: 0; }
+}
+
+@keyframes mascotSparkleFloat {
+  0% { transform: translateY(4px) scale(0.6); opacity: 0; }
+  30% { opacity: 1; }
+  100% { transform: translateY(-18px) scale(1.15); opacity: 0; }
+}
+
+.mascot-idle-bob {
+  animation: mascotIdleBob 2.2s ease-in-out infinite;
+}
+
+.mascot-celebrate-enter {
+  animation: mascotCelebrateJump 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mascot-flex-bounce {
+  animation: mascotFlexBounce 0.7s ease-in-out infinite;
+}
+
+.mascot-pipe-puff {
+  animation: mascotPipePuff 1.8s ease-out infinite;
+}
+
+.mascot-sparkle-1 {
+  animation: mascotSparkleFloat 1.15s ease-out infinite;
+}
+
+.mascot-sparkle-2 {
+  animation: mascotSparkleFloat 1.35s ease-out 0.35s infinite;
+}
+
+.mascot-sparkle-3 {
+  animation: mascotSparkleFloat 1.2s ease-out 0.65s infinite;
+}
