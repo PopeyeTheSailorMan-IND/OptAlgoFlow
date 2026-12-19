@@ -289,20 +289,23 @@ async def startup_event():
     asyncio.create_task(_boot_tasks())
 
 async def background_xts_sync():
-    """Synchronizes XTS balance and positions every 3 seconds and keeps order HTTP socket warm."""
+    """Synchronizes XTS positions every 1 second, balance every 3 seconds, and keeps order HTTP socket warm."""
     import time
     last_login_retry = 0.0
+    last_balance_sync = 0.0
     last_pos_syms: set = set()
     last_fyers_connected: bool = False
     while True:
         try:
             if xts_client.is_connected:
-                await asyncio.gather(
-                    xts_client.get_balance(force=True),
+                sync_tasks = [
                     xts_client.get_positions(force=True),
                     xts_client.warm_order_client(),
-                    return_exceptions=True,
-                )
+                ]
+                if (time.time() - last_balance_sync) >= 3.0:
+                    last_balance_sync = time.time()
+                    sync_tasks.append(xts_client.get_balance(force=True))
+                await asyncio.gather(*sync_tasks, return_exceptions=True)
                 cur_syms = {
                     str(p.get("TradingSymbol", ""))
                     for p in (xts_client.cached_positions or [])
@@ -326,8 +329,8 @@ async def background_xts_sync():
                 if res.get("success"):
                     print(f"[XTS] Auto-reconnected! User: {res.get('user_id')}")
         except Exception as e:
-            print(f"[XTS] 3s Sync Error: {e}")
-        await asyncio.sleep(3.0)
+            print(f"[XTS] 1s Sync Error: {e}")
+        await asyncio.sleep(1.0)
 
 async def _ws_sender_loop(ws: WebSocket, q: asyncio.Queue) -> None:
     """Dedicated per-client WebSocket writer so a slow/stalled client never delays others."""
@@ -532,6 +535,13 @@ async def background_tick_stream():
             booked_positions_live = execution_engine.get_booked_positions(is_paper=False)
             booked_positions_paper = execution_engine.get_booked_positions(is_paper=True)
 
+            # Persist last known LIVE XTS positions snapshot (only on good sync / change / every 3 min)
+            try:
+                execution_engine.sync_live_positions_snapshot(live_pos_objs, booked_positions_live)
+            except Exception as snap_err:
+                print(f"[LIVE SNAPSHOT] Sync error: {snap_err}")
+            live_snapshot = execution_engine.get_live_snapshot_payload()
+
             # Global Total MTM Target & Stop-Loss Auto-Book Watchdog (isolated per Live vs Paper mode)
             # Single authoritative executor: squares off immediately with zero confirmation prompt when hit!
             live_cfg = execution_engine.get_global_mtm_target_sl(is_paper=False)
@@ -651,6 +661,16 @@ async def background_tick_stream():
                     "positions_paper": positions_paper,
                     "booked_positions_live": booked_positions_live,
                     "booked_positions_paper": booked_positions_paper,
+                    "live_positions_snapshot": {
+                        "available": live_snapshot.get("available", False),
+                        "positions": live_snapshot.get("positions", []),
+                        "booked_positions": live_snapshot.get("booked_positions", []),
+                        "saved_at": live_snapshot.get("saved_at", 0.0),
+                        "saved_at_text": live_snapshot.get("saved_at_text", ""),
+                        "fetch_status": live_snapshot.get("fetch_status", "UNKNOWN"),
+                        "fetch_error": live_snapshot.get("fetch_error", ""),
+                        "xts_connected": live_snapshot.get("xts_connected", False),
+                    },
                     "mtm_live": mtm_live,
                     "mtm_paper": mtm_paper,
                     "mtm_snapshot": mtm_snapshot,
@@ -1004,6 +1024,11 @@ async def get_positions(is_paper: bool = False):
             await xts_client.get_positions(force=False)
     positions = execution_engine.get_positions(is_paper=is_paper)
     return positions
+
+@app.get("/api/live-positions-snapshot")
+async def get_live_positions_snapshot():
+    """Returns last known live XTS positions snapshot (used when broker server is off)."""
+    return execution_engine.get_live_snapshot_payload()
 
 @app.get("/api/booked-positions")
 async def get_booked_positions(is_paper: bool = False):

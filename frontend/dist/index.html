@@ -7,12 +7,24 @@
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="icon" type="image/png" sizes="256x256" href="/optalgoflow-icon.png" />
     <link rel="apple-touch-icon" href="/optalgoflow-icon.png" />
+    <!-- Apply saved theme before first paint to avoid a flash -->
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('optalgoflow_theme') || 'light';
+          if (t !== 'dark' && t !== 'amoled') t = 'light';
+          document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
     <!-- Inter Font -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-    <script type="module" crossorigin src="/assets/index-DtjfHALM.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-C2vZRVtP.css">
+    <script type="module" crossorigin src="/assets/index-C956G9ws.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-d45ii25U.css">
   </head>
   <body class="bg-slate-50 text-slate-800 antialiased selection:bg-blue-100 selection:text-blue-900">
     <div id="root"></div>

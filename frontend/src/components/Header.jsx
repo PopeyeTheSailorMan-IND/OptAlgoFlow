@@ -1,6 +1,108 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { Shield, Zap, Settings, Wifi, WifiOff, Clock, Activity } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import { Shield, Zap, Settings, Wifi, WifiOff, Clock, Activity, ChevronDown, Check } from 'lucide-react';
 import optAlgoIcon from '../assets/optalgoflow-icon.png';
+
+function GlassSelect({ value, options, onChange, title, label, menuAlign = 'right', columns = 1, compact = false }) {
+  const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState(null);
+  const wrapRef = useRef(null);
+  const buttonRef = useRef(null);
+  const menuRef = useRef(null);
+
+  const updateMenuPos = () => {
+    const rect = buttonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setMenuPos(
+      menuAlign === 'left'
+        ? { top: rect.bottom + 6, left: rect.left }
+        : { top: rect.bottom + 6, right: window.innerWidth - rect.right }
+    );
+  };
+
+  const openMenu = () => {
+    updateMenuPos();
+    setOpen(true);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const handleClick = (e) => {
+      const inTrigger = wrapRef.current && wrapRef.current.contains(e.target);
+      const inMenu = menuRef.current && menuRef.current.contains(e.target);
+      if (!inTrigger && !inMenu) setOpen(false);
+    };
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const handleClose = () => setOpen(false);
+    document.addEventListener('mousedown', handleClick);
+    document.addEventListener('keydown', handleKey);
+    window.addEventListener('resize', handleClose);
+    window.addEventListener('scroll', handleClose, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      document.removeEventListener('keydown', handleKey);
+      window.removeEventListener('resize', handleClose);
+      window.removeEventListener('scroll', handleClose, true);
+    };
+  }, [open]);
+
+  const selected = options.find((o) => String(o.value) === String(value));
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex">
+      <button
+        ref={buttonRef}
+        type="button"
+        title={title}
+        onClick={() => (open ? setOpen(false) : openMenu())}
+        className={`group inline-flex items-center justify-between gap-1.5 rounded-xl border font-black backdrop-blur-md transition-all duration-150 active:scale-95 focus:outline-none focus:ring-2 focus:ring-indigo-300/60 ${compact ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs'} ${open
+          ? 'border-indigo-400 bg-indigo-50/90 text-indigo-700 ring-2 ring-indigo-200/70 shadow-sm'
+          : 'border-slate-200/90 bg-white/75 text-slate-700 hover:border-indigo-300 hover:bg-white hover:text-indigo-700 hover:shadow-sm'
+          }`}
+      >
+        <span>{selected ? selected.label : value}</span>
+        <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${open ? 'rotate-180 text-indigo-500' : 'text-slate-400 group-hover:text-indigo-500'}`} />
+      </button>
+
+      {open && menuPos && createPortal(
+        <div
+          ref={menuRef}
+          style={{ position: 'fixed', top: menuPos.top, left: menuPos.left, right: menuPos.right, zIndex: 9999, minWidth: columns > 1 ? 176 : 132 }}
+          className="rounded-2xl border border-slate-200/90 bg-white/95 backdrop-blur-2xl shadow-[0_18px_45px_-8px_rgba(15,23,42,0.28),0_4px_14px_-2px_rgba(15,23,42,0.12)] p-1.5 animate-in fade-in zoom-in-95 duration-100"
+        >
+          <div className="px-2 pb-1.5 pt-0.5 text-[9px] font-black uppercase tracking-wider text-slate-400">
+            {label || 'Select'}
+          </div>
+          <div className={columns > 1 ? 'grid grid-cols-3 gap-1' : 'flex flex-col gap-0.5'}>
+            {options.map((o) => {
+              const isSelected = String(o.value) === String(value);
+              return (
+                <button
+                  key={o.value}
+                  type="button"
+                  onClick={() => {
+                    onChange(o.value);
+                    setOpen(false);
+                  }}
+                  className={`rounded-lg text-xs font-bold transition-all ${columns > 1 ? 'flex items-center justify-center px-1 py-1.5' : 'w-full flex items-center justify-between gap-3 px-2.5 py-1.5 text-left'} ${isSelected
+                    ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-sm'
+                    : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-700'
+                    }`}
+                >
+                  <span>{o.label}</span>
+                  {columns === 1 && isSelected && <Check className="w-3.5 h-3.5 text-white" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+}
 
 export default function Header({
   activeInstrument,
@@ -237,26 +339,17 @@ export default function Header({
             </label>
 
             {useHedge ? (
-              <div className="flex items-center gap-1 pl-1.5 border-l border-slate-200">
+              <div className="flex items-center gap-1.5 pl-1.5 border-l border-slate-200">
                 <span className="text-[10px] text-slate-400 font-semibold uppercase">OTM:</span>
-                <select
+                <GlassSelect
                   value={hedgeDistance}
-                  onChange={(e) => setHedgeDistance(parseInt(e.target.value))}
-                  className="text-xs font-bold text-blue-700 bg-transparent focus:outline-none cursor-pointer py-0.5"
+                  options={[2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20].map((n) => ({ value: n, label: String(n) }))}
+                  onChange={(v) => setHedgeDistance(parseInt(v, 10))}
                   title="Select how many strikes OTM from ATM to buy for hedge (Default: 20 Strikes)"
-                >
-                  <option value="2">2</option>
-                  <option value="3">3</option>
-                  <option value="4">4</option>
-                  <option value="5">5</option>
-                  <option value="6">6</option>
-                  <option value="7">7</option>
-                  <option value="8">8</option>
-                  <option value="10">10</option>
-                  <option value="12">12</option>
-                  <option value="15">15</option>
-                  <option value="20">20</option>
-                </select>
+                  label="Hedge OTM"
+                  columns={3}
+                  compact
+                />
               </div>
             ) : (
               <span className="text-[10px] text-slate-400 font-medium pl-1.5 border-l border-slate-200">(Auto Margin)</span>
@@ -264,21 +357,13 @@ export default function Header({
           </div>
 
           {/* Strike Range Selector */}
-          <div className="flex items-center bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-sm">
-            <select
-              value={strikeRange}
-              onChange={(e) => setStrikeRange(parseInt(e.target.value, 10))}
-              className="text-xs font-semibold text-slate-800 bg-transparent focus:outline-none cursor-pointer"
-              title="Strike Range (ATM ± N strikes)"
-            >
-              <option value="5">ATM ± 5</option>
-              <option value="10">ATM ± 10</option>
-              <option value="15">ATM ± 15</option>
-              <option value="20">ATM ± 20</option>
-              <option value="25">ATM ± 25</option>
-              <option value="35">ATM ± 35</option>
-            </select>
-          </div>
+          <GlassSelect
+            value={strikeRange}
+            options={[5, 10, 15, 20, 25, 35].map((n) => ({ value: n, label: `ATM ± ${n}` }))}
+            onChange={(v) => setStrikeRange(parseInt(v, 10))}
+            title="Strike Range (ATM ± N strikes)"
+            label="Strike Range"
+          />
 
           {/* Mode Switch: Paper Trading vs Live FYERS */}
           <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200">

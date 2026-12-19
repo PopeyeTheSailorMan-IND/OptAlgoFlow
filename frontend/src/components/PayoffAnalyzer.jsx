@@ -144,6 +144,8 @@ export default function PayoffAnalyzer({
   sensexOverview,
   activeInstrument = 'NIFTY',
   isPaperMode = false,
+  snapshotMode = false,
+  snapshotSavedAt = '',
   onClose
 }) {
   const [viewMode, setViewMode] = useState('chart'); // 'chart' | 'table' | 'both'
@@ -954,14 +956,23 @@ export default function PayoffAnalyzer({
             </div>
           )}
 
-          {/* Paper / Live Badge */}
-          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase leading-none ${
-            isPaperMode
-              ? 'bg-amber-50 text-amber-800 border-amber-300'
-              : 'bg-emerald-50 text-emerald-800 border-emerald-300'
-          }`}>
-            {isPaperMode ? '📝 Paper' : '⚡ Live Broker'}
-          </span>
+          {/* Paper / Live / Snapshot Badge */}
+          {snapshotMode ? (
+            <span
+              className="text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase leading-none bg-amber-50 text-amber-800 border-amber-300"
+              title="XTS broker server is offline. Payoff uses last saved positions and last known prices. View only."
+            >
+              📦 Last saved {snapshotSavedAt || '—'} • XTS offline • View only
+            </span>
+          ) : (
+            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase leading-none ${
+              isPaperMode
+                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+            }`}>
+              {isPaperMode ? '📝 Paper' : '⚡ Live Broker'}
+            </span>
+          )}
 
           {/* Booked / Realized Profit Toggle */}
           {numRealizedPnl !== 0 && canApplyRealized && (

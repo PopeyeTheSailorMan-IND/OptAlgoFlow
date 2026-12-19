@@ -1202,6 +1202,83 @@ export default function DeltaNeutralView({
               </div>
             </div>
           </div>
+
+          {/* Partial / Custom Lot Booking (Shorts first, then Hedges) */}
+          {hasOpenLegs && (
+            <div className="mt-3 pt-2.5 border-t border-slate-200/70 flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-black uppercase text-slate-500 mr-1">
+                Book ({activeOpenLots}L open):
+              </span>
+              {[25, 50, 100].map((pct) => {
+                const disabledPartial = pct < 100 && activeOpenLots <= 1;
+                const estLots = pct === 100 ? activeOpenLots : Math.max(1, Math.min(activeOpenLots, Math.round(activeOpenLots * (pct / 100))));
+                return (
+                  <button
+                    key={pct}
+                    type="button"
+                    disabled={bookingBusy || submitting || disabledPartial}
+                    onClick={() => handleBookClick('PCT', pct)}
+                    title={disabledPartial ? 'Need ≥ 2 lots open for partial booking' : `Book ${pct}% (${estLots}L)`}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-all disabled:opacity-40 backdrop-blur-md ${pct === 100
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-sm'
+                      : 'bg-white/80 hover:bg-amber-50 text-amber-800 border border-amber-300/90 shadow-xs'
+                      }`}
+                  >
+                    {pct}%{activeOpenLots > 1 ? ` (${estLots}L)` : ''}
+                  </button>
+                );
+              })}
+
+              <div className="flex flex-wrap items-center gap-1 pl-2 ml-1 border-l border-slate-300">
+                <div className="flex items-center bg-white/70 backdrop-blur-md border border-slate-200/90 rounded-lg p-0.5 shadow-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBookCustomMode('PCT');
+                      setBookCustomVal('25');
+                    }}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${bookCustomMode === 'PCT'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                  >
+                    Custom %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBookCustomMode('LOTS');
+                      setBookCustomVal('1');
+                    }}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${bookCustomMode === 'LOTS'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                  >
+                    Lots
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={bookCustomMode === 'LOTS' ? Math.max(1, activeOpenLots) : 100}
+                  value={bookCustomVal}
+                  onChange={(e) => setBookCustomVal(e.target.value)}
+                  placeholder={bookCustomMode === 'LOTS' ? 'Lots' : '%'}
+                  title={bookCustomMode === 'LOTS' ? `Enter lots to book (1-${Math.max(1, activeOpenLots)})` : 'Enter % to book (1-100)'}
+                  className="w-14 px-1.5 py-1 text-[11px] font-mono font-bold bg-white/80 border border-slate-200/90 rounded-lg text-right shadow-xs focus:outline-none focus:ring-2 focus:ring-indigo-300/60"
+                />
+                <button
+                  type="button"
+                  disabled={bookingBusy || submitting}
+                  onClick={() => handleBookClick(bookCustomMode, bookCustomVal)}
+                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black shadow-sm disabled:opacity-40"
+                >
+                  {bookingBusy ? '...' : `Book ${bookCustomMode === 'LOTS' ? 'Lots' : '%'}`}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1218,64 +1295,6 @@ export default function DeltaNeutralView({
             </span>
           </div>
 
-          {hasOpenLegs && (
-            <div className="flex flex-wrap items-center gap-1.5 bg-slate-100/90 border border-slate-200 rounded-xl px-2.5 py-1.5">
-              <span className="text-[10px] font-black uppercase text-slate-600 mr-1">
-                Book ({activeOpenLots}L open):
-              </span>
-              {[25, 50, 100].map((pct) => {
-                const disabledPartial = pct < 100 && activeOpenLots <= 1;
-                const estLots = pct === 100 ? activeOpenLots : Math.max(1, Math.min(activeOpenLots, Math.round(activeOpenLots * (pct / 100))));
-                return (
-                  <button
-                    key={pct}
-                    type="button"
-                    disabled={bookingBusy || submitting || disabledPartial}
-                    onClick={() => handleBookClick('PCT', pct)}
-                    title={disabledPartial ? 'Need ≥ 2 lots open for partial booking' : `Book ${pct}% (${estLots}L)`}
-                    className={`px-2 py-1 rounded-lg text-[11px] font-black transition-all disabled:opacity-40 ${
-                      pct === 100
-                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                        : 'bg-white hover:bg-amber-50 text-amber-800 border border-amber-300'
-                    }`}
-                  >
-                    {pct}%{activeOpenLots > 1 ? ` (${estLots}L)` : ''}
-                  </button>
-                );
-              })}
-
-              <div className="flex items-center gap-1 pl-1.5 ml-1 border-l border-slate-300">
-                <select
-                  value={bookCustomMode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value;
-                    setBookCustomMode(nextMode);
-                    setBookCustomVal(nextMode === 'LOTS' ? '1' : '25');
-                  }}
-                  className="bg-white border border-slate-300 rounded-md px-1.5 py-0.5 text-[10px] font-bold text-slate-700"
-                >
-                  <option value="PCT">Custom %</option>
-                  <option value="LOTS">Lots</option>
-                </select>
-                <input
-                  type="number"
-                  min={1}
-                  max={bookCustomMode === 'LOTS' ? Math.max(1, activeOpenLots) : 100}
-                  value={bookCustomVal}
-                  onChange={(e) => setBookCustomVal(e.target.value)}
-                  className="w-14 px-1.5 py-0.5 text-[11px] font-mono font-bold bg-white border border-slate-300 rounded-md text-right"
-                />
-                <button
-                  type="button"
-                  disabled={bookingBusy || submitting}
-                  onClick={() => handleBookClick(bookCustomMode, bookCustomVal)}
-                  className="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black disabled:opacity-40"
-                >
-                  {bookingBusy ? '...' : 'Book'}
-                </button>
-              </div>
-            </div>
-          )}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {renderLegCard('CE Short Leg', legs.short_ce, false)}

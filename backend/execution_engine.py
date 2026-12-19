@@ -5,7 +5,7 @@ import time
 import uuid
 import re
 from typing import List, Dict, Optional, Tuple, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from config import settings, BASE_DIR
@@ -44,6 +44,11 @@ class ExecutionEngine:
         self.live_straddle_rules_file = self.data_dir / "live_straddle_targets_sl.json"
         self.live_strangle_rules_file = self.data_dir / "live_strangle_targets_sl.json"
         self.global_targets_file = self.data_dir / "global_targets_sl.json"
+        # Last known LIVE XTS positions snapshot (for viewing when broker server is off)
+        self.live_positions_snapshot_file = self.data_dir / "live_positions_snapshot.json"
+        self._live_snapshot_cache: Optional[Dict[str, Any]] = None
+        self._live_snapshot_last_sig: str = ""
+        self._live_snapshot_last_saved_ts: float = 0.0
         self.live_targets_sl: Dict[str, Dict] = {}
         self.live_straddle_rules: List[Dict[str, Any]] = []
         self.live_strangle_rules: List[Dict[str, Any]] = []
@@ -1359,6 +1364,121 @@ class ExecutionEngine:
             return list(self.paper_positions.values())
         else:
             return self._fetch_live_positions()
+
+    def _write_json_atomic(self, path: Path, data: Any) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except Exception as e:
+            print(f"[LIVE SNAPSHOT] Write error ({path.name}): {e}")
+
+    def sync_live_positions_snapshot(self, live_positions: List[PositionItem], booked_positions: Optional[List[Dict[str, Any]]] = None) -> None:
+        """
+        Persists last known live XTS positions to disk.
+        - Saves when the position list changes or every 3 minutes.
+        - Clears the current snapshot when XTS confirms zero open positions.
+        - Keeps a per-day copy: live_positions_YYYY-MM-DD.json (IST date).
+        - Never overwrites the snapshot when the XTS fetch failed.
+        """
+        xts = self.xts_client
+        if not xts:
+            return
+        status = getattr(xts, "last_positions_status", "UNKNOWN")
+        booked_positions = booked_positions or []
+
+        if status == "FAILED":
+            return
+        if status == "EMPTY" or (status == "OK" and not live_positions):
+            try:
+                if self.live_positions_snapshot_file.exists():
+                    self.live_positions_snapshot_file.unlink()
+            except Exception as e:
+                print(f"[LIVE SNAPSHOT] Clear error: {e}")
+            self._live_snapshot_cache = {
+                "available": False,
+                "positions": [],
+                "booked_positions": [],
+                "saved_at": 0.0,
+                "saved_at_text": "",
+            }
+            self._live_snapshot_last_sig = ""
+            self._live_snapshot_last_saved_ts = 0.0
+            return
+        if status != "OK" or not live_positions:
+            return
+
+        positions = [p.dict() if hasattr(p, "dict") else dict(p) for p in live_positions]
+        sig_keys = ("symbol", "action", "qty", "lots", "avg_price", "strategy_tag", "product_type", "target", "sl")
+        sig_payload = {
+            "p": [{k: pos.get(k) for k in sig_keys} for pos in positions],
+            "b": [b.get("id") or b.get("symbol") for b in booked_positions],
+        }
+        sig = json.dumps(sig_payload, sort_keys=True, default=str)
+        now = time.time()
+        if sig == self._live_snapshot_last_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
+            return
+
+        ist = datetime.utcnow() + timedelta(hours=5, minutes=30)
+        payload = {
+            "saved_at": now,
+            "saved_at_text": ist.strftime("%d %b %Y, %H:%M:%S IST"),
+            "saved_date": ist.strftime("%Y-%m-%d"),
+            "positions": positions,
+            "booked_positions": booked_positions,
+        }
+        self._write_json_atomic(self.live_positions_snapshot_file, payload)
+        daily_file = self.data_dir / f"live_positions_{ist.strftime('%Y-%m-%d')}.json"
+        self._write_json_atomic(daily_file, payload)
+        self._live_snapshot_last_sig = sig
+        self._live_snapshot_last_saved_ts = now
+        self._live_snapshot_cache = {
+            "available": True,
+            "positions": positions,
+            "booked_positions": booked_positions,
+            "saved_at": now,
+            "saved_at_text": payload["saved_at_text"],
+        }
+
+    def get_live_snapshot_payload(self) -> Dict[str, Any]:
+        """Returns the saved live positions snapshot and XTS fetch status for the UI."""
+        if self._live_snapshot_cache is None:
+            loaded = None
+            try:
+                if self.live_positions_snapshot_file.exists():
+                    with open(self.live_positions_snapshot_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+            except Exception as e:
+                print(f"[LIVE SNAPSHOT] Load error: {e}")
+            if isinstance(loaded, dict) and loaded.get("positions"):
+                self._live_snapshot_cache = {
+                    "available": True,
+                    "positions": loaded.get("positions", []),
+                    "booked_positions": loaded.get("booked_positions", []),
+                    "saved_at": loaded.get("saved_at", 0.0),
+                    "saved_at_text": loaded.get("saved_at_text", ""),
+                }
+            else:
+                self._live_snapshot_cache = {
+                    "available": False,
+                    "positions": [],
+                    "booked_positions": [],
+                    "saved_at": 0.0,
+                    "saved_at_text": "",
+                }
+        cache = self._live_snapshot_cache or {}
+        return {
+            "available": bool(cache.get("available")),
+            "positions": cache.get("positions", []),
+            "booked_positions": cache.get("booked_positions", []),
+            "saved_at": cache.get("saved_at", 0.0),
+            "saved_at_text": cache.get("saved_at_text", ""),
+            "fetch_status": getattr(self.xts_client, "last_positions_status", "UNKNOWN") if self.xts_client else "UNKNOWN",
+            "fetch_error": getattr(self.xts_client, "last_positions_error", "") if self.xts_client else "",
+            "xts_connected": bool(getattr(self.xts_client, "is_connected", False)) if self.xts_client else False,
+        }
 
     def _resolve_live_strategy_tag(self, symbol: str, instrument: str, strike: Optional[int], opt_type: str) -> str:
         """Resolves strategy tag for a live XTS symbol across active engines and recent order logs."""

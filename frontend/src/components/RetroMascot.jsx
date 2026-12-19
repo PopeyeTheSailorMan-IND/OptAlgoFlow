@@ -413,7 +413,7 @@ export default function RetroMascot({
     if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
     dismissTimerRef.current = setTimeout(() => {
       if (onShiftCelebration) onShiftCelebration();
-    }, 6500);
+    }, 3000);
 
     return () => {
       clearInterval(typeInterval);

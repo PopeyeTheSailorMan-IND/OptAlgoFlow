@@ -290,6 +290,8 @@ const StrikeLtpDropdown = ({
 export default function PositionDrawer({
   positions = [],
   bookedPositions = [],
+  snapshotMode = false,
+  snapshotSavedAt = '',
   mtm,
   onExitPosition,
   onSquareOffAll,
@@ -539,7 +541,14 @@ export default function PositionDrawer({
     });
   };
 
+  const readOnly = Boolean(snapshotMode);
+  const viewOnlyTitle = readOnly ? 'View only — XTS offline snapshot. Orders are disabled.' : undefined;
+
   const handleQuickBook = async (pct) => {
+    if (readOnly) {
+      if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+      return;
+    }
     if (!onQuickBook || positions.length === 0 || bookingPct !== null) return;
     setBookingPct(pct);
     try {
@@ -549,7 +558,12 @@ export default function PositionDrawer({
     }
   };
 
-  const totalPnl = mtm?.total_pnl || 0;
+  const snapshotUnrealized = positions.reduce((acc, p) => acc + (Number(p.pnl) || 0), 0);
+  const snapshotBookedRealized = bookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0);
+  const displayUnrealized = readOnly ? snapshotUnrealized : (mtm?.unrealized_pnl || 0);
+  const displayRealized = readOnly ? snapshotBookedRealized : (mtm?.realized_pnl || 0);
+  const displayTotalPnl = readOnly ? (snapshotUnrealized + snapshotBookedRealized) : (mtm?.total_pnl || 0);
+  const totalPnl = displayTotalPnl;
   const isPnlPositive = totalPnl >= 0;
 
   // Strategy Isolation counts & filtered positions
@@ -659,6 +673,10 @@ export default function PositionDrawer({
   };
 
   const handleBookSelectedAction = async ({ pct = null, useRowLots = false } = {}) => {
+    if (readOnly) {
+      if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+      return;
+    }
     if (!onBookSelected || selectedVisiblePositions.length === 0 || bookingSelectedBusy) return;
     let pctVal = null;
     if (!useRowLots) {
@@ -800,6 +818,7 @@ export default function PositionDrawer({
   };
 
   const updatePosActionState = (symbol, updates) => {
+    if (readOnly) return;
     setPosActionState((prev) => ({
       ...prev,
       [symbol]: { ...(prev[symbol] || {}), ...updates }
@@ -807,6 +826,10 @@ export default function PositionDrawer({
   };
 
   const executeRoll = (pos, type, targetCandidate, lots) => {
+    if (readOnly) {
+      if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+      return;
+    }
     if (!targetCandidate || !targetCandidate.symbol) {
       alert(`Please select a ${type === 'closer' ? 'closer' : 'farther'} strike from the dropdown.`);
       return;
@@ -834,6 +857,7 @@ export default function PositionDrawer({
   };
 
   const clearTarget = (pos) => {
+    if (readOnly) return;
     updatePosActionState(pos.symbol, { editingTarget: false, targetVal: '' });
     if (onSetTargetSL) {
       onSetTargetSL(pos.symbol, null, pos.sl ?? null, null, pos.sl_lots ?? null);
@@ -841,6 +865,7 @@ export default function PositionDrawer({
   };
 
   const clearSL = (pos) => {
+    if (readOnly) return;
     updatePosActionState(pos.symbol, { editingSL: false, slVal: '' });
     if (onSetTargetSL) {
       onSetTargetSL(pos.symbol, pos.target ?? null, null, pos.target_lots ?? null, null);
@@ -848,6 +873,7 @@ export default function PositionDrawer({
   };
 
   const saveTarget = (pos, pAction) => {
+    if (readOnly) return;
     const curState = posActionState[pos.symbol] || {};
     const rawVal = String(curState.targetVal !== undefined ? curState.targetVal : (pAction?.targetVal ?? '')).trim();
     if (rawVal === '' && pos.target) {
@@ -867,6 +893,7 @@ export default function PositionDrawer({
   };
 
   const saveSL = (pos, pAction) => {
+    if (readOnly) return;
     const curState = posActionState[pos.symbol] || {};
     const rawVal = String(curState.slVal !== undefined ? curState.slVal : (pAction?.slVal ?? '')).trim();
     if (rawVal === '' && pos.sl) {
@@ -896,8 +923,17 @@ export default function PositionDrawer({
             className="flex items-center gap-1.5 px-3 py-1 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg border border-slate-300 transition-all cursor-pointer shadow-xs active:scale-95"
           >
             {isOpen ? <ChevronDown className="w-4 h-4 text-blue-600" /> : <ChevronUp className="w-4 h-4 text-blue-600" />}
-            <span>Net Positions ({positions.length}) {isPaperMode ? '(Paper)' : '(Live)'}</span>
+            <span>Net Positions ({positions.length}) {isPaperMode ? '(Paper)' : readOnly ? '(Saved)' : '(Live)'}</span>
           </button>
+
+          {readOnly && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-300 shadow-xs whitespace-nowrap"
+              title="XTS broker server is offline. Showing last saved positions. Orders are disabled."
+            >
+              📦 Last saved {snapshotSavedAt || '—'} • XTS offline • View only
+            </span>
+          )}
 
           <button
             onClick={() => {
@@ -913,7 +949,9 @@ export default function PositionDrawer({
 
         {/* Center: Total MTM with Eye Toggle Button, Target, SL & MTM Chart Buttons */}
         <div className="flex items-center gap-1.5 flex-nowrap shrink-0">
-          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-tight whitespace-nowrap">Total Net MTM:</span>
+          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-tight whitespace-nowrap">
+            {readOnly ? 'Total MTM (Last Known):' : 'Total Net MTM:'}
+          </span>
           <span
             className={`tabular-nums text-sm font-extrabold px-2.5 py-0.5 rounded-lg border shadow-xs min-w-[85px] text-center whitespace-nowrap ${
               isPnlPositive
@@ -940,7 +978,7 @@ export default function PositionDrawer({
               <button
                 key={pct}
                 type="button"
-                disabled={positions.length === 0 || bookingPct !== null}
+                disabled={readOnly || positions.length === 0 || bookingPct !== null}
                 onClick={() => handleQuickBook(pct)}
                 className={`px-1.5 py-0.5 text-[10px] font-extrabold rounded transition-all cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
                   pct === 100
@@ -950,7 +988,9 @@ export default function PositionDrawer({
                     : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
                 }`}
                 title={
-                  positions.length === 0
+                  readOnly
+                    ? viewOnlyTitle
+                    : positions.length === 0
                     ? 'No open positions to book'
                     : `Instantly book ${pct}% of all open positions (no confirmation)`
                 }
@@ -990,12 +1030,14 @@ export default function PositionDrawer({
             ) : (
               <button
                 onClick={() => {
+                  if (readOnly) return;
                   setTargetInput(totalPnl > 0 ? String(Math.round(totalPnl + 10000)) : '25000');
                   setTargetPct(globalTargetPct || 100);
                   setShowTargetModal(true);
                 }}
-                className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg transition-all cursor-pointer shadow-xs active:scale-95"
-                title="Set Target MTM - Auto square off position when hit"
+                disabled={readOnly}
+                title={readOnly ? viewOnlyTitle : 'Set Target MTM - Auto square off position when hit'}
+                className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Target className="w-3.5 h-3.5 text-emerald-600" />
                 <span>🎯 Target</span>
@@ -1041,13 +1083,15 @@ export default function PositionDrawer({
               </div>
             ) : (
               <button
-                onClick={() => {
-                  setSlInput(totalPnl > 20000 ? String(Math.round(totalPnl * 0.8)) : (totalPnl < 0 ? String(Math.round(totalPnl - 10000)) : '-25000'));
-                  setSlPct(globalSlPct || 100);
-                  setShowSlModal(true);
-                }}
-                className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-lg transition-all cursor-pointer shadow-xs active:scale-95"
-                title="Set Stop Loss MTM - Auto square off position when hit"
+                                  onClick={() => {
+                    if (readOnly) return;
+                    setSlInput(totalPnl > 20000 ? String(Math.round(totalPnl * 0.8)) : (totalPnl < 0 ? String(Math.round(totalPnl - 10000)) : '-25000'));
+                    setSlPct(globalSlPct || 100);
+                    setShowSlModal(true);
+                  }}
+                  disabled={readOnly}
+                  title={readOnly ? viewOnlyTitle : 'Set Stop Loss MTM - Auto square off position when hit'}
+                  className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-lg transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
                 <span>🛑 SL</span>
@@ -1068,10 +1112,18 @@ export default function PositionDrawer({
 
         {/* Right: Quick Square Off All */}
         <div className="flex items-center gap-2">
-          {positions.length > 0 && (
+                      {positions.length > 0 && (
             <button
-              onClick={onSquareOffAll}
-              className="px-2.5 py-1 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-xs"
+              disabled={readOnly}
+              title={readOnly ? viewOnlyTitle : undefined}
+              onClick={() => {
+                if (readOnly) {
+                  if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+                  return;
+                }
+                if (onSquareOffAll) onSquareOffAll();
+              }}
+              className="px-2.5 py-1 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <XCircle className="w-3.5 h-3.5 text-rose-600" />
               <span>Square Off All</span>
@@ -1157,26 +1209,37 @@ export default function PositionDrawer({
             <div className="hidden sm:flex items-center gap-3 text-xs bg-slate-50 px-3 py-1 rounded-lg border border-slate-200/90 shadow-2xs">
               <span className="text-slate-500 font-semibold">
                 Unrealized:{' '}
-                <b className={`tabular-nums ${(mtm?.unrealized_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                  {isMtmHidden ? '••••••' : `${(mtm?.unrealized_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.unrealized_pnl || 0)}`}
+                <b className={`tabular-nums ${displayUnrealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {isMtmHidden ? '••••••' : `${displayUnrealized >= 0 ? '+' : '-'}₹${formatCurrency(displayUnrealized)}`}
                 </b>
               </span>
               <span className="text-slate-300">|</span>
               <span className="text-slate-500 font-semibold">
                 Realized:{' '}
-                <b className={`tabular-nums ${(mtm?.realized_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                  {isMtmHidden ? '••••••' : `${(mtm?.realized_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.realized_pnl || 0)}`}
+                <b className={`tabular-nums ${displayRealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {isMtmHidden ? '••••••' : `${displayRealized >= 0 ? '+' : '-'}₹${formatCurrency(displayRealized)}`}
                 </b>
               </span>
               <span className="text-slate-300">|</span>
               <span className="text-slate-700 font-bold">
-                Total Net MTM:{' '}
-                <b className={`tabular-nums ${(mtm?.total_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                  {isMtmHidden ? '••••••' : `${(mtm?.total_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.total_pnl || 0)}`}
+                {readOnly ? 'Last Known MTM:' : 'Total Net MTM:'}{' '}
+                <b className={`tabular-nums ${displayTotalPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  {isMtmHidden ? '••••••' : `${displayTotalPnl >= 0 ? '+' : '-'}₹${formatCurrency(displayTotalPnl)}`}
                 </b>
               </span>
             </div>
           </div>
+
+          {activeDrawerTab === 'positions' && readOnly && (
+            <div className="mb-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-bold flex flex-wrap items-center justify-between gap-2">
+              <span>
+                ⚠️ XTS broker server is offline. Showing the last saved live positions and last known prices/P&amp;L.
+              </span>
+              <span className="font-mono text-[10px] bg-white/70 border border-amber-300 rounded px-2 py-0.5">
+                Saved: {snapshotSavedAt || '—'} • View only
+              </span>
+            </div>
+          )}
 
           {activeDrawerTab === 'positions' && (positions.length === 0 && filteredBookedPositions.length === 0 ? (
             <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
@@ -1305,8 +1368,16 @@ export default function PositionDrawer({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onSquareOffStrategy && onSquareOffStrategy(selectedStrategy)}
-                      className="px-2.5 py-1 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-md transition flex items-center gap-1 shadow-2xs cursor-pointer"
+                      disabled={readOnly}
+                      title={readOnly ? viewOnlyTitle : undefined}
+                      onClick={() => {
+                        if (readOnly) {
+                          if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+                          return;
+                        }
+                        if (onSquareOffStrategy) onSquareOffStrategy(selectedStrategy);
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-md transition flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <XCircle className="w-3 h-3 text-rose-600" />
                       Square Off {selectedStrategy}
@@ -1377,7 +1448,7 @@ export default function PositionDrawer({
                       <button
                         key={pct}
                         type="button"
-                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        disabled={readOnly || selectedVisiblePositions.length === 0 || bookingSelectedBusy}
                         onClick={() => handleBookSelectedAction({ pct })}
                         className={`px-2 py-1 text-[11px] font-extrabold rounded-md transition-all cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
                           pct === 100
@@ -1387,7 +1458,9 @@ export default function PositionDrawer({
                               : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
                         }`}
                         title={
-                          selectedVisiblePositions.length === 0
+                          readOnly
+                            ? viewOnlyTitle
+                            : selectedVisiblePositions.length === 0
                             ? 'Select at least 1 position first'
                             : `Book ${pct}% of ${selectedVisiblePositions.length} selected position(s)`
                         }
@@ -1407,19 +1480,19 @@ export default function PositionDrawer({
                       />
                       <button
                         type="button"
-                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        disabled={readOnly || selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        title={readOnly ? viewOnlyTitle : 'Book custom % of selected positions'}
                         onClick={() => handleBookSelectedAction({ pct: customBookPct })}
                         className="px-2 py-1 text-[10px] font-extrabold rounded-md bg-slate-800 hover:bg-slate-900 text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        title="Book custom % of selected positions"
                       >
                         Book %
                       </button>
                       <button
                         type="button"
-                        disabled={selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        disabled={readOnly || selectedVisiblePositions.length === 0 || bookingSelectedBusy}
+                        title={readOnly ? viewOnlyTitle : 'Book each selected row using its own Lots box'}
                         onClick={() => handleBookSelectedAction({ useRowLots: true })}
                         className="px-2 py-1 text-[10px] font-extrabold rounded-md bg-white border border-indigo-300 text-indigo-800 hover:bg-indigo-100 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                        title="Book each selected row using its own Lots box"
                       >
                         Book Row Lots
                       </button>
@@ -1643,6 +1716,7 @@ export default function PositionDrawer({
                             type="number"
                             min="1"
                             max={absLots}
+                            disabled={readOnly}
                             value={pAction.actionLots}
                             onChange={(e) => {
                               const val = Math.min(absLots, Math.max(1, parseInt(e.target.value, 10) || 1));
@@ -1694,7 +1768,7 @@ export default function PositionDrawer({
                           />
                           <button
                             type="button"
-                            disabled={!selectedCloserCandidate}
+                            disabled={readOnly || !selectedCloserCandidate}
                             onClick={() => executeRoll(pos, 'closer', selectedCloserCandidate, pAction.actionLots)}
                             className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/50 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                             title={
@@ -1721,7 +1795,7 @@ export default function PositionDrawer({
                           />
                           <button
                             type="button"
-                            disabled={!selectedAwayCandidate}
+                            disabled={readOnly || !selectedAwayCandidate}
                             onClick={() => executeRoll(pos, 'away', selectedAwayCandidate, pAction.actionLots)}
                             className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-300/80 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                             title={
@@ -1783,9 +1857,10 @@ export default function PositionDrawer({
                             />
                             <button
                               type="button"
+                              disabled={readOnly}
+                              title={readOnly ? viewOnlyTitle : `Set Target Price for ${pAction.actionLots} Lots`}
                               onClick={() => saveTarget(pos, pAction)}
-                              className="px-2 py-1 text-[10px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap"
-                              title={`Set Target Price for ${pAction.actionLots} Lots`}
+                              className="px-2 py-1 text-[10px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <Target className="w-2.5 h-2.5" />
                               <span>Target ({pAction.actionLots}L)</span>
@@ -1861,9 +1936,10 @@ export default function PositionDrawer({
                             />
                             <button
                               type="button"
+                              disabled={readOnly}
+                              title={readOnly ? viewOnlyTitle : `Set Stop Loss Price for ${pAction.actionLots} Lots`}
                               onClick={() => saveSL(pos, pAction)}
-                              className="px-2 py-1 text-[10px] font-bold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap"
-                              title={`Set Stop Loss Price for ${pAction.actionLots} Lots`}
+                              className="px-2 py-1 text-[10px] font-bold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <ShieldAlert className="w-2.5 h-2.5" />
                               <span>SL ({pAction.actionLots}L)</span>
@@ -1896,13 +1972,18 @@ export default function PositionDrawer({
                       <td className="py-2 px-2.5 bg-red-50/20 whitespace-nowrap">
                         <button
                           type="button"
+                          disabled={readOnly}
                           onClick={() => {
+                            if (readOnly) {
+                              if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+                              return;
+                            }
                             if (onExitPosition) {
                               onExitPosition(pos, pAction.actionLots);
                             }
                           }}
-                          className="px-3 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all"
-                          title={`Square off ${pAction.actionLots} lot(s) with MPO`}
+                          className="px-3 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={readOnly ? viewOnlyTitle : `Square off ${pAction.actionLots} lot(s) with MPO`}
                         >
                           Exit ({pAction.actionLots}L)
                         </button>
@@ -2047,22 +2128,22 @@ export default function PositionDrawer({
                   <td colSpan="2" className="py-2.5 px-2 text-right text-slate-500 font-semibold text-[11px]">
                     Open Unrealized:
                   </td>
-                  <td className={`py-2.5 px-3 tabular-nums font-extrabold text-sm whitespace-nowrap ${(mtm?.unrealized_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                    {isMtmHidden ? '••••••' : `${(mtm?.unrealized_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.unrealized_pnl || 0)}`}
+                  <td className={`py-2.5 px-3 tabular-nums font-extrabold text-sm whitespace-nowrap ${displayUnrealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {isMtmHidden ? '••••••' : `${displayUnrealized >= 0 ? '+' : '-'}₹${formatCurrencydisplayUnrealized}`}
                   </td>
                   <td colSpan="6" className="py-2 px-3 text-right">
                     <div className="inline-flex items-center gap-3">
                       <span className="text-slate-500 text-[11px]">
                         Booked / Realized:{' '}
-                        <b className={`tabular-nums ${(mtm?.realized_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {isMtmHidden ? '••••••' : `${(mtm?.realized_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.realized_pnl || 0)}`}
+                        <b className={`tabular-nums ${displayRealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                          {isMtmHidden ? '••••••' : `${displayRealized >= 0 ? '+' : '-'}₹${formatCurrencydisplayRealized}`}
                         </b>
                       </span>
                       <span className="text-slate-300">|</span>
                       <span className="text-slate-800 text-xs font-black">
                         Total Net MTM:{' '}
-                        <b className={`tabular-nums ${(mtm?.total_pnl || 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {isMtmHidden ? '••••••' : `${(mtm?.total_pnl || 0) >= 0 ? '+' : '-'}₹${formatCurrency(mtm?.total_pnl || 0)}`}
+                        <b className={`tabular-nums ${displayTotalPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                          {isMtmHidden ? '••••••' : `${displayTotalPnl >= 0 ? '+' : '-'}₹${formatCurrencydisplayTotalPnl}`}
                         </b>
                       </span>
                     </div>

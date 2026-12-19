@@ -28,6 +28,8 @@ const SHOW_MARTINGALE_TAB = false;
 
 const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
 const MASCOT_SOUND_STORAGE_KEY = 'optalgoflow_mascot_sound';
+const THEME_STORAGE_KEY = 'optalgoflow_theme';
+const VALID_THEMES = ['light', 'dark', 'amoled'];
 const MASCOT_TARGET_KINDS = new Set([
   'TARGET',
   'STRADDLE_TARGET',
@@ -108,6 +110,19 @@ export default function App() {
   const [sensexOverview, setSensexOverview] = useState(null);
   const [positions, setPositions] = useState([]);
   const [bookedPositions, setBookedPositions] = useState([]);
+  const [liveSnapshot, setLiveSnapshot] = useState({
+    available: false,
+    positions: [],
+    booked_positions: [],
+    saved_at: 0,
+    saved_at_text: '',
+    fetch_status: 'UNKNOWN',
+    xts_connected: false
+  });
+  // When live XTS is down and no live positions are available, show the saved snapshot read-only
+  const snapshotViewActive = !isPaperMode && positions.length === 0 && Boolean(liveSnapshot?.available) && Array.isArray(liveSnapshot?.positions) && liveSnapshot.positions.length > 0;
+  const drawerPositions = snapshotViewActive ? liveSnapshot.positions : positions;
+  const drawerBookedPositions = snapshotViewActive ? (liveSnapshot.booked_positions || []) : bookedPositions;
   const [liveMtm, setLiveMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 2740220.28 });
   const [paperMtm, setPaperMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 1000000.0 });
   const mtm = isPaperMode ? paperMtm : liveMtm;
@@ -170,6 +185,29 @@ export default function App() {
       return true;
     }
   });
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      return VALID_THEMES.includes(saved) ? saved : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {}
+  }, [theme]);
+
+  const handleChangeTheme = (next) => {
+    if (!VALID_THEMES.includes(next) || next === theme) return;
+    document.body.classList.add('theme-anim');
+    window.setTimeout(() => document.body.classList.remove('theme-anim'), 450);
+    setTheme(next);
+  };
+
   const [mascotQueue, setMascotQueue] = useState([]);
   const [mascotHitsToday, setMascotHitsToday] = useState(0);
 
@@ -555,6 +593,15 @@ export default function App() {
         const bookedData = await bookedRes.json();
         setBookedPositions(Array.isArray(bookedData) ? bookedData : []);
       }
+      if (!mode) {
+        try {
+          const snapRes = await fetch(`${API_BASE}/api/live-positions-snapshot`);
+          if (snapRes.ok) {
+            const snap = await snapRes.json();
+            if (snap && typeof snap === 'object') setLiveSnapshot(snap);
+          }
+        } catch {}
+      }
     } catch (e) {
       console.error('Error fetching positions:', e);
     }
@@ -792,6 +839,9 @@ export default function App() {
       } else {
         if (msg.positions_live) setPositions(msg.positions_live);
         if (msg.booked_positions_live) setBookedPositions(msg.booked_positions_live);
+      }
+      if (msg.live_positions_snapshot && typeof msg.live_positions_snapshot === 'object') {
+        setLiveSnapshot(msg.live_positions_snapshot);
       }
       if (Array.isArray(msg.straddle_rules_live)) {
         setStraddleRulesLive(msg.straddle_rules_live);
@@ -2621,8 +2671,10 @@ export default function App() {
       {/* Docked Collapsible Net Positions Drawer */}
       <div className="font-scope font-scope-positions">
         <PositionDrawer
-          positions={positions}
-          bookedPositions={bookedPositions}
+          positions={drawerPositions}
+          bookedPositions={drawerBookedPositions}
+          snapshotMode={snapshotViewActive}
+          snapshotSavedAt={liveSnapshot?.saved_at_text || ''}
           mtm={mtm}
           onExitPosition={handleExitPosition}
           onSquareOffAll={handleSquareOffAll}
@@ -2652,9 +2704,20 @@ export default function App() {
       {isPayoffOpen && (
         <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col overflow-hidden font-scope font-scope-strategy">
           <PayoffAnalyzer
-            positions={positions}
-            realizedPnl={mtm?.realized_pnl || 0}
-            totalMtm={mtm?.total_pnl}
+            positions={drawerPositions}
+            realizedPnl={
+              snapshotViewActive
+                ? drawerBookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0)
+                : (mtm?.realized_pnl || 0)
+            }
+            totalMtm={
+              snapshotViewActive
+                ? drawerPositions.reduce((acc, p) => acc + (Number(p.pnl) || 0), 0) +
+                  drawerBookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0)
+                : mtm?.total_pnl
+            }
+            snapshotMode={snapshotViewActive}
+            snapshotSavedAt={liveSnapshot?.saved_at_text || ''}
             niftyOverview={niftyOverview}
             sensexOverview={sensexOverview}
             activeInstrument={activeInstrument}
@@ -2689,6 +2752,8 @@ export default function App() {
         mascotSoundEnabled={mascotSoundEnabled}
         onToggleMascotSound={handleToggleMascotSound}
         onTestMascotCelebration={handleTestMascotCelebration}
+        theme={theme}
+        onChangeTheme={handleChangeTheme}
       />
 
       {/* Popeye the Sailor Man Target Mascot */}

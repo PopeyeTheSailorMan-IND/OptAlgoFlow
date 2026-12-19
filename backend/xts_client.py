@@ -30,6 +30,10 @@ class XTSInteractiveClient:
         self.cached_positions: List[Dict] = []
         self._last_balance_time: float = 0.0
         self._last_positions_time: float = 0.0
+        # Last positions fetch outcome: "UNKNOWN" | "OK" | "EMPTY" | "FAILED"
+        self.last_positions_status: str = "UNKNOWN"
+        self.last_positions_error: str = ""
+        self.last_positions_success_at: float = 0.0
         self._last_orders_time: float = 0.0
         self.cached_orders: List[Dict] = []
         self._last_trades_time: float = 0.0
@@ -618,12 +622,14 @@ class XTSInteractiveClient:
         Cached with 2.5s TTL to prevent broker API flooding and latency spikes.
         """
         now = time.time()
-        if not force and (now - self._last_positions_time < 2.5):
+        if not force and (now - self._last_positions_time < 0.9):
             return self.cached_positions
 
         if not self.is_connected or not self.token:
             await self.login()
             if not self.is_connected:
+                self.last_positions_status = "FAILED"
+                self.last_positions_error = "XTS broker server unreachable / not connected"
                 return self.cached_positions
 
         if not force and self._positions_lock.locked():
@@ -631,7 +637,7 @@ class XTSInteractiveClient:
 
         async with self._positions_lock:
             # Check again inside lock
-            if not force and (time.time() - self._last_positions_time < 2.5):
+            if not force and (time.time() - self._last_positions_time < 0.9):
                 return self.cached_positions
 
             client = self._get_client()
@@ -668,11 +674,17 @@ class XTSInteractiveClient:
                         ]
                     self.cached_positions = positions
                     self._last_positions_time = time.time()
+                    self.last_positions_status = "OK" if positions else "EMPTY"
+                    self.last_positions_success_at = time.time()
+                    self.last_positions_error = ""
                     return positions
                 if data.get("code") == "e-portfolio-0005":
                     self._is_dealer_account = True
                     self.cached_positions = []
                     self._last_positions_time = time.time()
+                    self.last_positions_status = "EMPTY"
+                    self.last_positions_success_at = time.time()
+                    self.last_positions_error = ""
                     return []
                 dealer_failed_transiently = True
             except Exception as e:
@@ -682,6 +694,8 @@ class XTSInteractiveClient:
             # If this is known to be a dealer account, never fall back to client endpoint
             # (which returns e-portfolio-0005 and would wipe valid cached_positions on transient errors).
             if self._is_dealer_account or dealer_failed_transiently and self.cached_positions:
+                self.last_positions_status = "FAILED"
+                self.last_positions_error = "XTS positions request failed (broker server off or unreachable)"
                 return self.cached_positions
 
             # 2. Fallback to standard client positions endpoint (only for non-dealer accounts)
@@ -702,6 +716,9 @@ class XTSInteractiveClient:
                     if not dealer_failed_transiently:
                         self.cached_positions = []
                         self._last_positions_time = time.time()
+                        self.last_positions_status = "EMPTY"
+                        self.last_positions_success_at = time.time()
+                        self.last_positions_error = ""
                     return self.cached_positions if dealer_failed_transiently else []
                 
                 if data.get("type") == "success":
@@ -709,10 +726,15 @@ class XTSInteractiveClient:
                     positions = data.get("result", {}).get("positionList", [])
                     self.cached_positions = positions
                     self._last_positions_time = time.time()
+                    self.last_positions_status = "OK" if positions else "EMPTY"
+                    self.last_positions_success_at = time.time()
+                    self.last_positions_error = ""
                     return positions
             except Exception as e:
                 print(f"[XTS] Positions error: {e}")
 
+            self.last_positions_status = "FAILED"
+            self.last_positions_error = "XTS positions request failed (broker server off or unreachable)"
             return self.cached_positions
 
     async def get_balance(self, force: bool = False) -> Dict:

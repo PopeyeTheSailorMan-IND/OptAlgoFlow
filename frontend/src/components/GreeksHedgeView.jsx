@@ -634,7 +634,7 @@ export default function GreeksHedgeView({
   }, [aggregates.total.unitDelta, activeCalcInstrument, legsWithGreeks.length, niftySpot, sensexSpot, strikesCache]);
 
   return (
-    <div className="flex flex-col gap-3 p-3 bg-slate-950 text-slate-100 min-h-[calc(100vh-140px)] rounded-2xl border border-slate-800 shadow-2xl font-sans">
+    <div className="greeks-view flex flex-col gap-3 p-3 bg-slate-950 text-slate-100 min-h-[calc(100vh-140px)] rounded-2xl border border-slate-800 shadow-2xl font-sans">
       
       {/* 1. HEADER & CONTROL BAR */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 bg-slate-900/95 border border-slate-800/90 px-4 py-2.5 rounded-xl shadow-md">

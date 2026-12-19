@@ -16,8 +16,41 @@ import {
   CheckCircle2,
   Volume2,
   VolumeX,
-  Sparkles
+  Sparkles,
+  Sun,
+  Moon,
+  CircleDot
 } from 'lucide-react';
+
+const THEME_OPTIONS = [
+  {
+    id: 'light',
+    label: 'Light',
+    desc: 'Soft white glass',
+    Icon: Sun,
+    preview: 'bg-gradient-to-br from-white via-slate-50 to-slate-200',
+    previewBorder: 'border-slate-300',
+    dot: 'bg-slate-300'
+  },
+  {
+    id: 'dark',
+    label: 'Dark',
+    desc: 'Soft slate night',
+    Icon: Moon,
+    preview: 'bg-gradient-to-br from-slate-700 via-slate-800 to-slate-950',
+    previewBorder: 'border-slate-600',
+    dot: 'bg-indigo-400'
+  },
+  {
+    id: 'amoled',
+    label: 'AMOLED',
+    desc: 'True black',
+    Icon: CircleDot,
+    preview: 'bg-black',
+    previewBorder: 'border-slate-800',
+    dot: 'bg-emerald-400'
+  }
+];
 
 const DASHBOARD_PRESETS = [
   { label: 'Compact', value: 90 },
@@ -152,7 +185,9 @@ export default function SettingsModal({
   onResetFontSettings,
   mascotSoundEnabled = true,
   onToggleMascotSound,
-  onTestMascotCelebration
+  onTestMascotCelebration,
+  theme = 'light',
+  onChangeTheme
 }) {
   const [activeTab, setActiveTab] = useState('display'); // 'display' | 'fyers' | 'xts'
   
@@ -294,6 +329,53 @@ export default function SettingsModal({
           {/* TAB 1: Display & Font Size Configuration */}
           {activeTab === 'display' && (
             <div className="space-y-4">
+              {/* Theme Selector */}
+              <div className="p-3 rounded-xl border border-slate-200/90 bg-slate-50/70">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div>
+                    <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
+                      <Sun className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Dashboard Theme</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Switch between light glass, soft dark, and true-black AMOLED. Your choice is saved on this device.
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 border border-indigo-200 shrink-0">
+                    {THEME_OPTIONS.find((t) => t.id === theme)?.label || 'Light'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {THEME_OPTIONS.map(({ id, label, desc, Icon, preview, previewBorder, dot }) => {
+                    const active = theme === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onChangeTheme && onChangeTheme(id)}
+                        className={`group flex items-center gap-2 p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                          active
+                            ? 'border-indigo-500 bg-indigo-50 ring-2 ring-indigo-300/60 shadow-sm'
+                            : 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/50'
+                        }`}
+                      >
+                        <span className={`w-9 h-9 rounded-lg border ${preview} ${previewBorder} shrink-0 relative overflow-hidden shadow-inner`}>
+                          <span className={`absolute bottom-1 left-1 w-3 h-1.5 rounded-sm ${dot}`} />
+                          <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-indigo-500/80" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className={`flex items-center gap-1 text-xs font-bold ${active ? 'text-indigo-800' : 'text-slate-800'}`}>
+                            <Icon className="w-3 h-3" />
+                            {label}
+                          </span>
+                          <span className="block text-[10px] text-slate-500 truncate">{desc}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Quick Presets for Full Dashboard */}
               <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/80">
                 <div>
