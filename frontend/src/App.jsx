@@ -15,7 +15,7 @@ import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
 import RetroMascot from './components/RetroMascot';
 import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight, Sparkles } from 'lucide-react';
-import { calculatePortfolioGreeks, playAlertChime, sendDesktopNotification } from './utils/greeksHelper';
+import { calculatePortfolioGreeks, playAlertChime } from './utils/greeksHelper';
 
 const API_BASE = typeof window !== 'undefined' && window.location.port !== '3000' ? '' : 'http://127.0.0.1:8000';
 const WS_URL = typeof window !== 'undefined' && window.location.port !== '3000'
@@ -379,56 +379,7 @@ export default function App() {
     };
   }, [isCriticalDelta]);
 
-  // Delta Drift & Breach Real-Time Audio / Visual / Desktop Notification Trigger
-  const prevDeltaTierRef = useRef('BLUE');
-  const criticalToastCooldownUntilRef = useRef(0);
-  useEffect(() => {
-    const currentTier = portfolioGreeks.tier;
-    const prevTier = prevDeltaTierRef.current;
-    const dVal = portfolioGreeks.unitDelta;
-    const sign = dVal >= 0 ? '+' : '';
-
-    if (currentTier !== prevTier) {
-      if (currentTier === 'ORANGE') {
-        showToast(
-          '⚠️ DELTA WATCH ALERT',
-          `Portfolio Delta crossed the ±150 threshold (${sign}${dVal.toFixed(1)} Δ)! Watch zone active.`,
-          'warning'
-        );
-        playAlertChime(660, 'sine', 0.4);
-        sendDesktopNotification(
-          '⚠️ OptAlgoFlow: Delta Alert',
-          `Portfolio Delta crossed ±150! Current: ${sign}${dVal.toFixed(1)} Δ`
-        );
-        document.title = `⚠️ [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow Alert`;
-      } else if (currentTier === 'RED') {
-        if (Date.now() >= criticalToastCooldownUntilRef.current) {
-          criticalToastCooldownUntilRef.current = Date.now() + 30000;
-          showToast(
-            '🚨 CRITICAL DELTA BREACH',
-            `Inaction range broken (${sign}${dVal.toFixed(1)} Δ)! Negative Gamma active. Immediate adjustment recommended.`,
-            'error',
-            2000
-          );
-          playAlertChime(880, 'square', 0.25);
-          setTimeout(() => playAlertChime(880, 'square', 0.35), 250);
-          sendDesktopNotification(
-            '🚨 OptAlgoFlow: Critical Delta Breach',
-            `Critical Delta > ±300 (${sign}${dVal.toFixed(1)} Δ)! Immediate re-hedge recommended.`
-          );
-        }
-        document.title = `🚨 CRITICAL [${sign}${dVal.toFixed(1)} Δ] OptAlgoFlow`;
-      } else if (currentTier === 'BLUE' && prevTier !== 'BLUE') {
-        showToast(
-          '✅ DELTA RESTORED',
-          `Portfolio is back in the safe inaction zone (${sign}${dVal.toFixed(1)} Δ).`,
-          'success'
-        );
-        document.title = 'OptAlgoFlow | Institutional Option Terminal';
-      }
-      prevDeltaTierRef.current = currentTier;
-    }
-  }, [portfolioGreeks.tier, portfolioGreeks.unitDelta]);
+  // Delta Drift & Breach popup / sound / desktop notification / tab title alerts hidden for now
 
   // 1-Second Auto-Vanish Bottom-Center HUD Notification
   const [orderHud, setOrderHud] = useState(null);
@@ -2525,36 +2476,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Cross-Tab Delta Alert Banner (ORANGE continuous; RED shows 2s every 30s) */}
-        {activeTab !== 'greeks' && (portfolioGreeks.tier === 'ORANGE' || (portfolioGreeks.tier === 'RED' && showCriticalBreachBanner)) && (
-          <div
-            onClick={() => setActiveTab('greeks')}
-            className={`mx-4 my-2 p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all shadow-lg animate-in slide-in-from-top-2 ${
-              portfolioGreeks.tier === 'RED'
-                ? 'bg-rose-950/90 border-rose-500 text-rose-200 shadow-[0_0_20px_rgba(244,63,94,0.4)] animate-pulse ring-2 ring-rose-500/50'
-                : 'bg-orange-950/85 border-orange-500 text-orange-200 shadow-[0_0_15px_rgba(249,115,22,0.3)] ring-1 ring-orange-500/40'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 text-xs font-bold font-mono">
-              <span className="text-base">{portfolioGreeks.tier === 'RED' ? '🚨' : '⚠️'}</span>
-              <div>
-                <span className="uppercase tracking-wider">
-                  {portfolioGreeks.tier === 'RED' ? 'Critical Delta Breach' : 'Live Delta Drift Alert'}:
-                </span>{' '}
-                <strong className={portfolioGreeks.tier === 'RED' ? 'text-rose-100 text-sm' : 'text-orange-100 text-sm'}>
-                  {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)} Unit Delta
-                </strong>{' '}
-                <span className="opacity-90 font-normal">
-                  ({portfolioGreeks.tier === 'RED' ? 'Range Broken > ±300' : 'Watch Zone Breached > ±150'})
-                </span>
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5 text-xs font-bold underline decoration-dotted bg-slate-900/70 px-3 py-1 rounded-lg border border-white/10 hover:bg-slate-900">
-              <span>View Greeks & Re-Hedge</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </div>
-          </div>
-        )}
+        {/* Cross-Tab Delta Alert Banner hidden for now (was: ORANGE continuous; RED shows 2s every 30s) */}
 
         {/* Main Option Chain & Straddle Matrix OR RangeFlow View OR VWAP Breakdown View */}
         {activeTab === 'straddle' ? (

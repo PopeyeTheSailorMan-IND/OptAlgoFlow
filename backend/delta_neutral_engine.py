@@ -942,11 +942,21 @@ class DeltaNeutralStrangleEngine:
             exit_time = ""
             if self.adjustment_history:
                 latest = self.adjustment_history[0]
-                if latest.get("type") in ("MANUAL_SQUARE_OFF", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75", "EOD_1520"):
+                if latest.get("type") in ("MANUAL_SQUARE_OFF", "PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75", "EOD_1520", "PARTIAL_BOOK"):
                     exit_reason = str(latest.get("type"))
                     exit_time = str(latest.get("time") or "")
             if not exit_time:
                 exit_time = datetime.now(IST).strftime("%H:%M:%S")
+
+            inst_name = self.active_instrument or schedule.get("instrument") or "NIFTY"
+            cal_lots = int(self.entry_lots or self.active_lots or self.lots)
+            lot_size_val = int(self.active_lot_size or schedule.get("lot_size") or (20 if inst_name == "SENSEX" else 65))
+            cal_qty = cal_lots * lot_size_val
+            hist_adj_count = sum(
+                1 for a in self.adjustment_history
+                if a.get("type") in ("AGGRESSIVE_ROLL_LOWER", "CONSERVATIVE_STEP_1_OTM", "CONSERVATIVE_STEP_H_ONLY")
+            )
+            total_adj = max(int(self.adjustment_count), hist_adj_count)
 
             existing_today = self.calendar_history.get(target_date, {})
             max_profit_val = (
@@ -972,12 +982,12 @@ class DeltaNeutralStrangleEngine:
 
             entry = {
                 "date": target_date,
-                "instrument": self.active_instrument or schedule.get("instrument") or "NIFTY",
-                "lots": int(self.active_lots or self.lots),
-                "qty": int(self.active_qty or (self.lots * int(schedule.get("lot_size") or 65))),
+                "instrument": inst_name,
+                "lots": cal_lots,
+                "qty": cal_qty,
                 "entry_spot": self.entry_spot,
                 "initial_credit": round(float(self.initial_credit), 2),
-                "adjustments": int(self.adjustment_count),
+                "adjustments": total_adj,
                 "trade_count": int(exp_sum.get("trade_count") or len(self.trade_logs)),
                 "order_count": int(exp_sum.get("order_count") or 0),
                 "gross_pnl": gross_pnl,
@@ -2774,8 +2784,7 @@ class DeltaNeutralStrangleEngine:
         self.session_history = self.session_history[:50]
         self._save_persisted_state()
         self._sync_trade_logs_csv()
-        if self.session_date in self.calendar_history:
-            self.save_day_to_calendar({"date": self.session_date})
+        self.save_day_to_calendar({"date": self.session_date})
         if reason in ("PROFIT_LOCK_MARGIN", "PROFIT_LOCK_75"):
             booked_lots = int(self.entry_lots or self.lots or 0)
             execution_engine.record_ui_order_event({
@@ -2973,6 +2982,7 @@ class DeltaNeutralStrangleEngine:
                 })
                 self._save_persisted_state()
                 self._sync_trade_logs_csv()
+                self.save_day_to_calendar({"date": self.session_date})
                 return {"success": True, "message": self.last_status_message, "data": self.get_status()}
             finally:
                 self._busy = False
