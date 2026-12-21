@@ -2129,21 +2129,21 @@ export default function PositionDrawer({
                     Open Unrealized:
                   </td>
                   <td className={`py-2.5 px-3 tabular-nums font-extrabold text-sm whitespace-nowrap ${displayUnrealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                    {isMtmHidden ? '••••••' : `${displayUnrealized >= 0 ? '+' : '-'}₹${formatCurrencydisplayUnrealized}`}
+                    {isMtmHidden ? '••••••' : `${displayUnrealized >= 0 ? '+' : '-'}₹${formatCurrency(displayUnrealized)}`}
                   </td>
                   <td colSpan="6" className="py-2 px-3 text-right">
                     <div className="inline-flex items-center gap-3">
                       <span className="text-slate-500 text-[11px]">
                         Booked / Realized:{' '}
                         <b className={`tabular-nums ${displayRealized >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {isMtmHidden ? '••••••' : `${displayRealized >= 0 ? '+' : '-'}₹${formatCurrencydisplayRealized}`}
+                          {isMtmHidden ? '••••••' : `${displayRealized >= 0 ? '+' : '-'}₹${formatCurrency(displayRealized)}`}
                         </b>
                       </span>
                       <span className="text-slate-300">|</span>
                       <span className="text-slate-800 text-xs font-black">
                         Total Net MTM:{' '}
                         <b className={`tabular-nums ${displayTotalPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {isMtmHidden ? '••••••' : `${displayTotalPnl >= 0 ? '+' : '-'}₹${formatCurrencydisplayTotalPnl}`}
+                          {isMtmHidden ? '••••••' : `${displayTotalPnl >= 0 ? '+' : '-'}₹${formatCurrency(displayTotalPnl)}`}
                         </b>
                       </span>
                     </div>
