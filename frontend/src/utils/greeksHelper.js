@@ -190,6 +190,14 @@ export function calculatePortfolioGreeks(positions, niftySpot = 25800, sensexSpo
   if (!Array.isArray(positions) || positions.length === 0) {
     return {
       unitDelta: 0,
+      callUnitDelta: 0,
+      putUnitDelta: 0,
+      ceSharePct: 0,
+      peSharePct: 0,
+      imbalancePct: 0,
+      heavySide: null,
+      isOneSided: false,
+      hasImbalanceData: false,
       cashDelta: 0,
       theta: 0,
       vega: 0,
@@ -199,6 +207,8 @@ export function calculatePortfolioGreeks(positions, niftySpot = 25800, sensexSpo
   }
 
   let totalUnitDelta = 0;
+  let callUnitDelta = 0;
+  let putUnitDelta = 0;
   let totalCashDelta = 0;
   let totalTheta = 0;
   let totalVega = 0;
@@ -245,10 +255,28 @@ export function calculatePortfolioGreeks(positions, niftySpot = 25800, sensexSpo
 
     const legUnitDelta = greeks.delta * signedQty;
     totalUnitDelta += legUnitDelta;
+    if (optType === 'CE') {
+      callUnitDelta += legUnitDelta;
+    } else if (optType === 'PE') {
+      putUnitDelta += legUnitDelta;
+    }
     totalCashDelta += (legUnitDelta * spot);
     totalTheta += (greeks.theta * signedQty);
     totalVega += (greeks.vega * signedQty);
     totalGamma += (greeks.gamma * signedQty);
+  }
+
+  const ceAbsDelta = Math.abs(callUnitDelta);
+  const peAbsDelta = Math.abs(putUnitDelta);
+  const totalAbsSideDelta = ceAbsDelta + peAbsDelta;
+  const hasImbalanceData = totalAbsSideDelta > 1e-6;
+  const ceSharePct = hasImbalanceData ? (ceAbsDelta / totalAbsSideDelta) * 100 : 0;
+  const peSharePct = hasImbalanceData ? (peAbsDelta / totalAbsSideDelta) * 100 : 0;
+  const imbalancePct = hasImbalanceData ? (Math.abs(ceAbsDelta - peAbsDelta) / totalAbsSideDelta) * 100 : 0;
+  const isOneSided = hasImbalanceData && (ceAbsDelta <= 1e-6 || peAbsDelta <= 1e-6);
+  let heavySide = null;
+  if (hasImbalanceData && imbalancePct >= 0.05) {
+    heavySide = ceAbsDelta > peAbsDelta ? 'CE' : 'PE';
   }
 
   const absD = Math.abs(totalUnitDelta);
@@ -261,6 +289,14 @@ export function calculatePortfolioGreeks(positions, niftySpot = 25800, sensexSpo
 
   return {
     unitDelta: totalUnitDelta,
+    callUnitDelta,
+    putUnitDelta,
+    ceSharePct,
+    peSharePct,
+    imbalancePct,
+    heavySide,
+    isOneSided,
+    hasImbalanceData,
     cashDelta: totalCashDelta,
     theta: totalTheta,
     vega: totalVega,

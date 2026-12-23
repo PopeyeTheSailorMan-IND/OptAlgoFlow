@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     XTS_SOURCE: str = "WEBAPI"
     XTS_IX_PRO_PLACEHOLDER_CLIENT_ID: str = "*****"
     
-    # Telegram Alert Notifications (Temporarily disabled per user request)
+    # Global per-order Telegram Alerts (OFF so orders don't spam; Bias Coach uses its own TG toggle)
     TELEGRAM_BOT_TOKEN: str = "8963862998:AAFNEp3mBDCdOKYszzCJds_zdusvCar37ms"
     TELEGRAM_CHAT_ID: str = "8380241417"
     TELEGRAM_ENABLED: bool = False

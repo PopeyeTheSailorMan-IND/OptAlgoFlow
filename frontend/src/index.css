@@ -986,3 +986,43 @@ html[data-theme="light"] .greeks-view .border-indigo-400\/50 { border-color: rgb
 html[data-theme="light"] .greeks-view .hover\:bg-slate-700:hover,
 html[data-theme="light"] .greeks-view .hover\:bg-slate-800:hover,
 html[data-theme="light"] .greeks-view .hover\:bg-slate-800\/50:hover { background-color: #e2e8f0 !important; }
+
+/* =====================================================================
+   FYERS Disconnected High-Visibility Alert Banner
+   ===================================================================== */
+@keyframes fyersHazardScroll {
+  0% { background-position: 0 0; }
+  100% { background-position: 40px 0; }
+}
+
+@keyframes fyersBannerGlow {
+  0%, 100% {
+    box-shadow: 0 8px 28px rgba(225, 29, 72, 0.5), 0 0 0 0 rgba(251, 191, 36, 0.35);
+  }
+  50% {
+    box-shadow: 0 10px 36px rgba(225, 29, 72, 0.72), 0 0 0 4px rgba(251, 191, 36, 0.25);
+  }
+}
+
+.fyers-alert-banner {
+  animation: fyersBannerGlow 2s ease-in-out infinite;
+}
+
+.fyers-hazard-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #facc15 0px,
+    #facc15 10px,
+    #1e1b18 10px,
+    #1e1b18 20px
+  );
+  background-size: 40px 40px;
+  animation: fyersHazardScroll 1.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fyers-alert-banner,
+  .fyers-hazard-stripe {
+    animation: none;
+  }
+}

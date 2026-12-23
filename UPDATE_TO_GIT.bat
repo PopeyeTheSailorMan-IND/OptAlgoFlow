@@ -190,7 +190,7 @@ try {
         foreach ($sl in $stagedStatusLines) {
             $parts = $sl -split "`t"
             $fp = if ($parts.Length -ge 2) { $parts[$parts.Length - 1] } else { '' }
-            if ($fp -match '(^|/)\.env($|\.)|\.fyers_token\.json$|\.key$|\.pem$|^backend/data/') {
+            if ($fp -match '(^|/)\.env($|\.(?!example$))|\.fyers_token\.json$|\.key$|\.pem$|^backend/data/') {
                 if (-not $isDryRun) { Run-Git @('reset', 'HEAD', '--', $fp) -AllowFailure | Out-Null }
                 throw "Safety block: Sensitive or runtime file '$fp' was detected. Push aborted."
             }

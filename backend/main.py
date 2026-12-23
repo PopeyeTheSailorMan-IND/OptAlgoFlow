@@ -56,6 +56,8 @@ from delta_neutral_engine import (
     get_delta_neutral_engine,
 )
 from mtm_recorder import mtm_recorder
+from market_bias_engine import market_bias_engine
+from coach_watchdog import coach_watchdog
 from fastapi.responses import HTMLResponse, Response
 
 app = FastAPI(title="OptAlgoFlow API", version="1.0.0")
@@ -278,6 +280,7 @@ async def startup_event():
     asyncio.create_task(background_tick_stream())
     asyncio.create_task(background_xts_sync())
     asyncio.create_task(fyers_ws_manager.run_watchdog_loop())
+    asyncio.create_task(background_market_bias_loop())
 
     async def _boot_tasks():
         await asyncio.sleep(0.05)
@@ -711,6 +714,10 @@ async def background_tick_stream():
                 payload_dict["delta_neutral_nifty"] = nifty_delta_neutral_engine.get_status()
                 payload_dict["delta_neutral_sensex"] = sensex_delta_neutral_engine.get_status()
                 payload_dict["delta_neutral"] = payload_dict["delta_neutral_nifty"]
+                payload_dict["market_bias"] = {
+                    **market_bias_engine.get_status(),
+                    "coach": coach_watchdog.get_status_payload(),
+                }
 
                 payload = json.dumps(payload_dict)
                 _latest_ws_payload = payload
@@ -1531,8 +1538,120 @@ async def shutdown_event():
         print("[App] Saving market snapshot and flushing MTM history before shutdown...")
         option_chain_engine.save_market_state()
         mtm_recorder.flush_to_disk(force=True)
+        coach_watchdog._save_journal()
     except Exception as e:
         print(f"[App] Shutdown save error: {e}")
+
+
+# -------------------------------------------------------------
+# Market Bias Engine & "Against the Wind" Coach Endpoints
+# -------------------------------------------------------------
+def _bind_nifty_futures_hook() -> None:
+    """Attaches O(1) NIFTY Futures tick listener to OptionChainEngine without touching hot path."""
+    sym = market_bias_engine.get_futures_symbol()
+    option_chain_engine._futures_symbol = sym
+    option_chain_engine._futures_tick_callback = market_bias_engine.ingest_futures_tick
+
+
+async def background_market_bias_loop():
+    """
+    Lightweight 1.5s background loop for Market Bias Engine + Coach Watchdog.
+    Zero extra REST polling during market hours (one-time history warmup on FYERS connect only).
+    """
+    # Sync initial persisted coach config into bias engine
+    try:
+        cfg = coach_watchdog.config
+        market_bias_engine.set_sensex_proxy_weight(0.10 if cfg.get("sensex_use_nifty_proxy") else 0.0)
+        if cfg.get("nifty_fut_override"):
+            market_bias_engine.set_futures_override(cfg["nifty_fut_override"])
+    except Exception:
+        pass
+
+    _bind_nifty_futures_hook()
+    warmed_for_date = ""
+    last_warmup_attempt = 0.0
+
+    while True:
+        try:
+            now_date = market_bias_engine._session_date
+            now_ts = asyncio.get_event_loop().time()
+
+            # One-time startup / new-day history warmup when FYERS connects
+            if fyers_client_wrapper.is_connected and warmed_for_date != now_date and (now_ts - last_warmup_attempt) >= 15.0:
+                last_warmup_attempt = now_ts
+                res = await asyncio.to_thread(market_bias_engine.warmup_from_fyers, fyers_client_wrapper)
+                _bind_nifty_futures_hook()
+                if res.get("ok"):
+                    warmed_for_date = market_bias_engine._session_date
+                    # Subscribe the single resolved NIFTY Futures symbol on the existing WS
+                    await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
+
+            # Evaluate snapshot purely from RAM cache
+            snapshot = market_bias_engine.compute_snapshot(option_chain_engine)
+            new_flips = snapshot.pop("_new_flips", [])
+
+            # Run Against-the-Wind & EOD Watchdog against Net Positions
+            tg_messages = coach_watchdog.evaluate(snapshot, execution_engine, new_flips=new_flips)
+            if tg_messages:
+                asyncio.create_task(coach_watchdog.dispatch_telegram_messages(tg_messages))
+        except Exception as e:
+            print(f"[MarketBias] background loop error: {e}")
+        await asyncio.sleep(1.5)
+
+
+@app.get("/api/bias/status")
+async def get_bias_status():
+    """Returns live Market Bias verdicts, NIFTY Futures Orderflow, and Coach Watchdog state."""
+    return {
+        **market_bias_engine.get_status(),
+        "coach": coach_watchdog.get_status_payload(),
+    }
+
+
+@app.get("/api/bias/journal")
+async def get_bias_journal():
+    """Returns Accountability Scorecard and episode/alert history."""
+    return coach_watchdog.get_journal_payload()
+
+
+@app.post("/api/bias/config")
+async def update_bias_config(payload: Dict[str, Any]):
+    """Updates thresholds, cooldown, EOD times, Telegram toggle, or SENSEX proxy toggle."""
+    cfg = coach_watchdog.update_config(payload or {})
+    market_bias_engine.set_sensex_proxy_weight(0.10 if cfg.get("sensex_use_nifty_proxy") else 0.0)
+    prev_sym = market_bias_engine.get_futures_symbol()
+    market_bias_engine.set_futures_override(cfg.get("nifty_fut_override", ""))
+    _bind_nifty_futures_hook()
+    if market_bias_engine.get_futures_symbol() != prev_sym:
+        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
+    return {"success": True, "config": cfg}
+
+
+@app.post("/api/bias/warmup")
+async def trigger_bias_warmup():
+    """Manual one-shot 1-min history warmup & active NIFTY Futures symbol re-resolution."""
+    if not fyers_client_wrapper.is_connected:
+        return {"success": False, "error": "FYERS is not connected."}
+    res = await asyncio.to_thread(market_bias_engine.warmup_from_fyers, fyers_client_wrapper)
+    _bind_nifty_futures_hook()
+    await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
+    return {"success": bool(res.get("ok")), **res}
+
+
+@app.post("/api/bias/test-telegram")
+async def test_bias_telegram():
+    """Sends a 1-shot test alert using Bias Coach's independent Telegram toggle."""
+    if not (telegram_notifier.bot_token and telegram_notifier.chat_id):
+        return {"success": False, "error": "Telegram bot token or chat ID missing in backend/.env"}
+    prev = coach_watchdog.config.get("telegram_alerts_enabled", False)
+    if not prev:
+        return {"success": False, "error": "Turn TG: ON first to send a Bias Coach alert."}
+    ok = await coach_watchdog._send_telegram(
+        "✅ <b>OptAlgoFlow Bias Coach Test</b>\n"
+        "• Against-the-Wind &amp; EOD (3:20 / 3:25 PM) alerts are active.\n"
+        "• Global per-order Telegram spam remains OFF."
+    )
+    return {"success": ok, "error": None if ok else "Telegram API rejected the message."}
 
 @app.websocket("/ws/stream")
 async def websocket_stream(websocket: WebSocket):

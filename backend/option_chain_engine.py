@@ -72,6 +72,9 @@ class OptionChainEngine:
             "NSE:NIFTY50-INDEX": "NIFTY",
             "BSE:SENSEX-INDEX": "SENSEX"
         }
+        # Optional O(1) hook for MarketBiasEngine (receives NIFTY Futures ticks ONLY)
+        self._futures_symbol: str = ""
+        self._futures_tick_callback = None
 
         # Disk Persistence: Save market data snapshot every 5 min & load on project opening / hard refresh
         self.data_dir = BASE_DIR / "data"
@@ -1073,6 +1076,13 @@ class OptionChainEngine:
             return False
 
         now = time.time()
+        # O(1) passive hook for NIFTY Futures Orderflow (runs outside _sync_lock)
+        fut_cb = self._futures_tick_callback
+        if fut_cb is not None and symbol == self._futures_symbol:
+            try:
+                fut_cb(tick)
+            except Exception:
+                pass
         updated = False
         with self._sync_lock:
             # 1. Spot Index Update

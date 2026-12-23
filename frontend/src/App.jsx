@@ -10,10 +10,12 @@ import VwapBreakdownView from './components/VwapBreakdownView';
 import GreeksHedgeView from './components/GreeksHedgeView';
 import NiftyMartingaleView from './components/NiftyMartingaleView';
 import DeltaNeutralView from './components/DeltaNeutralView';
+import MarketBiasView from './components/MarketBiasView';
 import MtmChartModal from './components/MtmChartModal';
 import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
 import RetroMascot from './components/RetroMascot';
+import FyersDisconnectBanner from './components/FyersDisconnectBanner';
 import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight, Sparkles } from 'lucide-react';
 import { calculatePortfolioGreeks, playAlertChime } from './utils/greeksHelper';
 
@@ -127,6 +129,8 @@ export default function App() {
   const [paperMtm, setPaperMtm] = useState({ total_pnl: 0, unrealized_pnl: 0, realized_pnl: 0, net_margin_available: 1000000.0 });
   const mtm = isPaperMode ? paperMtm : liveMtm;
   const [fyersConnected, setFyersConnected] = useState(false);
+  const [fyersStatusChecked, setFyersStatusChecked] = useState(false);
+  const [isFyersConnecting, setIsFyersConnecting] = useState(false);
   const [xtsConnected, setXtsConnected] = useState(true);
   const [marginData, setMarginData] = useState({ net_margin_available: 2740220.28, margin_utilized: 7259779.72 });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -335,6 +339,7 @@ export default function App() {
   const [niftyMartingaleData, setNiftyMartingaleData] = useState(null);
   const [deltaNeutralNiftyData, setDeltaNeutralNiftyData] = useState(null);
   const [deltaNeutralSensexData, setDeltaNeutralSensexData] = useState(null);
+  const [marketBiasData, setMarketBiasData] = useState(null);
 
   const wsRef = useRef(null);
   const lastWsMsgAtRef = useRef(Date.now());
@@ -468,12 +473,14 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/api/status`);
       const data = await res.json();
-      setFyersConnected(data.fyers_connected);
+      setFyersConnected(Boolean(data.fyers_connected));
       if (data.xts_connected !== undefined) {
         setXtsConnected(data.xts_connected);
       }
     } catch (e) {
       console.warn('Backend not yet reachable:', e);
+    } finally {
+      setFyersStatusChecked(true);
     }
   };
 
@@ -781,7 +788,10 @@ export default function App() {
       const fh = msg.feed_health;
       if (fh) {
         setFeedHealth(fh);
-        if (fh.fyers_connected !== undefined) setFyersConnected(fh.fyers_connected);
+        if (fh.fyers_connected !== undefined) {
+          setFyersConnected(Boolean(fh.fyers_connected));
+          setFyersStatusChecked(true);
+        }
         if (fh.xts_connected !== undefined) setXtsConnected(fh.xts_connected);
       }
 
@@ -819,6 +829,7 @@ export default function App() {
       if (msg.delta_neutral_nifty) setDeltaNeutralNiftyData(msg.delta_neutral_nifty);
       else if (msg.delta_neutral) setDeltaNeutralNiftyData(msg.delta_neutral);
       if (msg.delta_neutral_sensex) setDeltaNeutralSensexData(msg.delta_neutral_sensex);
+      if (msg.market_bias) setMarketBiasData(msg.market_bias);
 
       const globalCfg = isPaperModeRef.current ? msg.global_mtm_paper : msg.global_mtm_live;
       if (globalCfg) {
@@ -2169,9 +2180,11 @@ export default function App() {
       if (data.url) {
         const popup = window.open(data.url, '_blank', 'width=550,height=700');
         if (!popup) {
+          setIsFyersConnecting(false);
           showToast('Popup Blocked', 'Please allow popups for this site and click Connect FYERS again.', 'error');
           return;
         }
+        setIsFyersConnecting(true);
         showToast('FYERS Login Opened', 'Please complete your login in the popup window.', 'info');
 
         if (window.__fyersPollTimer) {
@@ -2191,7 +2204,9 @@ export default function App() {
             window.removeEventListener('message', window.__fyersMsgListener);
             window.__fyersMsgListener = null;
           }
+          setIsFyersConnecting(false);
           setFyersConnected(true);
+          setFyersStatusChecked(true);
           showToast('FYERS Connected', 'Live market data feed is active!', 'success');
         };
 
@@ -2225,12 +2240,15 @@ export default function App() {
           if (checkCount > 80 && window.__fyersPollTimer) {
             clearInterval(window.__fyersPollTimer);
             window.__fyersPollTimer = null;
+            setIsFyersConnecting(false);
           }
         }, 1500);
       } else {
+        setIsFyersConnecting(false);
         showToast('Login Error', 'Could not generate FYERS login URL.', 'error');
       }
     } catch (e) {
+      setIsFyersConnecting(false);
       showToast('Connection Error', e.message, 'error');
     }
   };
@@ -2243,6 +2261,13 @@ export default function App() {
       {/* Top Navigation & Sticky Spot Overview (Persists on Scroll) */}
       <div>
         <div className="sticky top-0 z-40 bg-slate-50/95 backdrop-blur-md shadow-xs pb-1">
+          {fyersStatusChecked && !fyersConnected && (
+            <FyersDisconnectBanner
+              onConnectFyers={handleConnectFyers}
+              onOpenSettings={() => setIsSettingsOpen(true)}
+              isConnecting={isFyersConnecting}
+            />
+          )}
           <div className="font-scope font-scope-header-ticker">
           <Header
             activeInstrument={activeInstrument}
@@ -2293,7 +2318,7 @@ export default function App() {
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 text-amber-500 fill-current" />
-                Straddle Matrix
+                Straddle
               </button>
               <button
                 onClick={() => setActiveTab('strangle')}
@@ -2304,7 +2329,7 @@ export default function App() {
                 }`}
               >
                 <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
-                Strangle Matrix
+                Strangle
               </button>
               <button
                 onClick={() => {
@@ -2454,11 +2479,11 @@ export default function App() {
                 <span>Greeks & Hedge</span>
                 {portfolioGreeks.tier === 'RED' ? (
                   <span className="bg-rose-500 text-white text-[10px] px-1.5 py-0.2 rounded-full font-black animate-bounce shadow-md">
-                    🚨 {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
+                    🚨
                   </span>
                 ) : portfolioGreeks.tier === 'ORANGE' ? (
                   <span className="bg-orange-500 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black animate-pulse shadow-sm">
-                    WATCH {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
+                    WATCH
                   </span>
                 ) : (
                   Array.isArray(positions) && positions.length > 0 && (
@@ -2468,6 +2493,45 @@ export default function App() {
                   )
                 )}
               </button>
+              {(() => {
+                const nScore = Number(marketBiasData?.instruments?.NIFTY?.score || 0);
+                const sScore = Number(marketBiasData?.instruments?.SENSEX?.score || 0);
+                const nAlign = marketBiasData?.coach?.alignment?.NIFTY?.status;
+                const sAlign = marketBiasData?.coach?.alignment?.SENSEX?.status;
+                const isHighAtw = nAlign === 'AGAINST_WIND_HIGH' || sAlign === 'AGAINST_WIND_HIGH';
+                const isMildAtw = nAlign === 'AGAINST_WIND_MILD' || sAlign === 'AGAINST_WIND_MILD';
+                const nTag = nScore >= 55 ? '▲BULL' : nScore >= 35 ? '↗UP' : nScore <= -55 ? '▼BEAR' : nScore <= -35 ? '↘DN' : '▬RNG';
+                const sTag = sScore >= 55 ? '▲BULL' : sScore >= 35 ? '↗UP' : sScore <= -55 ? '▼BEAR' : sScore <= -35 ? '↘DN' : '▬RNG';
+                return (
+                  <button
+                    onClick={() => setActiveTab('bias')}
+                    title={`Open Market Bias Coach\nNIFTY: ${nScore >= 0 ? '+' : ''}${nScore.toFixed(0)} | SENSEX: ${sScore >= 0 ? '+' : ''}${sScore.toFixed(0)}`}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg transition-all ${
+                      isHighAtw
+                        ? 'bg-rose-600 text-white border border-rose-700 shadow-md animate-pulse font-black'
+                        : isMildAtw
+                          ? 'bg-amber-100 text-amber-900 border border-amber-400 font-bold'
+                          : activeTab === 'bias'
+                            ? 'bg-indigo-700 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                    }`}
+                  >
+                    <span>{isHighAtw ? '🌬️' : '🧭'}</span>
+                    <span>Bias Coach</span>
+                    <span className={`font-bold tabular-nums text-[10px] px-1.5 py-0.5 rounded-full ${
+                      isHighAtw
+                        ? 'bg-white text-rose-700'
+                        : nScore >= 35
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : nScore <= -35
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-slate-200 text-slate-700'
+                    }`}>
+                      N {nTag} · S {sTag}
+                    </span>
+                  </button>
+                );
+              })()}
             </div>
 
             <div className="flex items-center gap-3 text-xs">
@@ -2502,11 +2566,15 @@ export default function App() {
               <div
                 onClick={() => setActiveTab('greeks')}
                 className="flex items-center gap-2 text-xs cursor-pointer hover:opacity-90 transition-all select-none"
-                title="Live Portfolio Delta • Click to open Greeks & Hedge terminal"
+                title={
+                  portfolioGreeks.hasImbalanceData
+                    ? `Live Portfolio Delta (All Positions)\nNet Δ: ${portfolioGreeks.unitDelta >= 0 ? '+' : ''}${portfolioGreeks.unitDelta.toFixed(1)}\nCE Δ: ${portfolioGreeks.callUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.callUnitDelta.toFixed(1)} (${portfolioGreeks.ceSharePct.toFixed(1)}%)\nPE Δ: ${portfolioGreeks.putUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.putUnitDelta.toFixed(1)} (${portfolioGreeks.peSharePct.toFixed(1)}%)\nImbalance: ${portfolioGreeks.isOneSided ? `100% ${portfolioGreeks.heavySide} only` : portfolioGreeks.heavySide ? `${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide} heavy` : '0.0% (Balanced)'}\nClick to open Greeks & Hedge terminal`
+                    : 'Live Portfolio Delta (All Positions) • Click to open Greeks & Hedge terminal'
+                }
               >
                 <span className="text-slate-500 font-medium hidden sm:inline">Monitoring:</span>
                 <span
-                  className={`font-mono font-bold px-2.5 py-0.5 rounded-lg border flex items-center gap-1.5 transition-all shadow-xs ${
+                  className={`font-mono font-bold px-2.5 py-0.5 rounded-lg border flex items-center gap-1.5 whitespace-nowrap transition-all shadow-xs ${
                     portfolioGreeks.tier === 'RED'
                       ? 'bg-rose-950/95 text-rose-200 border-rose-500/90 shadow-[0_0_20px_rgba(244,63,94,0.65)] ring-2 ring-rose-500/60 font-black animate-pulse'
                       : portfolioGreeks.tier === 'ORANGE'
@@ -2518,8 +2586,20 @@ export default function App() {
                     {portfolioGreeks.tier === 'RED' ? '🚨' : portfolioGreeks.tier === 'ORANGE' ? '⚠️' : '🎯'}
                   </span>
                   <span>
-                    {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)} Unit Delta
+                    {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
                   </span>
+                  {portfolioGreeks.hasImbalanceData && (
+                    <>
+                      <span className="opacity-40">|</span>
+                      <span>
+                        {portfolioGreeks.isOneSided
+                          ? `100% ${portfolioGreeks.heavySide} only`
+                          : portfolioGreeks.heavySide
+                            ? `Imb: ${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide}`
+                            : 'Imb: 0%'}
+                      </span>
+                    </>
+                  )}
                 </span>
               </div>
             </div>
@@ -2643,6 +2723,14 @@ export default function App() {
               onSquareOffAll={() => handleSquareOffDeltaNeutral('SENSEX')}
               onBookPosition={(mode, value) => handleBookDeltaNeutral('SENSEX', mode, value)}
               onUpdateConfig={(cfg) => handleUpdateDeltaNeutralConfig('SENSEX', cfg)}
+              showToast={showToast}
+            />
+          </div>
+        ) : activeTab === 'bias' ? (
+          <div className="font-scope font-scope-strategy">
+            <MarketBiasView
+              marketBiasData={marketBiasData}
+              apiBase={API_BASE}
               showToast={showToast}
             />
           </div>

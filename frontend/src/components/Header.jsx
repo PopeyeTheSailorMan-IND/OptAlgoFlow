@@ -415,16 +415,16 @@ export default function Header({
           <button
             onClick={onConnectFyers}
             aria-label={fyersConnected ? 'FYERS Live' : 'Connect FYERS'}
-            title={fyersConnected ? 'FYERS Live (Streaming) — Click to re-authorize' : 'Connect FYERS Data Feed'}
-            className={`p-1.5 rounded-lg border transition-all cursor-pointer ${fyersConnected
+            title={fyersConnected ? 'FYERS Live (Streaming) — Click to re-authorize' : 'FYERS NOT CONNECTED — Click to Connect Immediately'}
+            className={`relative p-1.5 rounded-lg border transition-all cursor-pointer ${fyersConnected
               ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-              : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100 hover:text-slate-700'
+              : 'bg-rose-600 text-white border-rose-700 hover:bg-rose-500 shadow-[0_0_12px_rgba(225,29,72,0.5)] animate-pulse'
               }`}
           >
             {fyersConnected ? (
               <Wifi className="w-4 h-4 text-emerald-600" />
             ) : (
-              <WifiOff className="w-4 h-4 text-slate-400" />
+              <WifiOff className="w-4 h-4 text-white" />
             )}
           </button>
 
