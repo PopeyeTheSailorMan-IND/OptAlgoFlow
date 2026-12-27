@@ -2500,8 +2500,17 @@ export default function App() {
                 const sAlign = marketBiasData?.coach?.alignment?.SENSEX?.status;
                 const isHighAtw = nAlign === 'AGAINST_WIND_HIGH' || sAlign === 'AGAINST_WIND_HIGH';
                 const isMildAtw = nAlign === 'AGAINST_WIND_MILD' || sAlign === 'AGAINST_WIND_MILD';
-                const nTag = nScore >= 55 ? '▲BULL' : nScore >= 35 ? '↗UP' : nScore <= -55 ? '▼BEAR' : nScore <= -35 ? '↘DN' : '▬RNG';
-                const sTag = sScore >= 55 ? '▲BULL' : sScore >= 35 ? '↗UP' : sScore <= -55 ? '▼BEAR' : sScore <= -35 ? '↘DN' : '▬RNG';
+                const nMc = marketBiasData?.instruments?.NIFTY?.master_command?.code;
+                const sMc = marketBiasData?.instruments?.SENSEX?.master_command?.code;
+                const _tag = (mc, sc) => {
+                  if (mc === 'GO_BULLISH') return '▲BULL';
+                  if (mc === 'GO_BEARISH') return '▼BEAR';
+                  if (mc === 'WAIT_HEDGE') return '⛔WAIT';
+                  if (mc === 'KEEP_BALANCE') return '⚖BAL';
+                  return sc >= 55 ? '▲BULL' : sc >= 35 ? '↗UP' : sc <= -55 ? '▼BEAR' : sc <= -35 ? '↘DN' : '⚖BAL';
+                };
+                const nTag = _tag(nMc, nScore);
+                const sTag = _tag(sMc, sScore);
                 return (
                   <button
                     onClick={() => setActiveTab('bias')}

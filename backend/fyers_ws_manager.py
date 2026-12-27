@@ -238,12 +238,13 @@ class FyersWebSocketManager:
         if not symbols:
             symbols = {"NSE:NIFTY50-INDEX", "BSE:SENSEX-INDEX"}
         symbols.update(self._collect_position_fyers_symbols())
-        # Add single active near-month NIFTY Futures symbol for Proxy Orderflow / CVD
+        # Add active near-month NIFTY Futures (Orderflow/CVD) + India VIX (2 single symbols)
         try:
             from market_bias_engine import market_bias_engine
             fut_sym = market_bias_engine.get_futures_symbol()
             if fut_sym:
                 symbols.add(fut_sym)
+            symbols.add("NSE:INDIAVIX-INDEX")
         except Exception:
             pass
         invalid_set = self._get_invalid_symbols_today()

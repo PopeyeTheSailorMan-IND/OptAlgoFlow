@@ -88,6 +88,7 @@ class CoachWatchdog:
         self._last_flip_alert_ts: Dict[str, float] = {}
         self._eod_sent_date: Dict[str, str] = {"warn": "", "urgent": ""}
         self._active_episodes: Dict[str, Dict[str, Any]] = {}  # key = f"{inst}|{mode}"
+        self._pending_close_ts: Dict[str, float] = {}  # 20s debounce before closing an episode
         self._closed_episodes: List[Dict[str, Any]] = []
         self._recent_alerts: Deque[Dict[str, Any]] = deque(maxlen=60)
         self._latest_alignment: Dict[str, Any] = {
@@ -313,16 +314,22 @@ class CoachWatchdog:
                 new_alignments[inst] = self._empty_alignment(inst)
                 new_alignments[inst]["verdict_score"] = score
                 new_alignments[inst]["verdict_regime"] = regime
-                # Close active episode if user exited all legs for this instrument
-                if ep_key in self._active_episodes:
-                    ep = self._active_episodes.pop(ep_key)
-                    ep["exit_time"] = now_dt.strftime("%H:%M:%S")
-                    ep["exit_iso"] = now_dt.isoformat()
-                    ep["exit_score"] = score
-                    self._closed_episodes.append(ep)
-                    self._closed_episodes = self._closed_episodes[-500:]
-                    journal_dirty = True
+                # 20s exit debounce prevents XTS micro-flickers from splitting 1 trade into 2 episodes
+                for match_key in [k for k in list(self._active_episodes.keys()) if k.startswith(f"{inst}|")]:
+                    if match_key not in self._pending_close_ts:
+                        self._pending_close_ts[match_key] = now_ts
+                    elif (now_ts - self._pending_close_ts[match_key]) >= 20.0:
+                        self._pending_close_ts.pop(match_key, None)
+                        ep = self._active_episodes.pop(match_key)
+                        ep["exit_time"] = now_dt.strftime("%H:%M:%S")
+                        ep["exit_iso"] = now_dt.isoformat()
+                        ep["exit_score"] = score
+                        self._closed_episodes.append(ep)
+                        self._closed_episodes = self._closed_episodes[-500:]
+                        journal_dirty = True
                 continue
+            else:
+                self._pending_close_ts.pop(ep_key, None)
 
             # Compute Net Delta & Strangle skew across open legs
             net_delta = 0.0
@@ -417,17 +424,24 @@ class CoachWatchdog:
                     if abs(score) >= strong_thr:
                         status = "AGAINST_WIND_HIGH"
                         severity = "HIGH"
-                        message = (
-                            f"🌬️ AGAINST THE WIND ({inst}): Verdict is {regime.replace('_', ' ')} ({score:+.0f}), "
-                            f"yet your net exposure is {pos_dir} (Δ {net_delta:+.2f}, MTM ₹{total_mtm:+,.0f}). "
-                            f"You are fighting the trend — consider SL/hedge instead of hoping!"
-                        )
+                        if total_mtm > 0:
+                            message = (
+                                f"💰 PROTECT PROFIT ({inst}): You're ₹{total_mtm:+,.0f} GREEN while leaning {pos_dir} "
+                                f"(Δ {net_delta:+.2f}) against {regime.replace('_', ' ')} ({score:+.0f}). "
+                                f"Consider trailing your SL or booking partial profit!"
+                            )
+                        else:
+                            message = (
+                                f"🌬️ HIGH RISK LOSS ({inst}): Verdict is {regime.replace('_', ' ')} ({score:+.0f}), "
+                                f"yet your net exposure is {pos_dir} (Δ {net_delta:+.2f}, MTM ₹{total_mtm:+,.0f}). "
+                                f"You are fighting the trend — consider SL/hedge instead of hoping!"
+                            )
                     else:
                         status = "AGAINST_WIND_MILD"
                         severity = "MILD"
                         message = (
                             f"Mild caution ({inst}): Verdict is {regime.replace('_', ' ')} ({score:+.0f}) "
-                            f"while your position is net {pos_dir} (Δ {net_delta:+.2f}). Monitor closely."
+                            f"while your position is net {pos_dir} (Δ {net_delta:+.2f}, MTM ₹{total_mtm:+,.0f}). Monitor closely."
                         )
                 elif aligns:
                     status = "WITH_WIND"
@@ -451,6 +465,7 @@ class CoachWatchdog:
                     "ever_against_wind": status == "AGAINST_WIND_HIGH",
                     "alerts_fired": 0,
                     "peak_adverse_mtm": round(min(total_mtm, 0.0), 2),
+                    "max_profit_mtm": round(max(total_mtm, 0.0), 2),
                     "final_pnl": round(total_mtm, 2),
                     "carried_past_325": False,
                 }
@@ -460,6 +475,8 @@ class CoachWatchdog:
                 ep["final_pnl"] = round(total_mtm, 2)
                 if total_mtm < float(ep.get("peak_adverse_mtm", 0.0)):
                     ep["peak_adverse_mtm"] = round(total_mtm, 2)
+                if total_mtm > float(ep.get("max_profit_mtm", 0.0)):
+                    ep["max_profit_mtm"] = round(total_mtm, 2)
                 if status == "AGAINST_WIND_HIGH":
                     ep["ever_against_wind"] = True
                 if now_dt.time() >= dt_time(15, 25) and total_mtm < 0:
@@ -479,19 +496,28 @@ class CoachWatchdog:
                             f"(Avg ₹{tested_leg['avg_price']:.2f} | P&amp;L ₹{tested_leg['pnl']:+,.0f})"
                         )
                     skew_line = f"\n• <b>Strangle Skew</b>: {skew_ratio:.1f}×" if skew_ratio > 1.2 else ""
+                    is_profit = total_mtm > 0
+                    tg_title = f"💰 PROTECT PROFIT — {inst} ({active_mode})" if is_profit else f"🌬️ AGAINST THE WIND — {inst} ({active_mode})"
+                    tg_action = (
+                        "You are in profit but leaning against a strong move. Consider trailing SL or booking partial profit!"
+                        if is_profit else
+                        "You are fighting a confirmed trend while in loss. Avoid hoping for reversal — consider SL / hedge!"
+                    )
                     self._record_alert(
-                        "AGAINST_THE_WIND", inst, "HIGH",
-                        f"AGAINST THE WIND — {inst} ({active_mode})",
+                        "PROTECT_PROFIT" if is_profit else "AGAINST_THE_WIND",
+                        inst,
+                        "MILD" if is_profit else "HIGH",
+                        f"{'PROTECT PROFIT' if is_profit else 'AGAINST THE WIND'} — {inst} ({active_mode})",
                         message,
-                        {"score": score, "net_delta": round(net_delta, 2), "mtm": round(total_mtm, 2), "skew_ratio": skew_ratio},
+                        {"score": score, "net_delta": round(net_delta, 2), "mtm": round(total_mtm, 2), "skew_ratio": skew_ratio, "is_profit": is_profit},
                     )
                     telegram_queue.append(
-                        f"🌬️ <b>AGAINST THE WIND — {inst} ({active_mode})</b>\n"
+                        f"<b>{tg_title}</b>\n"
                         f"• <b>Verdict</b>: {regime.replace('_', ' ')} ({score:+.0f} / 100)\n"
                         f"• <b>Why</b>: {verdict.get('headline', '')}\n"
                         f"• <b>Your Exposure</b>: Net {pos_dir} (Δ {net_delta:+.2f} | MTM ₹{total_mtm:+,.0f})"
                         f"{tested_line}{skew_line}\n"
-                        f"• <b>Action</b>: You are fighting a confirmed trend. Avoid hoping for reversal — consider SL / hedge!"
+                        f"• <b>Action</b>: {tg_action}"
                     )
 
             new_alignments[inst] = {

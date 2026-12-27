@@ -1547,10 +1547,11 @@ async def shutdown_event():
 # Market Bias Engine & "Against the Wind" Coach Endpoints
 # -------------------------------------------------------------
 def _bind_nifty_futures_hook() -> None:
-    """Attaches O(1) NIFTY Futures tick listener to OptionChainEngine without touching hot path."""
+    """Attaches O(1) NIFTY Futures + India VIX tick listeners to OptionChainEngine without touching hot path."""
     sym = market_bias_engine.get_futures_symbol()
     option_chain_engine._futures_symbol = sym
     option_chain_engine._futures_tick_callback = market_bias_engine.ingest_futures_tick
+    option_chain_engine._vix_tick_callback = market_bias_engine.ingest_vix_tick
 
 
 async def background_market_bias_loop():

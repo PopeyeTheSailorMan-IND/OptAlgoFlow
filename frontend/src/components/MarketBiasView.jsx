@@ -321,66 +321,122 @@ function buildSimpleSignal(verdict, orderflow) {
   const abs = Math.abs(score);
   const strengthWord = abs >= 55 ? 'STRONG' : abs >= 35 ? 'MODERATE' : 'WEAK';
 
-  // Big 3-second headline verdict (no score reading required!)
+  // Big 1-Glance Master Command (uses backend Hysteresis + Fast Spike Override + VIX!)
+  const mc = verdict?.master_command || null;
   let traffic = {
     color: 'slate',
     cardCls: 'bg-slate-100 border-slate-300 text-slate-900',
-    emoji: '⚪',
-    action: 'WAIT — WARMING UP',
-    sub: 'Waiting for complete market signals.',
+    emoji: mc?.emoji || '⚪',
+    action: mc?.label || 'WAIT — INIT',
+    sub: mc?.sub || 'Waiting for complete market signals.',
   };
 
-  if (regime === 'STRONG_BULLISH') {
+  if (mc?.code === 'GO_BULLISH') {
     traffic = {
       color: 'emerald',
-      cardCls: 'bg-emerald-600 border-emerald-700 text-white shadow-md',
-      emoji: '🟢',
-      action: 'UPTREND — SELL PE ONLY',
-      sub: `${upCount}/${total} signals UP · Strength: ${strengthWord}`,
+      cardCls: regime === 'STRONG_BULLISH'
+        ? 'bg-emerald-600 border-emerald-700 text-white shadow-md'
+        : 'bg-emerald-50 border-emerald-400 text-emerald-950',
+      emoji: mc.emoji,
+      action: mc.label,
+      sub: `${mc.sub} · ${upCount}/${total} signals UP (${strengthWord})`,
     };
-  } else if (regime === 'MILD_BULLISH') {
-    traffic = {
-      color: 'emerald',
-      cardCls: 'bg-emerald-50 border-emerald-400 text-emerald-950',
-      emoji: '🟢',
-      action: 'LEANING UP — BE CAREFUL WITH CE',
-      sub: `${upCount}/${total} signals UP · Strength: ${strengthWord}`,
-    };
-  } else if (regime === 'STRONG_BEARISH') {
+  } else if (mc?.code === 'GO_BEARISH') {
     traffic = {
       color: 'rose',
-      cardCls: 'bg-rose-600 border-rose-700 text-white shadow-md',
-      emoji: '🔴',
-      action: 'DOWNTREND — SELL CE ONLY',
-      sub: `${downCount}/${total} signals DOWN · Strength: ${strengthWord}`,
+      cardCls: regime === 'STRONG_BEARISH'
+        ? 'bg-rose-600 border-rose-700 text-white shadow-md'
+        : 'bg-rose-50 border-rose-400 text-rose-950',
+      emoji: mc.emoji,
+      action: mc.label,
+      sub: `${mc.sub} · ${downCount}/${total} signals DOWN (${strengthWord})`,
     };
-  } else if (regime === 'MILD_BEARISH') {
-    traffic = {
-      color: 'rose',
-      cardCls: 'bg-rose-50 border-rose-400 text-rose-950',
-      emoji: '🔴',
-      action: 'LEANING DOWN — BE CAREFUL WITH PE',
-      sub: `${downCount}/${total} signals DOWN · Strength: ${strengthWord}`,
-    };
-  } else if (regime === 'CHOPPY_VOLATILE') {
-    traffic = {
-      color: 'amber',
-      cardCls: 'bg-amber-500 border-amber-600 text-white',
-      emoji: '🟠',
-      action: 'CHOPPY / SPIKE — STAY LIGHT',
-      sub: `Signals conflict (${upCount} UP · ${downCount} DOWN) · Avoid big naked bets`,
-    };
-  } else if (regime === 'RANGE_BOUND') {
+  } else if (mc?.code === 'KEEP_BALANCE') {
     traffic = {
       color: 'sky',
       cardCls: 'bg-sky-50 border-sky-400 text-sky-950',
-      emoji: '🟡',
-      action: 'NO CLEAR TREND — RANGE / WAIT',
-      sub: `${upCount} UP · ${downCount} DOWN · ${total - upCount - downCount} FLAT · Strength: ${strengthWord}`,
+      emoji: mc.emoji,
+      action: mc.label,
+      sub: `${mc.sub} · ${upCount} UP · ${downCount} DOWN · ${total - upCount - downCount} FLAT`,
+    };
+  } else if (mc?.code === 'WAIT_HEDGE') {
+    traffic = {
+      color: 'amber',
+      cardCls: 'bg-amber-500 border-amber-600 text-white shadow-sm',
+      emoji: mc.emoji,
+      action: mc.label,
+      sub: `${mc.sub} (${upCount} UP · ${downCount} DOWN)`,
     };
   }
 
   return { traffic, checks, strangleSafe, strengthWord, upCount, downCount, total };
+}
+
+function KeyLevelsStrip({ levels, spot }) {
+  if (!levels || !spot) return null;
+  const items = [
+    { label: 'PDL', val: levels.pdl, color: 'text-rose-700', dot: 'bg-rose-500' },
+    { label: 'PE Wall', val: levels.pe_wall, color: 'text-emerald-700', dot: 'bg-emerald-600' },
+    { label: 'Max Pain', val: levels.max_pain, color: 'text-indigo-700', dot: 'bg-indigo-500' },
+    { label: 'PDC', val: levels.pdc, color: 'text-slate-600', dot: 'bg-slate-400' },
+    { label: 'CE Wall', val: levels.ce_wall, color: 'text-rose-700', dot: 'bg-rose-600' },
+    { label: 'PDH', val: levels.pdh, color: 'text-emerald-700', dot: 'bg-emerald-500' },
+  ].filter((x) => Number(x.val) > 0);
+
+  if (items.length === 0) return null;
+  const allVals = [...items.map((x) => Number(x.val)), Number(spot)];
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals);
+  const span = Math.max(maxV - minV, spot * 0.004);
+  const toPct = (v) => Math.max(2, Math.min(98, ((Number(v) - minV) / span) * 100));
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-black uppercase tracking-wider text-slate-700">
+          Key Levels Map (PDH / PDL / OI Walls)
+        </span>
+        {levels.exp_low > 0 && levels.exp_high > 0 && (
+          <span className="text-xs font-bold tabular-nums text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+            Exp Range: {fmtNum(levels.exp_low, 0)} – {fmtNum(levels.exp_high, 0)}
+          </span>
+        )}
+      </div>
+
+      {/* Horizontal visual track */}
+      <div className="relative h-6 flex items-center">
+        <div className="absolute left-0 right-0 h-1.5 rounded-full bg-slate-200" />
+        {items.map((it) => (
+          <div
+            key={it.label}
+            title={`${it.label}: ${fmtNum(it.val, 0)}`}
+            className={`absolute top-1/2 -translate-y-1/2 -ml-1.5 w-3 h-3 rounded-full ${it.dot} ring-2 ring-white shadow-xs`}
+            style={{ left: `${toPct(it.val)}%` }}
+          />
+        ))}
+        {/* Spot Marker */}
+        <div
+          title={`SPOT: ${fmtNum(spot, 1)}`}
+          className="absolute top-1/2 -translate-y-1/2 -ml-2 w-4 h-4 rounded-full bg-slate-950 ring-2 ring-amber-400 shadow-md z-10"
+          style={{ left: `${toPct(spot)}%` }}
+        />
+      </div>
+
+      {/* Clean Value Grid */}
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-center">
+        {items.map((it) => {
+          const dist = Number(it.val) - spot;
+          return (
+            <div key={it.label} className="rounded-lg bg-white border border-slate-200 px-1.5 py-1.5">
+              <div className="text-[11px] font-bold text-slate-500">{it.label}</div>
+              <div className={`text-xs font-black tabular-nums ${it.color}`}>{fmtNum(it.val, 0)}</div>
+              <div className="text-[10px] font-semibold tabular-nums text-slate-500">{fmtSigned(dist, 0)}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 function VerdictCard({ verdict, orderflow, alignment, mildThr, strongThr, expandAllSignal, isFocused }) {
@@ -497,11 +553,19 @@ function VerdictCard({ verdict, orderflow, alignment, mildThr, strongThr, expand
         <div className={`rounded-2xl border-2 px-4 py-3.5 space-y-3 ${simple.traffic.cardCls}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5">
-              <div className="text-lg sm:text-xl font-black tracking-tight flex items-center gap-2">
+              <div className="text-lg sm:text-xl font-black tracking-tight flex items-center gap-2 flex-wrap">
                 <span>{simple.traffic.emoji}</span>
                 <span>{simple.traffic.action}</span>
+                {verdict?.fast_reversal && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-black bg-amber-300 text-slate-950 animate-pulse shadow-sm">
+                    ⚡ FAST MOVE
+                  </span>
+                )}
               </div>
-              <div className="text-xs font-bold opacity-90">{simple.traffic.sub}</div>
+              <div className="text-xs font-bold opacity-90">
+                {simple.traffic.sub}
+                {verdict?.fast_reversal && verdict?.fast_reason ? ` · ${verdict.fast_reason}` : ''}
+              </div>
             </div>
             <span className={`px-3 py-1 rounded-full text-xs font-black border shadow-xs ${simple.strangleSafe.cls}`}>
               {simple.strangleSafe.icon} {simple.strangleSafe.text}
@@ -539,6 +603,9 @@ function VerdictCard({ verdict, orderflow, alignment, mildThr, strongThr, expand
 
         {/* Gauge */}
         <ScoreGauge score={score} mildThr={mildThr} strongThr={strongThr} />
+
+        {/* Key Levels Horizontal Map (PDH / PDL / PDC + OI Walls + Max Pain + Expected Range) */}
+        <KeyLevelsStrip levels={verdict?.key_levels} spot={spot} />
 
         {/* Plain-English Headline */}
         <div className={`rounded-xl border px-4 py-3 text-sm font-semibold ${t.softBg} ${t.border} text-slate-900`}>
@@ -828,6 +895,7 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
   const niftyVerdict = instruments.NIFTY || {};
   const sensexVerdict = instruments.SENSEX || {};
   const orderflow = marketBiasData?.orderflow || {};
+  const indiaVix = marketBiasData?.india_vix || {};
   const recentFlips = marketBiasData?.recent_flips || [];
   const coach = marketBiasData?.coach || {};
   const alignment = coach.alignment || {};
@@ -975,6 +1043,20 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 border border-emerald-400/50">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
                   LIVE
+                </span>
+              )}
+              {indiaVix?.available && (
+                <span
+                  title={`India VIX (${indiaVix.state}) — Prev Close: ${indiaVix.prev_close}`}
+                  className={`text-xs font-black tabular-nums px-2.5 py-0.5 rounded-full border ${
+                    indiaVix.state === 'SURGING'
+                      ? 'bg-rose-500/30 text-rose-200 border-rose-400/60 animate-pulse'
+                      : indiaVix.state === 'ELEVATED'
+                        ? 'bg-amber-500/25 text-amber-200 border-amber-400/50'
+                        : 'bg-sky-500/20 text-sky-200 border-sky-400/40'
+                  }`}
+                >
+                  VIX {fmtNum(indiaVix.ltp, 2)} ({fmtSigned(indiaVix.change_pct, 2)}% · {indiaVix.state})
                 </span>
               )}
             </div>
@@ -1204,13 +1286,21 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
           <div className="flex items-center gap-2.5 flex-wrap">
             <Activity className="w-5 h-5 text-indigo-600" />
             <span className="text-sm font-black uppercase tracking-wider text-slate-900">
-              NIFTY Futures Orderflow — {orderflow.symbol || 'Pending'}
+              NIFTY Futures Proxy Orderflow — {orderflow.symbol || 'Pending'}
             </span>
             <span className={`px-2.5 py-0.5 rounded-full text-xs font-black ${
               orderflow.is_live_tick ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-amber-100 text-amber-800 border border-amber-300'
             }`}>
-              {orderflow.is_live_tick ? 'LIVE WS TICKS' : 'EOD / SEEDED'}
+              {orderflow.is_live_tick ? 'LIVE WS EST.' : 'EOD / SEEDED'}
             </span>
+            {orderflow.is_live_tick && (
+              <span
+                title="Percentage of live Futures ticks classified using Ask/Bid quote-rule (remainder used tick-rule fallback)."
+                className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-300 tabular-nums"
+              >
+                Quote-Rule: {Number(orderflow.quote_rule_pct || 0).toFixed(0)}%
+              </span>
+            )}
             {orderflow.divergence && (
               <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-amber-100 text-amber-900 border border-amber-400">
                 ⚡ {orderflow.divergence.replace('_', ' ')}
@@ -1233,28 +1323,28 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
             tone={(orderflow.ltp || 0) >= (orderflow.vwap || 0) ? 'emerald' : 'rose'}
           />
           <MetricTile
-            label="3m CVD"
+            label="Rolling 3m (180s)"
             value={fmtCompactSigned(orderflow.cvd_3m)}
-            sub="Aggressive flow"
+            sub={orderflow.bar_3m_label ? `Bar ${orderflow.bar_3m_label}: ${fmtCompactSigned(orderflow.bar_3m_delta)}` : 'Sliding window'}
             tone={(orderflow.cvd_3m || 0) >= 0 ? 'emerald' : 'rose'}
           />
           <MetricTile
-            label="5m CVD"
+            label="Rolling 5m (300s)"
             value={fmtCompactSigned(orderflow.cvd_5m)}
-            sub="Short-term slope"
+            sub={orderflow.bar_5m_label ? `Bar ${orderflow.bar_5m_label}: ${fmtCompactSigned(orderflow.bar_5m_delta)}` : 'Sliding window'}
             tone={(orderflow.cvd_5m || 0) >= 0 ? 'emerald' : 'rose'}
           />
           <MetricTile
-            label="Session CVD"
+            label="Proxy Session CVD"
             value={fmtCompactSigned(orderflow.session_cvd)}
-            sub={orderflow.is_live_tick ? 'Live tick delta' : 'Bar-seeded est.'}
+            sub={orderflow.is_live_tick ? 'WS est. (≠ TBT)' : 'Bar-seeded est.'}
             tone={(orderflow.session_cvd || 0) >= 0 ? 'emerald' : 'rose'}
           />
           <MetricTile
-            label="FUT–Spot Basis"
-            value={`${fmtSigned(orderflow.basis, 1)} pts`}
-            sub={`3m shift: ${fmtSigned(orderflow.basis_shift_3m, 1)}`}
-            tone={(orderflow.basis_shift_3m || 0) >= 0 ? 'emerald' : 'rose'}
+            label={orderflow.prev_bar_3m_label ? `Closed 3m (${orderflow.prev_bar_3m_label})` : 'FUT–Spot Basis'}
+            value={orderflow.prev_bar_3m_label ? fmtCompactSigned(orderflow.prev_bar_3m_delta) : `${fmtSigned(orderflow.basis, 1)} pts`}
+            sub={`Basis: ${fmtSigned(orderflow.basis, 1)} (${fmtSigned(orderflow.basis_shift_3m, 1)})`}
+            tone={(orderflow.prev_bar_3m_label ? (orderflow.prev_bar_3m_delta || 0) : (orderflow.basis_shift_3m || 0)) >= 0 ? 'emerald' : 'rose'}
           />
           <MetricTile
             label="1m Vol Ratio"

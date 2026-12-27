@@ -155,7 +155,9 @@ class MarketBiasEngine:
         self._fut_prev_dir: int = 0  # +1 buy, -1 sell for tick-rule tie-break
         self._fut_cvd_buckets: Deque[Dict[str, float]] = deque(maxlen=240)  # 1-min buckets {t, delta, vol, oi, close}
         self._fut_basis_history: Deque[Tuple[float, float]] = deque(maxlen=300)  # (ts, basis)
-        self._fut_raw_ticks: Deque[Tuple[float, float, float, float]] = deque(maxlen=1500)  # (ts, ltp, dvol, delta)
+        self._fut_raw_ticks: Deque[Tuple[float, float, float, float]] = deque(maxlen=8000)  # (ts, ltp, dvol, delta)
+        self._fut_quote_hits: int = 0
+        self._fut_tick_hits: int = 0
 
         # Latest computed snapshot (safe to read anytime without locking WS path)
         self._latest_status: Dict[str, Any] = {
@@ -171,9 +173,26 @@ class MarketBiasEngine:
             "recent_flips": [],
         }
 
-        # Regime flip history (for UI log & Telegram)
+        # Regime flip history + Hysteresis / Fast Spike Override tracking
         self._prev_regime_band: Dict[str, str] = {"NIFTY": "NEUTRAL", "SENSEX": "NEUTRAL"}
+        self._stable_regime: Dict[str, str] = {"NIFTY": "INITIALIZING", "SENSEX": "INITIALIZING"}
+        self._score_history: Dict[str, Deque[Tuple[float, float]]] = {
+            "NIFTY": deque(maxlen=60),
+            "SENSEX": deque(maxlen=60),
+        }
+        self._fast_override_until: Dict[str, float] = {"NIFTY": 0.0, "SENSEX": 0.0}
+        self._fast_override_reason: Dict[str, str] = {"NIFTY": "", "SENSEX": ""}
         self._recent_flips: Deque[Dict[str, Any]] = deque(maxlen=40)
+
+        # Previous-day OHLC levels (extracted directly from startup history warmup — 0 extra REST calls!)
+        self._prev_day_levels: Dict[str, Dict[str, float]] = {"NIFTY": {}, "SENSEX": {}}
+
+        # India VIX live state (1 single WS symbol: NSE:INDIAVIX-INDEX)
+        self._vix_ltp: float = 0.0
+        self._vix_change: float = 0.0
+        self._vix_change_pct: float = 0.0
+        self._vix_prev_close: float = 0.0
+        self._vix_last_tick_at: float = 0.0
 
         # Optional proxy weight for SENSEX (0.0 default = pure SENSEX, 0.10 if toggled ON)
         self.sensex_proxy_weight: float = 0.0
@@ -194,6 +213,17 @@ class MarketBiasEngine:
             "session_cvd": 0.0,
             "cvd_3m": 0.0,
             "cvd_5m": 0.0,
+            "bar_3m_label": "",
+            "bar_3m_delta": 0.0,
+            "bar_3m_vol": 0.0,
+            "prev_bar_3m_label": "",
+            "prev_bar_3m_delta": 0.0,
+            "bar_5m_label": "",
+            "bar_5m_delta": 0.0,
+            "bar_5m_vol": 0.0,
+            "prev_bar_5m_label": "",
+            "prev_bar_5m_delta": 0.0,
+            "quote_rule_pct": 0.0,
             "cvd_score": 0.0,
             "vol_ratio_1m": 1.0,
             "institutional_burst": False,
@@ -285,6 +315,8 @@ class MarketBiasEngine:
                 self._fut_cvd_buckets.clear()
                 self._fut_basis_history.clear()
                 self._fut_raw_ticks.clear()
+                self._fut_quote_hits = 0
+                self._fut_tick_hits = 0
                 self._recent_flips.clear()
                 self._prev_regime_band = {"NIFTY": "NEUTRAL", "SENSEX": "NEUTRAL"}
                 self._warmup_done = {"NIFTY": False, "SENSEX": False}
@@ -320,12 +352,23 @@ class MarketBiasEngine:
             return self.nifty_fut_symbol
 
         try:
-            res = fyers_wrapper.fyers.quotes(data={"symbols": ",".join(candidates)})
+            # Piggyback India VIX into the exact same single quotes() call (0 extra REST calls!)
+            quote_syms = list(candidates) + ["NSE:INDIAVIX-INDEX"]
+            res = fyers_wrapper.fyers.quotes(data={"symbols": ",".join(quote_syms)})
             if isinstance(res, dict) and res.get("s") == "ok":
                 valid: List[Tuple[str, float, int, float]] = []
                 for item in res.get("d", []) or []:
                     sym = str(item.get("n") or "")
                     v = item.get("v") or {}
+                    if sym == "NSE:INDIAVIX-INDEX":
+                        vlp = float(v.get("lp") or v.get("ltp") or 0.0)
+                        if vlp > 0:
+                            with self._lock:
+                                self._vix_ltp = vlp
+                                self._vix_change = float(v.get("ch") or 0.0)
+                                self._vix_change_pct = float(v.get("chp") or 0.0)
+                                self._vix_prev_close = float(v.get("prev_close_price") or (vlp - self._vix_change))
+                        continue
                     ltp = float(v.get("lp") or v.get("ltp") or 0.0)
                     vol = int(v.get("volume") or v.get("vol_traded_today") or 0)
                     atp = float(v.get("atp") or v.get("avg_trade_price") or 0.0)
@@ -417,6 +460,20 @@ class MarketBiasEngine:
                     for bar in parsed:
                         dedup[bar["t"]] = bar
                     ordered = sorted(dedup.values(), key=lambda x: x["t"])
+                    # Extract Previous Trading Day High / Low / Close (PDH / PDL / PDC) from already-fetched bars
+                    by_day: Dict[str, List[Dict[str, float]]] = {}
+                    for bar in ordered:
+                        d_str = datetime.fromtimestamp(bar["t"], IST).strftime("%Y-%m-%d")
+                        by_day.setdefault(d_str, []).append(bar)
+                    prior_days = sorted(d for d in by_day.keys() if d < self._session_date)
+                    if prior_days:
+                        prev_bars = by_day[prior_days[-1]]
+                        pdh = round(max(b["h"] for b in prev_bars), 2)
+                        pdl = round(min(b["l"] for b in prev_bars), 2)
+                        pdc = round(prev_bars[-1]["c"], 2)
+                        with self._lock:
+                            self._prev_day_levels[inst] = {"pdh": pdh, "pdl": pdl, "pdc": pdc, "date": prior_days[-1]}
+
                     with self._lock:
                         buf = self._candles_1m[inst]
                         buf.clear()
@@ -478,6 +535,237 @@ class MarketBiasEngine:
         summary["ok"] = any(v.get("ok") for v in summary["instruments"].values())
         return summary
 
+    def ingest_vix_tick(self, tick: Dict[str, Any]) -> None:
+        """HOT-PATH SAFE: Called ONLY for NSE:INDIAVIX-INDEX ticks."""
+        ltp_raw = tick.get("ltp")
+        if ltp_raw is None:
+            return
+        try:
+            ltp = float(ltp_raw)
+        except (TypeError, ValueError):
+            return
+        if ltp <= 0:
+            return
+        with self._lock:
+            self._vix_ltp = ltp
+            self._vix_last_tick_at = time.time()
+            if "ch" in tick and tick["ch"] is not None:
+                try:
+                    self._vix_change = float(tick["ch"])
+                except (TypeError, ValueError):
+                    pass
+            if "chp" in tick and tick["chp"] is not None:
+                try:
+                    self._vix_change_pct = float(tick["chp"])
+                except (TypeError, ValueError):
+                    pass
+            if "prev_close_price" in tick and tick["prev_close_price"]:
+                try:
+                    self._vix_prev_close = float(tick["prev_close_price"])
+                except (TypeError, ValueError):
+                    pass
+
+    def _get_vix_snapshot(self, now_ts: float) -> Dict[str, Any]:
+        with self._lock:
+            ltp = self._vix_ltp
+            ch = self._vix_change
+            chp = self._vix_change_pct
+            pc = self._vix_prev_close
+            ts = self._vix_last_tick_at
+        if ltp <= 0:
+            return {"available": False, "ltp": 0.0, "change": 0.0, "change_pct": 0.0, "prev_close": 0.0, "state": "OFFLINE", "is_live": False}
+        if chp >= 4.0:
+            state = "SURGING"
+        elif chp >= 1.5:
+            state = "ELEVATED"
+        elif chp <= -3.0:
+            state = "CRUSHING"
+        elif chp <= -1.0:
+            state = "COOLING"
+        else:
+            state = "CALM"
+        return {
+            "available": True,
+            "ltp": round(ltp, 2),
+            "change": round(ch, 2),
+            "change_pct": round(chp, 2),
+            "prev_close": round(pc, 2),
+            "state": state,
+            "is_live": ts > 0 and (now_ts - ts) < 120.0,
+        }
+
+    def _compute_key_levels(self, inst: str, spot: float, chain: Dict[int, Any], atm: int) -> Tuple[Dict[str, Any], List[str]]:
+        """Computes PDH/PDL/PDC, Call/Put OI Walls, Max Pain, and Expected Intraday Range from RAM."""
+        with self._lock:
+            pd = dict(self._prev_day_levels.get(inst) or {})
+        pdh = float(pd.get("pdh") or 0.0)
+        pdl = float(pd.get("pdl") or 0.0)
+        pdc = float(pd.get("pdc") or 0.0)
+
+        ce_wall = 0
+        ce_wall_oi = 0
+        pe_wall = 0
+        pe_wall_oi = 0
+        strike_oi_rows: List[Tuple[int, int, int]] = []
+        atm_straddle = 0.0
+
+        for strike, row in (chain or {}).items():
+            coi = int(getattr(row, "ce_oi", 0) or 0)
+            poi = int(getattr(row, "pe_oi", 0) or 0)
+            if coi > ce_wall_oi:
+                ce_wall_oi = coi
+                ce_wall = int(strike)
+            if poi > pe_wall_oi:
+                pe_wall_oi = poi
+                pe_wall = int(strike)
+            if coi > 0 or poi > 0:
+                strike_oi_rows.append((int(strike), coi, poi))
+            if int(strike) == atm:
+                atm_straddle = float(getattr(row, "straddle_ltp", 0.0) or 0.0)
+
+        # Max Pain (fast O(K^2) over ~21-41 cached strikes < 0.05ms)
+        max_pain = 0
+        if len(strike_oi_rows) >= 3:
+            best_pain = None
+            for test_s, _, _ in strike_oi_rows:
+                pain = 0
+                for k, coi, poi in strike_oi_rows:
+                    if test_s > k:
+                        pain += (test_s - k) * coi
+                    elif test_s < k:
+                        pain += (k - test_s) * poi
+                if best_pain is None or pain < best_pain:
+                    best_pain = pain
+                    max_pain = test_s
+
+        exp_half = round(atm_straddle * 0.85, 1) if atm_straddle > 0 else 0.0
+        exp_high = round(spot + exp_half, 1) if (spot > 0 and exp_half > 0) else 0.0
+        exp_low = round(spot - exp_half, 1) if (spot > 0 and exp_half > 0) else 0.0
+
+        # Proximity warnings (within 0.18% of spot: ~45 pts NIFTY / ~150 pts SENSEX)
+        proximity_alerts: List[str] = []
+        if spot > 0:
+            near_thr = spot * 0.0018
+            if pdh > 0 and abs(pdh - spot) <= near_thr:
+                proximity_alerts.append(f"Spot right at PDH resistance ({pdh:.0f}) — breakout or rejection zone.")
+            if pdl > 0 and abs(spot - pdl) <= near_thr:
+                proximity_alerts.append(f"Spot right at PDL support ({pdl:.0f}) — bounce or breakdown zone.")
+            if ce_wall > 0 and ce_wall >= spot and (ce_wall - spot) <= near_thr:
+                proximity_alerts.append(f"Heavy Call OI Wall overhead at {ce_wall} ({ce_wall - spot:.0f} pts away).")
+            if pe_wall > 0 and pe_wall <= spot and (spot - pe_wall) <= near_thr:
+                proximity_alerts.append(f"Heavy Put OI Wall below at {pe_wall} ({spot - pe_wall:.0f} pts away).")
+
+        levels = {
+            "pdh": pdh,
+            "pdl": pdl,
+            "pdc": pdc,
+            "ce_wall": ce_wall,
+            "ce_wall_oi": ce_wall_oi,
+            "pe_wall": pe_wall,
+            "pe_wall_oi": pe_wall_oi,
+            "max_pain": max_pain,
+            "exp_high": exp_high,
+            "exp_low": exp_low,
+            "exp_half": exp_half,
+        }
+        return levels, proximity_alerts
+
+    @staticmethod
+    def _compute_master_command(
+        regime: str, score: float, vix_state: str, str_state: str, conflicts_count: int
+    ) -> Dict[str, str]:
+        """1-glance unmistakable trading directive (zero mental math!)."""
+        if regime == "STRONG_BULLISH":
+            return {"code": "GO_BULLISH", "emoji": "🟢", "label": "GO BULLISH", "sub": "Favor short PE / bullish spreads · Avoid naked CE"}
+        if regime == "STRONG_BEARISH":
+            return {"code": "GO_BEARISH", "emoji": "🔴", "label": "GO BEARISH", "sub": "Favor short CE / bearish spreads · Avoid naked PE"}
+        if regime == "MILD_BULLISH":
+            if vix_state == "SURGING":
+                return {"code": "WAIT_HEDGE", "emoji": "⛔", "label": "WAIT / HEDGE", "sub": "Mild UP, but India VIX surging — keep defined risk"}
+            return {"code": "GO_BULLISH", "emoji": "🟢", "label": "LEAN BULLISH", "sub": "Mild uptrend — prefer PE side, careful with CE"}
+        if regime == "MILD_BEARISH":
+            if vix_state == "SURGING":
+                return {"code": "WAIT_HEDGE", "emoji": "⛔", "label": "WAIT / HEDGE", "sub": "Mild DOWN, but India VIX surging — keep defined risk"}
+            return {"code": "GO_BEARISH", "emoji": "🔴", "label": "LEAN BEARISH", "sub": "Mild downtrend — prefer CE side, careful with PE"}
+        if regime == "CHOPPY_VOLATILE" or vix_state == "SURGING" or str_state == "EXPANDING" or conflicts_count >= 2:
+            return {"code": "WAIT_HEDGE", "emoji": "⛔", "label": "WAIT / HEDGE", "sub": "Volatility/conflicts elevated — do NOT force naked strangle"}
+        if regime == "RANGE_BOUND":
+            return {"code": "KEEP_BALANCE", "emoji": "⚖️", "label": "KEEP BALANCE", "sub": "Quiet range — Strangle / Straddle OK (stay Δ-neutral)"}
+        return {"code": "WAIT_HEDGE", "emoji": "⚪", "label": "WAIT — INIT", "sub": "Waiting for complete live signals"}
+
+    def _apply_smart_hysteresis(
+        self,
+        inst: str,
+        score: float,
+        ema_ok: bool,
+        oi_ok: bool,
+        str_state: str,
+        conflicts_len: int,
+        inst_burst: bool,
+        now_ts: float,
+    ) -> Tuple[str, bool, str]:
+        """
+        Schmitt-Trigger Hysteresis + Instant Fast Spike Override:
+          - Kills 54.8 <-> 55.3 flickering (enter STRONG at ±55, stay until cooled inside ±45)
+          - Bypasses hysteresis INSTANTLY (0s delay!) if |Δscore| >= 20 in 15s OR 1m Vol Burst >= 2×
+        """
+        if not ema_ok and not oi_ok:
+            self._stable_regime[inst] = "INITIALIZING"
+            return "INITIALIZING", False, ""
+
+        hist = self._score_history[inst]
+        hist.append((now_ts, score))
+        score_15s_ago = score
+        for ts_h, sc_h in hist:
+            if (now_ts - ts_h) >= 12.0:
+                score_15s_ago = sc_h
+        delta_15s = score - score_15s_ago
+
+        fast_reason = ""
+        if abs(delta_15s) >= 20.0:
+            fast_reason = f"Fast move ({delta_15s:+.0f} pts in ~15s)"
+        elif inst_burst and abs(score) >= 35.0:
+            fast_reason = "Volume burst (≥2× avg)"
+
+        if fast_reason:
+            self._fast_override_until[inst] = now_ts + 25.0
+            self._fast_override_reason[inst] = fast_reason
+        is_fast_active = now_ts <= self._fast_override_until[inst]
+        active_reason = self._fast_override_reason[inst] if is_fast_active else ""
+
+        prev = self._stable_regime.get(inst, "INITIALIZING")
+
+        # Raw classification (used directly on FAST OVERRIDE or first init)
+        def _raw_classify(s: float) -> str:
+            if s >= 55: return "STRONG_BULLISH"
+            if s >= 35: return "MILD_BULLISH"
+            if s <= -55: return "STRONG_BEARISH"
+            if s <= -35: return "MILD_BEARISH"
+            if str_state == "EXPANDING" or conflicts_len >= 2: return "CHOPPY_VOLATILE"
+            return "RANGE_BOUND"
+
+        if fast_reason or prev == "INITIALIZING":
+            nxt = _raw_classify(score)
+        else:
+            # Hysteresis bands: stay in STRONG until cooled past ±45; stay in MILD until cooled past ±25
+            if prev == "STRONG_BULLISH":
+                nxt = "STRONG_BULLISH" if score >= 45 else _raw_classify(score)
+            elif prev == "STRONG_BEARISH":
+                nxt = "STRONG_BEARISH" if score <= -45 else _raw_classify(score)
+            elif prev == "MILD_BULLISH":
+                if score >= 55: nxt = "STRONG_BULLISH"
+                elif score >= 25: nxt = "MILD_BULLISH"
+                else: nxt = _raw_classify(score)
+            elif prev == "MILD_BEARISH":
+                if score <= -55: nxt = "STRONG_BEARISH"
+                elif score <= -25: nxt = "MILD_BEARISH"
+                else: nxt = _raw_classify(score)
+            else:
+                nxt = _raw_classify(score)
+
+        self._stable_regime[inst] = nxt
+        return nxt, is_fast_active, active_reason
+
     def ingest_futures_tick(self, tick: Dict[str, Any]) -> None:
         """
         HOT-PATH SAFE: Called ONLY for NIFTY Futures ticks from OptionChainEngine.apply_symbol_tick().
@@ -533,13 +821,18 @@ class MarketBiasEngine:
                     dvol = vol - prev_vol
                 self._fut_last_vol = vol
 
-            # Quote-rule first (ask/bid), tick-rule fallback
+            # Quote-rule first (using latest known ask/bid from current or immediately preceding WS frame)
+            eff_bid = bid if bid > 0 else self._fut_last_bid
+            eff_ask = ask if ask > 0 else self._fut_last_ask
             direction = 0
-            if ask > 0 and bid > 0 and ask >= bid:
-                if ltp >= ask:
+            used_quote = False
+            if eff_ask > 0 and eff_bid > 0 and eff_ask >= eff_bid:
+                if ltp >= eff_ask:
                     direction = 1
-                elif ltp <= bid:
+                    used_quote = True
+                elif ltp <= eff_bid:
                     direction = -1
+                    used_quote = True
             if direction == 0 and prev_ltp > 0:
                 if ltp > prev_ltp:
                     direction = 1
@@ -550,6 +843,11 @@ class MarketBiasEngine:
 
             if direction != 0:
                 self._fut_prev_dir = direction
+                if dvol > 0:
+                    if used_quote:
+                        self._fut_quote_hits += 1
+                    else:
+                        self._fut_tick_hits += 1
 
             delta = float(dvol * direction) if dvol > 0 else 0.0
             if delta != 0.0:
@@ -972,7 +1270,10 @@ class MarketBiasEngine:
             last_ts = self._fut_last_tick_at
             sess_cvd = self._fut_session_cvd
             buckets = list(self._fut_cvd_buckets)
+            raw_ticks = list(self._fut_raw_ticks)
             basis_hist = list(self._fut_basis_history)
+            q_hits = self._fut_quote_hits
+            t_hits = self._fut_tick_hits
             sym = self.get_futures_symbol()
 
         tick_age = (now_ts - last_ts) if last_ts > 0 else None
@@ -996,14 +1297,57 @@ class MarketBiasEngine:
             snap["seconds_since_tick"] = round(tick_age, 1) if tick_age is not None else None
             return snap, conflicts
 
-        recent_3 = buckets[-3:]
-        recent_5 = buckets[-5:]
-        recent_15 = buckets[-15:]
+        # True sliding 180s / 300s windows from raw WS ticks (no :01 minute-boundary drop!)
+        cutoff_3m = now_ts - 180.0
+        cutoff_5m = now_ts - 300.0
+        ticks_5m = [tk for tk in raw_ticks if tk[0] >= cutoff_5m]
+        ticks_3m = [tk for tk in ticks_5m if tk[0] >= cutoff_3m]
 
-        cvd_3m = sum(b["delta"] for b in recent_3)
-        cvd_5m = sum(b["delta"] for b in recent_5)
-        vol_3m = sum(b["vol"] for b in recent_3)
-        vol_5m = sum(b["vol"] for b in recent_5)
+        if ticks_3m:
+            cvd_3m = sum(tk[3] for tk in ticks_3m)
+            vol_3m = sum(tk[2] for tk in ticks_3m)
+        else:
+            recent_3 = buckets[-3:]
+            cvd_3m = sum(b["delta"] for b in recent_3)
+            vol_3m = sum(b["vol"] for b in recent_3)
+
+        if ticks_5m:
+            cvd_5m = sum(tk[3] for tk in ticks_5m)
+            vol_5m = sum(tk[2] for tk in ticks_5m)
+        else:
+            recent_5 = buckets[-5:]
+            cvd_5m = sum(b["delta"] for b in recent_5)
+            vol_5m = sum(b["vol"] for b in recent_5)
+
+        # Fixed exchange clock-aligned 3m & 5m bars (09:15-09:18, 09:18-09:21... matching Dhan DEXT T3!)
+        def _fixed_bar_stats(period_min: int):
+            p_sec = period_min * 60
+            grouped: Dict[int, List[float]] = {}
+            for b in buckets:
+                bt = int(b["t"] // p_sec) * p_sec
+                if bt not in grouped:
+                    grouped[bt] = [0.0, 0.0]
+                grouped[bt][0] += b["delta"]
+                grouped[bt][1] += b["vol"]
+            keys = sorted(grouped.keys())
+            if not keys:
+                return "", 0.0, 0.0, "", 0.0
+            def _lbl(ts_val: int) -> str:
+                d0 = datetime.fromtimestamp(ts_val, IST)
+                d1 = datetime.fromtimestamp(ts_val + p_sec, IST)
+                return f"{d0.strftime('%H:%M')}–{d1.strftime('%H:%M')}"
+            cur_k = keys[-1]
+            cur_d, cur_v = grouped[cur_k]
+            prev_l, prev_d = ("", 0.0)
+            if len(keys) >= 2:
+                pk = keys[-2]
+                prev_l, prev_d = _lbl(pk), grouped[pk][0]
+            return _lbl(cur_k), round(cur_d, 0), round(cur_v, 0), prev_l, round(prev_d, 0)
+
+        b3_lbl, b3_d, b3_v, pb3_lbl, pb3_d = _fixed_bar_stats(3)
+        b5_lbl, b5_d, b5_v, pb5_lbl, pb5_d = _fixed_bar_stats(5)
+        total_cls = q_hits + t_hits
+        quote_rule_pct = round((q_hits / total_cls) * 100.0, 1) if total_cls > 0 else 0.0
         # Use completed/non-zero volume buckets so a brand-new empty minute never crushes vol_ratio to 0.0
         non_empty = [b for b in buckets if b["vol"] > 0]
         vol_window = non_empty[-15:] if non_empty else buckets[-15:]
@@ -1051,6 +1395,17 @@ class MarketBiasEngine:
             "session_cvd": round(sess_cvd, 0),
             "cvd_3m": round(cvd_3m, 0),
             "cvd_5m": round(cvd_5m, 0),
+            "bar_3m_label": b3_lbl,
+            "bar_3m_delta": b3_d,
+            "bar_3m_vol": b3_v,
+            "prev_bar_3m_label": pb3_lbl,
+            "prev_bar_3m_delta": pb3_d,
+            "bar_5m_label": b5_lbl,
+            "bar_5m_delta": b5_d,
+            "bar_5m_vol": b5_v,
+            "prev_bar_5m_label": pb5_lbl,
+            "prev_bar_5m_delta": pb5_d,
+            "quote_rule_pct": quote_rule_pct,
             "cvd_score": round(cvd_score, 1),
             "vol_ratio_1m": round(vol_ratio_1m, 2),
             "institutional_burst": institutional_burst,
@@ -1082,9 +1437,10 @@ class MarketBiasEngine:
         for inst in ("NIFTY", "SENSEX"):
             self._update_spot_candle_from_cache(inst, float(spots.get(inst) or 0.0), now_ts)
 
-        # Compute shared NIFTY Futures Orderflow snapshot once
+        # Compute shared NIFTY Futures Orderflow & India VIX snapshots once
         nifty_spot = float(spots.get("NIFTY") or 0.0)
         orderflow_snap, of_conflicts = self._compute_orderflow_snapshot(nifty_spot, now_ts)
+        vix_snap = self._get_vix_snapshot(now_ts)
 
         verdicts: Dict[str, Any] = {}
         new_flips: List[Dict[str, Any]] = []
@@ -1099,6 +1455,7 @@ class MarketBiasEngine:
             anc_score, anc_ok, anc_det = self._score_anchor_pillar(inst, spot, metrics.get(inst, {}))
             oi_score, oi_ok, oi_det, oi_conflicts = self._score_oi_pcr_pillar(inst, spot, chain, atm, step, now_ts)
             str_score, str_ok, str_det = self._score_straddle_pillar(chain, atm)
+            key_levels, level_conflicts = self._compute_key_levels(inst, spot, chain, atm)
 
             # Configure pillar base weights (excluding straddle modifier which scales conviction)
             if inst == "NIFTY":
@@ -1145,8 +1502,11 @@ class MarketBiasEngine:
 
             final_score = round(_clamp(raw_score), 1)
 
-            # Conflicts list
+            # Conflicts list (including PDH/PDL/OI Wall proximity warnings & India VIX surge)
             conflicts: List[str] = []
+            conflicts.extend(level_conflicts)
+            if vix_snap.get("state") == "SURGING":
+                conflicts.append(f"India VIX surging {vix_snap['change_pct']:+.2f}% ({vix_snap['ltp']:.2f}) — volatility hazard.")
             conflicts.extend(ema_conflicts)
             conflicts.extend(oi_conflicts)
             if inst == "NIFTY":
@@ -1158,30 +1518,36 @@ class MarketBiasEngine:
                 else:
                     conflicts.append(f"Price/EMA bearish ({ema_score:+.0f}), but Option OI positioning is bullish ({oi_score:+.0f}).")
 
-            # Classify regime
-            if not ema_ok and not oi_ok:
-                regime, label, bias_dir, strength = "INITIALIZING", "Initializing", "NEUTRAL", "LOW"
-            elif final_score >= 55:
-                regime, label, bias_dir, strength = "STRONG_BULLISH", "Strong Bullish", "BULLISH", "STRONG"
-            elif final_score >= 35:
-                regime, label, bias_dir, strength = "MILD_BULLISH", "Mild Bullish", "BULLISH", "MILD"
-            elif final_score <= -55:
-                regime, label, bias_dir, strength = "STRONG_BEARISH", "Strong Bearish", "BEARISH", "STRONG"
-            elif final_score <= -35:
-                regime, label, bias_dir, strength = "MILD_BEARISH", "Mild Bearish", "BEARISH", "MILD"
-            else:
-                if str_state == "EXPANDING" or len(conflicts) >= 2:
-                    regime, label, bias_dir, strength = "CHOPPY_VOLATILE", "Choppy / Expanding", "NEUTRAL", "LOW"
-                else:
-                    regime, label, bias_dir, strength = "RANGE_BOUND", "Range-Bound", "NEUTRAL", "LOW"
+            # Classify regime with Smart Hysteresis + Instant Fast Spike Override
+            regime, is_fast_move, fast_reason = self._apply_smart_hysteresis(
+                inst=inst,
+                score=final_score,
+                ema_ok=ema_ok,
+                oi_ok=oi_ok,
+                str_state=str_state,
+                conflicts_len=len(conflicts),
+                inst_burst=bool(orderflow_snap.get("institutional_burst")),
+                now_ts=now_ts,
+            )
+            regime_labels = {
+                "INITIALIZING": ("Initializing", "NEUTRAL", "LOW"),
+                "STRONG_BULLISH": ("Strong Bullish", "BULLISH", "STRONG"),
+                "MILD_BULLISH": ("Mild Bullish", "BULLISH", "MILD"),
+                "STRONG_BEARISH": ("Strong Bearish", "BEARISH", "STRONG"),
+                "MILD_BEARISH": ("Mild Bearish", "BEARISH", "MILD"),
+                "CHOPPY_VOLATILE": ("Choppy / Expanding", "NEUTRAL", "LOW"),
+                "RANGE_BOUND": ("Range-Bound", "NEUTRAL", "LOW"),
+            }
+            label, bias_dir, strength = regime_labels.get(regime, ("Initializing", "NEUTRAL", "LOW"))
+            master_cmd = self._compute_master_command(regime, final_score, vix_snap.get("state", "CALM"), str_state, len(conflicts))
 
             headline = self._build_headline(
                 inst, regime, final_score, spot, emas_payload, anc_det, oi_det, str_det,
                 orderflow_snap if inst == "NIFTY" else None, conflicts,
             )
 
-            # Detect major regime band flips (±55 transitions)
-            band = "STRONG_BULL" if final_score >= 55 else ("STRONG_BEAR" if final_score <= -55 else "NEUTRAL")
+            # Detect major stabilized regime flips (eliminates 54.8 <-> 55.3 spam flips!)
+            band = "STRONG_BULL" if regime == "STRONG_BULLISH" else ("STRONG_BEAR" if regime == "STRONG_BEARISH" else "NEUTRAL")
             prev_band = self._prev_regime_band[inst]
             if band != prev_band and band != "NEUTRAL":
                 flip_event = {
@@ -1192,6 +1558,7 @@ class MarketBiasEngine:
                     "to_band": band,
                     "score": final_score,
                     "regime": regime,
+                    "fast_move": is_fast_move,
                     "headline": headline,
                 }
                 self._recent_flips.appendleft(flip_event)
@@ -1206,8 +1573,12 @@ class MarketBiasEngine:
                 "regime_label": label,
                 "bias_direction": bias_dir,
                 "strength": strength,
+                "master_command": master_cmd,
+                "fast_reversal": is_fast_move,
+                "fast_reason": fast_reason,
+                "key_levels": key_levels,
                 "headline": headline,
-                "conflicts": conflicts[:4],
+                "conflicts": conflicts[:5],
                 "pillars": {
                     "ema": {"score": ema_score, "weight": round(base_weights["ema"] * 100, 1), "available": ema_ok, "details": ema_det},
                     "anchor": {"score": anc_score, "weight": round(base_weights["anchor"] * 100, 1), "available": anc_ok, "details": anc_det},
@@ -1233,6 +1604,7 @@ class MarketBiasEngine:
             "sensex_proxy_weight": self.sensex_proxy_weight,
             "instruments": verdicts,
             "orderflow": orderflow_snap,
+            "india_vix": vix_snap,
             "recent_flips": list(self._recent_flips)[:15],
             "_new_flips": new_flips,
         }

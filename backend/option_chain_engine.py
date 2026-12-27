@@ -72,9 +72,10 @@ class OptionChainEngine:
             "NSE:NIFTY50-INDEX": "NIFTY",
             "BSE:SENSEX-INDEX": "SENSEX"
         }
-        # Optional O(1) hook for MarketBiasEngine (receives NIFTY Futures ticks ONLY)
+        # Optional O(1) hook for MarketBiasEngine (receives NIFTY Futures + INDIAVIX ticks ONLY)
         self._futures_symbol: str = ""
         self._futures_tick_callback = None
+        self._vix_tick_callback = None
 
         # Disk Persistence: Save market data snapshot every 5 min & load on project opening / hard refresh
         self.data_dir = BASE_DIR / "data"
@@ -1076,11 +1077,16 @@ class OptionChainEngine:
             return False
 
         now = time.time()
-        # O(1) passive hook for NIFTY Futures Orderflow (runs outside _sync_lock)
+        # O(1) passive hook for NIFTY Futures Orderflow & India VIX (runs outside _sync_lock)
         fut_cb = self._futures_tick_callback
         if fut_cb is not None and symbol == self._futures_symbol:
             try:
                 fut_cb(tick)
+            except Exception:
+                pass
+        elif self._vix_tick_callback is not None and symbol == "NSE:INDIAVIX-INDEX":
+            try:
+                self._vix_tick_callback(tick)
             except Exception:
                 pass
         updated = False
