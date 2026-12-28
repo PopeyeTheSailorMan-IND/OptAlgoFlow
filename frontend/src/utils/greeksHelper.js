@@ -342,10 +342,58 @@ export function playRetroTargetJingle(variant = 'TARGET') {
     }
 
     const now = ctx.currentTime + 0.02;
+    const isDayLow = variant === 'DAY_LOW' || variant === 'STRADDLE_DAY_LOW';
+    const isRiseFromLow = variant === 'RISE_FROM_LOW' || variant === 'STRADDLE_RISE_FROM_LOW';
     const isGrand =
       variant === 'GLOBAL_TARGET' ||
       variant === 'DELTA_NEUTRAL_TARGET' ||
       variant === 'GRAND';
+
+    if (isRiseFromLow) {
+      // Crisp ascending lookout alert chime (~0.45s, fits 2s auto-dismiss)
+      const pings = [
+        { f: 440.0, t: 0.0, d: 0.11, type: 'triangle', vol: 0.14 },   // A4
+        { f: 587.33, t: 0.09, d: 0.11, type: 'square', vol: 0.08 },   // D5
+        { f: 880.0, t: 0.19, d: 0.24, type: 'square', vol: 0.10 }     // A5 sharp alert ping
+      ];
+      pings.forEach(({ f, t, d, type, vol }) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(f, now + t);
+        gain.gain.setValueAtTime(0.001, now + t);
+        gain.gain.linearRampToValueAtTime(vol, now + t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + t + d);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + t);
+        osc.stop(now + t + d + 0.02);
+      });
+      return;
+    }
+
+    if (isDayLow) {
+      // Crisp nautical sonar / lookout double-ping (~0.45s, fits 2s auto-dismiss)
+      const pings = [
+        { f: 392.0, t: 0.0, d: 0.14, type: 'triangle', vol: 0.16 },   // G4 low horn
+        { f: 523.25, t: 0.11, d: 0.14, type: 'square', vol: 0.09 },   // C5 step
+        { f: 783.99, t: 0.22, d: 0.24, type: 'sine', vol: 0.14 }      // G5 sonar ping
+      ];
+      pings.forEach(({ f, t, d, type, vol }) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(f, now + t);
+        gain.gain.setValueAtTime(0.001, now + t);
+        gain.gain.linearRampToValueAtTime(vol, now + t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + t + d);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + t);
+        osc.stop(now + t + d + 0.02);
+      });
+      return;
+    }
 
     // Classic upbeat 8-bit hornpipe/power-up arpeggio notes (Hz)
     const melody = isGrand

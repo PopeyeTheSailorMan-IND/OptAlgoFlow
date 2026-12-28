@@ -44,6 +44,7 @@ class ExecutionEngine:
         self.live_straddle_rules_file = self.data_dir / "live_straddle_targets_sl.json"
         self.live_strangle_rules_file = self.data_dir / "live_strangle_targets_sl.json"
         self.global_targets_file = self.data_dir / "global_targets_sl.json"
+        self.global_atm_price_file = self.data_dir / "global_atm_price_rule.json"
         # Last known LIVE XTS positions snapshot (for viewing when broker server is off)
         self.live_positions_snapshot_file = self.data_dir / "live_positions_snapshot.json"
         self._live_snapshot_cache: Optional[Dict[str, Any]] = None
@@ -57,6 +58,10 @@ class ExecutionEngine:
         self.global_targets_sl: Dict[str, Dict[str, Any]] = {
             "live": {"target_mtm": None, "sl_mtm": None, "target_pct": 100, "sl_pct": 100},
             "paper": {"target_mtm": None, "sl_mtm": None, "target_pct": 100, "sl_pct": 100},
+        }
+        self.global_atm_price_rules: Dict[str, Dict[str, Any]] = {
+            "live": {"enabled": False, "instrument": "NIFTY", "direction": "BELOW", "trigger_price": None, "pct": 100, "scope": "ALL"},
+            "paper": {"enabled": False, "instrument": "NIFTY", "direction": "BELOW", "trigger_price": None, "pct": 100, "scope": "ALL"},
         }
         self.global_target_mtm: Optional[float] = None
         self.global_sl_mtm: Optional[float] = None
@@ -72,6 +77,7 @@ class ExecutionEngine:
         self._load_persisted_live_straddle_rules()
         self._load_persisted_live_strangle_rules()
         self._load_persisted_global_targets_sl()
+        self._load_persisted_global_atm_price_rules()
 
     def record_ui_order_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         """Records a UI notification event (e.g. SL/Target execution) for /ws/stream delivery."""
@@ -229,6 +235,63 @@ class ExecutionEngine:
             tmp.replace(self.global_targets_file)
         except Exception as e:
             print(f"[ExecutionEngine] Error saving global Target/SL state: {e}")
+
+    def _normalize_atm_rule(self, raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        src = raw if isinstance(raw, dict) else {}
+        inst = str(src.get("instrument") or "NIFTY").upper()
+        if inst not in ("NIFTY", "SENSEX"):
+            inst = "NIFTY"
+        direction = str(src.get("direction") or "BELOW").upper()
+        if direction not in ("BELOW", "ABOVE"):
+            direction = "BELOW"
+        scope = str(src.get("scope") or "ALL").upper()
+        if scope not in ("ALL", "INDEX"):
+            scope = "ALL"
+        try:
+            pct = max(1, min(100, int(src.get("pct") or 100)))
+        except (TypeError, ValueError):
+            pct = 100
+        raw_price = src.get("trigger_price")
+        trigger_price: Optional[float] = None
+        if raw_price is not None and raw_price != "":
+            try:
+                val = float(raw_price)
+                if val > 0:
+                    trigger_price = round(val, 2)
+            except (TypeError, ValueError):
+                trigger_price = None
+        enabled = bool(src.get("enabled")) and trigger_price is not None
+        return {
+            "enabled": enabled,
+            "instrument": inst,
+            "direction": direction,
+            "trigger_price": trigger_price if enabled else None,
+            "pct": pct,
+            "scope": scope,
+        }
+
+    def _load_persisted_global_atm_price_rules(self):
+        """Loads Global Lowest-ATM Straddle Price auto-book rule separately for live and paper."""
+        try:
+            if self.global_atm_price_file.exists():
+                with open(self.global_atm_price_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for mode in ("live", "paper"):
+                    if isinstance(data.get(mode), dict):
+                        self.global_atm_price_rules[mode] = self._normalize_atm_rule(data[mode])
+        except Exception as e:
+            print(f"[ExecutionEngine] Error loading global ATM Price rule state: {e}")
+
+    def _save_persisted_global_atm_price_rules(self):
+        """Atomically saves Global Lowest-ATM Straddle Price auto-book rules to disk."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.global_atm_price_file.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.global_atm_price_rules, f, indent=2)
+            tmp.replace(self.global_atm_price_file)
+        except Exception as e:
+            print(f"[ExecutionEngine] Error saving global ATM Price rule state: {e}")
 
     def _load_persisted_paper_state(self):
         """Loads paper positions, initial capital, and realized PnL from disk for seamless persistence."""
@@ -1734,6 +1797,56 @@ class ExecutionEngine:
             "message": "Global Total MTM Target and Stop Loss configured."
         }
 
+    def get_global_atm_price_rule(self, is_paper: bool = False) -> Dict[str, Any]:
+        """Returns global Lowest-ATM Straddle Price auto-book rule for the requested mode."""
+        mode = "paper" if is_paper else "live"
+        return dict(self.global_atm_price_rules[mode])
+
+    def set_global_atm_price_rule(
+        self,
+        enabled: bool,
+        instrument: str = "NIFTY",
+        direction: str = "BELOW",
+        trigger_price: Optional[float] = None,
+        pct: Optional[int] = 100,
+        scope: str = "ALL",
+        is_paper: bool = False,
+    ) -> Dict[str, Any]:
+        """Sets or clears the one-shot Lowest-ATM Straddle Price auto-book rule."""
+        mode = "paper" if is_paper else "live"
+        rule = self._normalize_atm_rule({
+            "enabled": enabled,
+            "instrument": instrument,
+            "direction": direction,
+            "trigger_price": trigger_price,
+            "pct": pct,
+            "scope": scope,
+        })
+        self.global_atm_price_rules[mode] = rule
+        self._save_persisted_global_atm_price_rules()
+        if rule["enabled"]:
+            op = "<=" if rule["direction"] == "BELOW" else ">="
+            scope_lbl = f"{rule['instrument']} only" if rule["scope"] == "INDEX" else "ALL positions"
+            print(f"[ExecutionEngine] [{mode.upper()}] Global ATM Price Rule SET: {rule['instrument']} ATM {op} ₹{rule['trigger_price']:.2f} → Book {rule['pct']}% ({scope_lbl})")
+        else:
+            print(f"[ExecutionEngine] [{mode.upper()}] Global ATM Price Rule CLEARED.")
+        return {
+            "success": True,
+            "is_paper": is_paper,
+            **rule,
+            "message": "Global ATM Price auto-book rule updated.",
+        }
+
+    def clear_global_atm_price_rule(self, is_paper: bool = False) -> Dict[str, Any]:
+        """Disables the ATM Price rule after firing while preserving last-used preferences."""
+        mode = "paper" if is_paper else "live"
+        cur = dict(self.global_atm_price_rules[mode])
+        cur["enabled"] = False
+        cur["trigger_price"] = None
+        self.global_atm_price_rules[mode] = cur
+        self._save_persisted_global_atm_price_rules()
+        return cur
+
     async def _ensure_live_positions_and_ltps(self) -> None:
         """Refreshes XTS positions and missing out-of-range OTM option LTPs before executing live exits."""
         if self.xts_client:
@@ -1864,25 +1977,32 @@ class ExecutionEngine:
             "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results],
         }
 
-    async def square_off_all(self, is_paper: bool = True, pct: int = 100) -> Dict:
+    async def square_off_all(self, is_paper: bool = True, pct: int = 100, instrument: Optional[str] = None) -> Dict:
         """
-        Emergency / Auto / Instant partial square off open positions (pct: 25, 50, 75, 100):
-        1. In live mode, forces fresh XTS positions + live option LTPs first so quantities & MPOs are never stale.
-        2. Fires ALL SHORT legs concurrently first, verifies fills if long hedges exist, then fires LONG legs.
-        3. Never closes protective hedges if short buy-back failed; reports real success/error status.
+        Emergency / Auto / Instant partial square off open positions (pct: 1..100):
+        1. Optionally filters to a single index ('NIFTY' or 'SENSEX') when instrument is provided.
+        2. In live mode, forces fresh XTS positions + live option LTPs first so quantities & MPOs are never stale.
+        3. Fires ALL SHORT legs concurrently first, verifies fills if long hedges exist, then fires LONG legs.
+        4. Never closes protective hedges if short buy-back failed; reports real success/error status.
         """
         pct_val = max(1, min(100, int(pct or 100)))
+        inst_filter = str(instrument or "").upper().strip() or None
+        if inst_filter not in ("NIFTY", "SENSEX"):
+            inst_filter = None
         if not is_paper:
             await self._ensure_live_positions_and_ltps()
 
         positions = self.get_positions(is_paper)
+        if inst_filter:
+            positions = [p for p in positions if str(p.instrument or "").upper() == inst_filter]
+        scope_label = f"{inst_filter} " if inst_filter else ""
         return await self._execute_bulk_square_off(
             pos_targets=[(p, None) for p in positions],
             pct_val=pct_val,
             is_paper=is_paper,
             tag=f"AUTO_BOOK_{pct_val}PCT" if pct_val < 100 else "PANIC_SQUARE_OFF",
-            empty_message="No open positions to square off.",
-            success_message=f"Successfully booked {pct_val}% across {len(positions)} position(s).",
+            empty_message=f"No open {scope_label}positions to square off.",
+            success_message=f"Successfully booked {pct_val}% across {len(positions)} {scope_label}position(s).",
             failure_prefix=f"Booking {pct_val}% failed",
         )
 

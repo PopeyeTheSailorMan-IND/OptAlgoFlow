@@ -63,6 +63,7 @@ class OptionChainEngine:
         self._straddle_window_sec: float = 180.0  # 3-minute checkpoint interval
         self._straddle_checkpoints: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self._straddle_checkpoints_date: str = datetime.now(IST).strftime("%Y-%m-%d")
+        self._straddle_day_lows: Dict[str, Dict[str, Any]] = {}
         self._checkpoints_dirty: bool = False
         self._last_checkpoints_save_ts: float = 0.0
         self._tick_seq: int = 0
@@ -240,6 +241,31 @@ class OptionChainEngine:
                 if saved_date:
                     self._straddle_checkpoints_date = saved_date
                 print(f"[OptionChainEngine] Loaded {len(restored)} straddle 3m checkpoints for {self._straddle_checkpoints_date}")
+            saved_day_lows = data.get("day_lows") or {}
+            if isinstance(saved_day_lows, dict) and saved_day_lows:
+                today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                restored_lows: Dict[str, Dict[str, Any]] = {}
+                for k_inst, v in saved_day_lows.items():
+                    if not isinstance(v, dict):
+                        continue
+                    try:
+                        low_val = float(v.get("low") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if low_val <= 0:
+                        continue
+                    # Restore today's lows (or most recent saved low if market is currently closed)
+                    v_date = str(v.get("date") or saved_date or "")
+                    if v_date == today_str or not self.is_market_open():
+                        restored_lows[str(k_inst).upper()] = {
+                            "low": round(low_val, 2),
+                            "strike": int(v.get("strike") or 0),
+                            "time": str(v.get("time") or ""),
+                            "date": v_date,
+                        }
+                if restored_lows:
+                    self._straddle_day_lows = restored_lows
+                    print(f"[OptionChainEngine] Loaded straddle day lows: { {k: v['low'] for k, v in restored_lows.items()} }")
         except Exception as e:
             print(f"[OptionChainEngine] Error loading straddle 3m checkpoints: {e}")
 
@@ -251,12 +277,16 @@ class OptionChainEngine:
                     f"{inst}|{strike}": dict(val)
                     for (inst, strike), val in self._straddle_checkpoints.items()
                 }
+                day_lows_copy = {
+                    inst: dict(val)
+                    for inst, val in self._straddle_day_lows.items()
+                }
                 self._checkpoints_dirty = False
                 self._last_checkpoints_save_ts = time.time()
             with self._save_lock:
                 temp_file = self.checkpoints_file.with_suffix(".tmp")
                 with open(temp_file, "w", encoding="utf-8") as f:
-                    json.dump({"date": date_copy, "checkpoints": snapshot}, f)
+                    json.dump({"date": date_copy, "checkpoints": snapshot, "day_lows": day_lows_copy}, f)
                 temp_file.replace(self.checkpoints_file)
             return True
         except Exception as e:
@@ -1026,6 +1056,50 @@ class OptionChainEngine:
                 lowest_atm_3m_ref_time = ""
                 lowest_atm_3m_win = 0
 
+            # Track intraday Lowest-ATM Straddle Day Low per index
+            now_dt = datetime.now(IST)
+            today_str = now_dt.strftime("%Y-%m-%d")
+            now_hms = now_dt.strftime("%H:%M:%S")
+            market_open_now = self.is_market_open()
+            cur_day_low = self._straddle_day_lows.get(inst)
+            if cur_day_low and market_open_now and cur_day_low.get("date") != today_str:
+                cur_day_low = None
+                self._straddle_day_lows.pop(inst, None)
+                self._checkpoints_dirty = True
+
+            if (
+                market_open_now
+                and lowest_atm_straddle_ltp is not None
+                and lowest_atm_straddle_ltp > 0
+                and (lowest_atm_ce_ltp or 0) > 0
+                and (lowest_atm_pe_ltp or 0) > 0
+            ):
+                prev_low_val = float(cur_day_low["low"]) if cur_day_low else None
+                if prev_low_val is None or lowest_atm_straddle_ltp < (prev_low_val - 0.005):
+                    cur_day_low = {
+                        "low": round(float(lowest_atm_straddle_ltp), 2),
+                        "strike": int(lowest_atm_strike or atm),
+                        "time": now_hms,
+                        "date": today_str,
+                    }
+                    self._straddle_day_lows[inst] = cur_day_low
+                    self._checkpoints_dirty = True
+
+            if cur_day_low:
+                day_low_val = round(float(cur_day_low["low"]), 2)
+                day_low_strike = int(cur_day_low.get("strike") or 0) or None
+                day_low_time = str(cur_day_low.get("time") or "")
+                is_at_day_low = (
+                    lowest_atm_straddle_ltp is not None
+                    and lowest_atm_straddle_ltp > 0
+                    and lowest_atm_straddle_ltp <= (day_low_val + 0.05)
+                )
+            else:
+                day_low_val = None
+                day_low_strike = None
+                day_low_time = ""
+                is_at_day_low = False
+
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
         pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
         high = metrics.get("high", spot + 130.0)
@@ -1053,6 +1127,10 @@ class OptionChainEngine:
             lowest_atm_straddle_3m_ref_ltp=lowest_atm_3m_ref_ltp,
             lowest_atm_straddle_3m_ref_time=lowest_atm_3m_ref_time,
             lowest_atm_straddle_3m_window_sec=lowest_atm_3m_win,
+            lowest_atm_straddle_day_low=day_low_val,
+            lowest_atm_straddle_day_low_strike=day_low_strike,
+            lowest_atm_straddle_day_low_time=day_low_time,
+            lowest_atm_straddle_is_day_low=is_at_day_low,
             expiry=expiry,
             available_expiries=["Current Weekly", "Next Weekly", "Monthly"],
             is_market_closed=is_closed,

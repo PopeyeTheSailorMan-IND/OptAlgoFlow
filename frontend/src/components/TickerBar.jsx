@@ -123,6 +123,19 @@ export default function TickerBar({
     : atm3mWinSec >= 150 ? '3m' : atm3mWinSec >= 60 ? `${Math.round(atm3mWinSec / 60)}m` : atm3mWinSec > 0 ? `${atm3mWinSec}s` : '3m';
   const isAtm3mDown = atm3mPts < -0.05;
   const isAtm3mUp = atm3mPts > 0.05;
+  const atmDayLow = Number(current?.lowest_atm_straddle_day_low || 0);
+  const atmDayLowStrike = Number(current?.lowest_atm_straddle_day_low_strike || 0);
+  const atmDayLowTime = String(current?.lowest_atm_straddle_day_low_time || '');
+  const isAtDayLow =
+    atmDayLow > 0 &&
+    typeof atmPrice === 'number' &&
+    atmPrice > 0 &&
+    (Boolean(current?.lowest_atm_straddle_is_day_low) || atmPrice <= atmDayLow + 0.05);
+  const pctFromDayLow =
+    atmDayLow > 0 && typeof atmPrice === 'number' && atmPrice > atmDayLow
+      ? ((atmPrice - atmDayLow) / atmDayLow) * 100
+      : 0;
+  const isRiseAlertLevel = !isAtDayLow && pctFromDayLow >= 10;
   const isWsStreaming =
     feedHealth?.feed_mode === 'WS_LIVE' ||
     (feedHealth?.is_connected && typeof feedHealth?.seconds_since_last_tick === 'number' && feedHealth.seconds_since_last_tick <= 5);
@@ -191,6 +204,33 @@ export default function TickerBar({
                   : '---'}
               </span>
             </span>
+            {atmDayLow > 0 && (
+              isAtDayLow ? (
+                <span
+                  title={`${activeInstrument} Straddle is at DAY LOW: ₹${atmDayLow.toFixed(2)}${atmDayLowStrike > 0 ? ` (${atmDayLowStrike} ATM)` : ''}${atmDayLowTime ? ` @ ${atmDayLowTime}` : ''}`}
+                  className="day-low-badge-glow inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-400 via-yellow-300 to-cyan-300 text-slate-950 border border-amber-500 text-[10px] font-black uppercase tracking-wider shrink-0"
+                >
+                  <TrendingDown className="w-3 h-3 stroke-[2.8]" />
+                  <span>DAY LOW</span>
+                </span>
+              ) : isRiseAlertLevel ? (
+                <span
+                  title={`${activeInstrument} Straddle rose +${pctFromDayLow.toFixed(2)}% from Day Low ₹${atmDayLow.toFixed(2)}${atmDayLowStrike > 0 ? ` (${atmDayLowStrike} ATM)` : ''}${atmDayLowTime ? ` hit @ ${atmDayLowTime}` : ''}`}
+                  className="rise-from-low-badge-glow inline-flex items-center gap-1 tabular-nums px-2 py-0.5 rounded-full bg-gradient-to-r from-orange-400 via-amber-300 to-rose-400 text-slate-950 border border-orange-500 text-[10px] font-black uppercase tracking-wider shrink-0"
+                >
+                  <TrendingUp className="w-3 h-3 stroke-[2.8]" />
+                  <span>+{pctFromDayLow.toFixed(1)}% vs DL</span>
+                </span>
+              ) : (
+                <span
+                  title={`Today's Lowest-ATM Straddle Day Low: ₹${atmDayLow.toFixed(2)}${atmDayLowStrike > 0 ? ` (${atmDayLowStrike} ATM)` : ''}${atmDayLowTime ? ` hit @ ${atmDayLowTime}` : ''}${pctFromDayLow >= 0.1 ? ` · Now +${pctFromDayLow.toFixed(1)}% off DL` : ''}`}
+                  className="inline-flex items-center gap-1 tabular-nums px-1.5 py-0.5 rounded-full bg-cyan-50 text-cyan-800 border border-cyan-200 text-[10px] font-bold shrink-0"
+                >
+                  <span className="uppercase opacity-75">DL:</span>
+                  <span>₹{atmDayLow.toFixed(2)}</span>
+                </span>
+              )
+            )}
             {typeof atmPrice === 'number' && atmPrice > 0 && (
               <span
                 title={

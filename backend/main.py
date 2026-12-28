@@ -27,6 +27,7 @@ from models import (
     TargetSLRequest,
     PaperMarginRequest,
     GlobalMtmTargetSLRequest,
+    GlobalAtmPriceRuleRequest,
     StraddleRuleRequest,
     StraddleRuleDeleteRequest,
     StraddleBookNowRequest,
@@ -402,6 +403,54 @@ async def _auto_book_global_mtm(
         })
 
 
+async def _auto_book_global_atm_price(
+    is_paper: bool,
+    pct: int,
+    instrument: str,
+    direction: str,
+    trigger_price: float,
+    current_atm_price: float,
+    atm_strike: int,
+    scope: str,
+) -> None:
+    """Executes one-shot Lowest-ATM Straddle Price auto-book and records a UI notification event."""
+    mode_tag = "📝 [PAPER] " if is_paper else "⚡ [LIVE] "
+    op = "≤" if direction == "BELOW" else "≥"
+    scope_inst = instrument if scope == "INDEX" else None
+    scope_label = f"{instrument} ONLY" if scope_inst else "ALL POSITIONS"
+    try:
+        res = await execution_engine.square_off_all(is_paper=is_paper, pct=pct, instrument=scope_inst)
+        ok = bool(res.get("success", True)) if isinstance(res, dict) else True
+        msg = (res.get("message") if isinstance(res, dict) else "") or (
+            f"Booked {pct}% of {scope_label} ({instrument} Lowest ATM {atm_strike} @ ₹{current_atm_price:.2f} {op} ₹{trigger_price:.2f})"
+        )
+        execution_engine.record_ui_order_event({
+            "kind": "GLOBAL_ATM_PRICE",
+            "is_paper": is_paper,
+            "success": ok,
+            "action": f"ATM BOOK {pct}%",
+            "symbol": scope_label,
+            "qty": 0,
+            "lots": 0,
+            "price": round(current_atm_price, 2),
+            "title": f"🎯 {mode_tag}ATM PRICE HIT ({instrument} {op} ₹{trigger_price:,.2f})" if ok else f"🎯 {mode_tag}ATM PRICE BOOK Failed",
+            "message": msg,
+        })
+    except Exception as ex:
+        execution_engine.record_ui_order_event({
+            "kind": "GLOBAL_ATM_PRICE",
+            "is_paper": is_paper,
+            "success": False,
+            "action": f"ATM BOOK {pct}%",
+            "symbol": scope_label,
+            "qty": 0,
+            "lots": 0,
+            "price": round(current_atm_price, 2),
+            "title": f"🎯 {mode_tag}ATM PRICE BOOK Error",
+            "message": str(ex),
+        })
+
+
 async def background_tick_stream():
     """Event-driven tick stream: wakes on FYERS ticks (up to ~10-12 Hz) with 1.5s heartbeat."""
     global _latest_ws_payload
@@ -601,6 +650,67 @@ async def background_tick_stream():
                         f"⚡ Auto squared off {paper_sl_pct}% of paper positions!"
                     ))
 
+            # Global Lowest-ATM Straddle Price Auto-Book Watchdog (isolated per Live vs Paper mode)
+            atm_overview_cache: Dict[str, Any] = {}
+            for _is_paper_atm, _pos_objs_atm in ((False, live_pos_objs), (True, paper_pos_objs)):
+                atm_rule = execution_engine.get_global_atm_price_rule(is_paper=_is_paper_atm)
+                if not atm_rule.get("enabled") or atm_rule.get("trigger_price") is None:
+                    continue
+                r_inst = atm_rule["instrument"]
+                r_dir = atm_rule["direction"]
+                r_trigger = float(atm_rule["trigger_price"])
+                r_pct = int(atm_rule["pct"])
+                r_scope = atm_rule["scope"]
+                scoped_positions = (
+                    [p for p in _pos_objs_atm if str(p.instrument or "").upper() == r_inst]
+                    if r_scope == "INDEX"
+                    else _pos_objs_atm
+                )
+                if not scoped_positions:
+                    continue
+                if not _is_paper_atm:
+                    if not fyers_client_wrapper.is_connected or feed_health.get("is_stalled", False):
+                        continue
+                if r_inst not in atm_overview_cache:
+                    atm_overview_cache[r_inst] = option_chain_engine.get_market_overview(r_inst)
+                _ov = atm_overview_cache[r_inst]
+                _cur_atm_price = _ov.lowest_atm_straddle_ltp
+                _cur_atm_strike = int(_ov.lowest_atm_strike or _ov.atm_strike or 0)
+                if _cur_atm_price is None or float(_cur_atm_price) <= 0:
+                    continue
+                _cur_atm_price = float(_cur_atm_price)
+                _hit = (_cur_atm_price <= r_trigger) if r_dir == "BELOW" else (_cur_atm_price >= r_trigger)
+                if _hit:
+                    execution_engine.clear_global_atm_price_rule(is_paper=_is_paper_atm)
+                    _op_txt = "≤" if r_dir == "BELOW" else "≥"
+                    _mode_lbl = "PAPER" if _is_paper_atm else "LIVE"
+                    _scope_txt = f"{r_inst} positions only" if r_scope == "INDEX" else "ALL open positions"
+                    print(
+                        f"🎯 [AUTO BOOK {_mode_lbl} ATM] {r_inst} Lowest ATM {_cur_atm_strike} "
+                        f"₹{_cur_atm_price:.2f} {_op_txt} ₹{r_trigger:.2f}. "
+                        f"Squaring off {r_pct}% of {_scope_txt}!"
+                    )
+                    asyncio.create_task(
+                        _auto_book_global_atm_price(
+                            is_paper=_is_paper_atm,
+                            pct=r_pct,
+                            instrument=r_inst,
+                            direction=r_dir,
+                            trigger_price=r_trigger,
+                            current_atm_price=_cur_atm_price,
+                            atm_strike=_cur_atm_strike,
+                            scope=r_scope,
+                        )
+                    )
+                    asyncio.create_task(
+                        telegram_notifier.send_message(
+                            f"🎯 <b>{'[PAPER] ' if _is_paper_atm else ''}ATM PRICE TARGET REACHED!</b>\n"
+                            f"<b>{r_inst}</b> Lowest ATM ({_cur_atm_strike}) hit <b>₹{_cur_atm_price:,.2f}</b> "
+                            f"({_op_txt} ₹{r_trigger:,.2f}).\n"
+                            f"⚡ <b>Auto booking {r_pct}% of {_scope_txt}</b> — shorts exited first!"
+                        )
+                    )
+
             cur_seq = option_chain_engine.get_tick_seq()
             cur_event_seq = execution_engine._ui_order_event_seq
             has_new_order_event = cur_event_seq != last_ui_event_seq
@@ -684,6 +794,8 @@ async def background_tick_stream():
                     "global_sl_pct": execution_engine.global_sl_pct,
                     "global_mtm_live": execution_engine.get_global_mtm_target_sl(is_paper=False),
                     "global_mtm_paper": execution_engine.get_global_mtm_target_sl(is_paper=True),
+                    "global_atm_price_live": execution_engine.get_global_atm_price_rule(is_paper=False),
+                    "global_atm_price_paper": execution_engine.get_global_atm_price_rule(is_paper=True),
                     "straddle_rules_live": execution_engine.get_live_straddle_rules(),
                     "strangle_rules_live": execution_engine.get_live_strangle_rules(),
                     "order_events": execution_engine.get_ui_order_events(limit=20),
@@ -1152,6 +1264,24 @@ async def set_global_mtm_target_sl(req: GlobalMtmTargetSLRequest):
 async def get_global_mtm_target_sl(is_paper: bool = False):
     """Gets current global Total Net MTM Target and Stop Loss."""
     return execution_engine.get_global_mtm_target_sl(is_paper=is_paper)
+
+@app.post("/api/set-global-atm-price-rule")
+async def set_global_atm_price_rule(req: GlobalAtmPriceRuleRequest):
+    """Sets or clears the one-shot Lowest-ATM Straddle Price auto-book rule."""
+    return execution_engine.set_global_atm_price_rule(
+        enabled=req.enabled,
+        instrument=req.instrument,
+        direction=req.direction,
+        trigger_price=req.trigger_price,
+        pct=req.pct,
+        scope=req.scope,
+        is_paper=req.is_paper,
+    )
+
+@app.get("/api/get-global-atm-price-rule")
+async def get_global_atm_price_rule(is_paper: bool = False):
+    """Gets current one-shot Lowest-ATM Straddle Price auto-book rule."""
+    return execution_engine.get_global_atm_price_rule(is_paper=is_paper)
 
 @app.get("/api/straddle-rules")
 async def get_straddle_rules():

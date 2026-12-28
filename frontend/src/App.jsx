@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import Header from './components/Header';
 import TickerBar from './components/TickerBar';
 import StraddleTable from './components/StraddleTable';
@@ -30,6 +30,9 @@ const SHOW_MARTINGALE_TAB = false;
 
 const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
 const MASCOT_SOUND_STORAGE_KEY = 'optalgoflow_mascot_sound';
+const MASCOT_DAY_LOW_STORAGE_KEY = 'optalgoflow_mascot_day_low_enabled';
+const DAY_LOW_COOLDOWN_MS = 60 * 1000; // 1-minute cooldown per index
+const STRADDLE_RISE_MILESTONES = [10, 20, 30]; // % above Day Low
 const THEME_STORAGE_KEY = 'optalgoflow_theme';
 const VALID_THEMES = ['light', 'dark', 'amoled'];
 const MASCOT_TARGET_KINDS = new Set([
@@ -189,6 +192,20 @@ export default function App() {
       return true;
     }
   });
+  const [mascotDayLowEnabled, setMascotDayLowEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem(MASCOT_DAY_LOW_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const straddleDayLowRef = useRef({ NIFTY: null, SENSEX: null });
+  const straddleDayLowAlertedRef = useRef({ NIFTY: null, SENSEX: null });
+  const straddleDayLowLastAlertTsRef = useRef({ NIFTY: 0, SENSEX: 0 });
+  const straddleRiseMilestoneRef = useRef({ NIFTY: null, SENSEX: null });
+  const straddleRiseLastAlertTsRef = useRef({ NIFTY: 0, SENSEX: 0 });
+  const testRiseIdxRef = useRef(0);
   const [theme, setTheme] = useState(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -224,6 +241,203 @@ export default function App() {
       return next;
     });
   };
+
+  const handleToggleMascotDayLow = () => {
+    setMascotDayLowEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MASCOT_DAY_LOW_STORAGE_KEY, String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const enqueueMascotDayLowEvent = useCallback((ev) => {
+    const inst = String(ev?.symbol || 'NIFTY').toUpperCase();
+    const strike = Number(ev?.strike || 0);
+    const price = Number(ev?.price || 0);
+    const prevLow = Number(ev?.prevLow || 0);
+    const timeStr = String(ev?.time || '');
+    const dropPts = prevLow > price ? prevLow - price : 0;
+    const speech = `${inst} Straddle hit a fresh DAY LOW: ₹${price.toFixed(2)}${strike > 0 ? ` (${strike} ATM)` : ''}!`;
+    const subline = dropPts > 0
+      ? `Prev ₹${prevLow.toFixed(2)} (−₹${dropPts.toFixed(2)})${timeStr ? ` · ${timeStr.slice(0, 5)}` : ''}`
+      : `${strike > 0 ? `${strike} ATM` : 'Lowest ATM'}${timeStr ? ` · ${timeStr.slice(0, 5)}` : ''}`;
+    const uid = `daylow_${inst}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setMascotQueue((prev) => [
+      ...prev,
+      {
+        uid,
+        id: uid,
+        kind: 'STRADDLE_DAY_LOW',
+        speech,
+        subline,
+        isTest: Boolean(ev?.isTest)
+      }
+    ]);
+  }, []);
+
+  const handleTestMascotDayLow = () => {
+    const isSensex = activeInstrument === 'SENSEX';
+    const ov = isSensex ? sensexOverview : niftyOverview;
+    const samplePrice = Number(ov?.lowest_atm_straddle_day_low || ov?.lowest_atm_straddle_ltp || (isSensex ? 482.5 : 142.3));
+    const sampleStrike = Number(ov?.lowest_atm_straddle_day_low_strike || ov?.lowest_atm_strike || ov?.atm_strike || (isSensex ? 84200 : 24500));
+    const samplePrev = samplePrice + (isSensex ? 5.8 : 2.1);
+    const nowTime = new Date().toLocaleTimeString('en-IN', { hour12: false });
+    enqueueMascotDayLowEvent({
+      symbol: activeInstrument,
+      strike: sampleStrike,
+      price: samplePrice,
+      prevLow: samplePrev,
+      time: nowTime,
+      isTest: true
+    });
+  };
+
+  const enqueueMascotRiseFromLowEvent = useCallback((ev) => {
+    const inst = String(ev?.symbol || 'NIFTY').toUpperCase();
+    const strike = Number(ev?.strike || 0);
+    const price = Number(ev?.price || 0);
+    const dayLow = Number(ev?.dayLow || 0);
+    const risePct = Number(ev?.risePct || 0);
+    const milestone = Number(ev?.milestone || 10);
+    const risePts = dayLow > 0 && price > dayLow ? price - dayLow : 0;
+    const speech = `${inst} Straddle jumped +${risePct.toFixed(1)}% from Day Low ₹${dayLow.toFixed(2)} → ₹${price.toFixed(2)}!`;
+    const subline = `${strike > 0 ? `${strike} ATM · ` : ''}Rise +₹${risePts.toFixed(2)} (crossed +${milestone}%)`;
+    const uid = `riselow_${inst}_${milestone}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setMascotQueue((prev) => [
+      ...prev,
+      {
+        uid,
+        id: uid,
+        kind: 'STRADDLE_RISE_FROM_LOW',
+        badge: `STRADDLE +${milestone}% FROM LOW`,
+        headline: `AHOY! UP +${milestone}% FROM DAY LOW!`,
+        milestone,
+        speech,
+        subline,
+        isTest: Boolean(ev?.isTest)
+      }
+    ]);
+  }, []);
+
+  const handleTestMascotRiseFromLow = () => {
+    const milestone = STRADDLE_RISE_MILESTONES[testRiseIdxRef.current % STRADDLE_RISE_MILESTONES.length];
+    testRiseIdxRef.current += 1;
+    const isSensex = activeInstrument === 'SENSEX';
+    const ov = isSensex ? sensexOverview : niftyOverview;
+    const sampleDayLow = Number(ov?.lowest_atm_straddle_day_low || ov?.lowest_atm_straddle_ltp || (isSensex ? 480.0 : 140.0));
+    const sampleRisePct = milestone + 0.4;
+    const samplePrice = sampleDayLow * (1 + sampleRisePct / 100);
+    const sampleStrike = Number(ov?.lowest_atm_strike || ov?.atm_strike || (isSensex ? 84200 : 24500));
+    enqueueMascotRiseFromLowEvent({
+      symbol: activeInstrument,
+      strike: sampleStrike,
+      dayLow: sampleDayLow,
+      price: samplePrice,
+      risePct: sampleRisePct,
+      milestone,
+      isTest: true
+    });
+  };
+
+  // Monitor BOTH NIFTY & SENSEX Floating Lowest-ATM Straddle Day Lows & +10%/20%/30% Rise (1-min cooldown per index)
+  useEffect(() => {
+    const now = Date.now();
+    const pairs = [
+      ['NIFTY', niftyOverview],
+      ['SENSEX', sensexOverview]
+    ];
+    const getHighestMilestone = (pct) => {
+      let hit = 0;
+      for (const m of STRADDLE_RISE_MILESTONES) {
+        if (pct >= m) hit = m;
+      }
+      return hit;
+    };
+
+    pairs.forEach(([inst, ov]) => {
+      const curLow = Number(ov?.lowest_atm_straddle_day_low || 0);
+      const curLtp = Number(ov?.lowest_atm_straddle_ltp || 0);
+      if (curLow <= 0) return;
+
+      const curRisePct = curLtp > curLow ? ((curLtp - curLow) / curLow) * 100 : 0;
+      const curMilestone = getHighestMilestone(curRisePct);
+      const strike = Number(ov?.lowest_atm_strike || ov?.atm_strike || 0);
+      const lowStrike = Number(ov?.lowest_atm_straddle_day_low_strike || strike);
+
+      const prevSeen = straddleDayLowRef.current[inst];
+      const prevAlerted = straddleDayLowAlertedRef.current[inst];
+      const prevMilestone = straddleRiseMilestoneRef.current[inst];
+
+      // Seed baseline silently on first load (no popup on refresh)
+      if (prevSeen === null || prevAlerted === null || prevMilestone === null) {
+        straddleDayLowRef.current[inst] = curLow;
+        straddleDayLowAlertedRef.current[inst] = curLow;
+        straddleRiseMilestoneRef.current[inst] = curMilestone;
+        return;
+      }
+
+      // If day low jumped UP (new trading day reset), re-seed silently
+      if (curLow > prevSeen + 0.05) {
+        straddleDayLowRef.current[inst] = curLow;
+        straddleDayLowAlertedRef.current[inst] = curLow;
+        straddleRiseMilestoneRef.current[inst] = curMilestone;
+        return;
+      }
+
+      // New lower day low resets rise milestones so +10%/20%/30% re-arm cleanly
+      if (curLow < prevSeen - 0.005) {
+        straddleDayLowRef.current[inst] = curLow;
+        straddleRiseMilestoneRef.current[inst] = 0;
+      }
+
+      // Hysteresis (1% pullback below milestone re-arms it for a genuine re-spike)
+      let trackedMilestone = straddleRiseMilestoneRef.current[inst] || 0;
+      if (trackedMilestone > 0 && curRisePct < trackedMilestone - 1) {
+        const rearmed = getHighestMilestone(curRisePct + 1);
+        trackedMilestone = Math.min(trackedMilestone, rearmed);
+        straddleRiseMilestoneRef.current[inst] = trackedMilestone;
+      }
+
+      if (!mascotDayLowEnabled) return;
+
+      // 1) Check fresh Day Low alert (1-min cooldown per index)
+      if (curLow < prevAlerted - 0.005) {
+        const lastAlertTs = straddleDayLowLastAlertTsRef.current[inst] || 0;
+        if (now - lastAlertTs >= DAY_LOW_COOLDOWN_MS) {
+          straddleDayLowLastAlertTsRef.current[inst] = now;
+          straddleDayLowAlertedRef.current[inst] = curLow;
+          enqueueMascotDayLowEvent({
+            symbol: inst,
+            strike: lowStrike,
+            price: curLow,
+            prevLow: prevAlerted,
+            time: String(ov?.lowest_atm_straddle_day_low_time || ''),
+            isTest: false
+          });
+        }
+      }
+
+      // 2) Check +10%, +20%, +30% rise from Day Low (1-min cooldown per index)
+      if (curMilestone > trackedMilestone && curLtp > 0) {
+        const lastRiseTs = straddleRiseLastAlertTsRef.current[inst] || 0;
+        if (now - lastRiseTs >= DAY_LOW_COOLDOWN_MS) {
+          straddleRiseLastAlertTsRef.current[inst] = now;
+          straddleRiseMilestoneRef.current[inst] = curMilestone;
+          enqueueMascotRiseFromLowEvent({
+            symbol: inst,
+            strike,
+            dayLow: curLow,
+            price: curLtp,
+            risePct: curRisePct,
+            milestone: curMilestone,
+            isTest: false
+          });
+        }
+      }
+    });
+  }, [niftyOverview, sensexOverview, mascotDayLowEnabled, enqueueMascotDayLowEvent, enqueueMascotRiseFromLowEvent]);
 
   const handleShiftMascotCelebration = () => {
     setMascotQueue((prev) => prev.slice(1));
@@ -330,6 +544,14 @@ export default function App() {
   const [globalSlMtm, setGlobalSlMtm] = useState(null);
   const [globalTargetPct, setGlobalTargetPct] = useState(100);
   const [globalSlPct, setGlobalSlPct] = useState(100);
+  const [globalAtmRule, setGlobalAtmRule] = useState({
+    enabled: false,
+    instrument: 'NIFTY',
+    direction: 'BELOW',
+    trigger_price: null,
+    pct: 100,
+    scope: 'ALL'
+  });
   const [straddleRulesLive, setStraddleRulesLive] = useState([]);
   const [strangleRulesLive, setStrangleRulesLive] = useState([]);
   const isAutoBookingRef = useRef(false);
@@ -671,6 +893,26 @@ export default function App() {
     }
   };
 
+  const fetchGlobalAtmRule = async (paperOverride) => {
+    const mode = paperOverride !== undefined ? paperOverride : isPaperModeRef.current;
+    try {
+      const res = await fetch(`${API_BASE}/api/get-global-atm-price-rule?is_paper=${mode}`);
+      if (res.ok) {
+        const data = await res.json();
+        setGlobalAtmRule({
+          enabled: Boolean(data.enabled),
+          instrument: data.instrument || 'NIFTY',
+          direction: data.direction || 'BELOW',
+          trigger_price: data.trigger_price ?? null,
+          pct: Number(data.pct || 100),
+          scope: data.scope || 'ALL'
+        });
+      }
+    } catch (e) {
+      console.warn('Failed to fetch global ATM price rule:', e);
+    }
+  };
+
   const fetchRangeflowStatus = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/rangeflow/status`);
@@ -773,6 +1015,7 @@ export default function App() {
     fetchPositions();
     fetchMtm();
     fetchGlobalTargetSL(isPaperMode);
+    fetchGlobalAtmRule(isPaperMode);
   }, [isPaperMode]);
 
   // 2. WebSocket streaming connection with stale-socket watchdog & automatic REST fallback
@@ -842,6 +1085,18 @@ export default function App() {
         if (msg.global_sl_mtm !== undefined) setGlobalSlMtm(msg.global_sl_mtm);
         if (msg.global_target_pct !== undefined) setGlobalTargetPct(msg.global_target_pct);
         if (msg.global_sl_pct !== undefined) setGlobalSlPct(msg.global_sl_pct);
+      }
+
+      const globalAtmCfg = isPaperModeRef.current ? msg.global_atm_price_paper : msg.global_atm_price_live;
+      if (globalAtmCfg && typeof globalAtmCfg === 'object') {
+        setGlobalAtmRule({
+          enabled: Boolean(globalAtmCfg.enabled),
+          instrument: globalAtmCfg.instrument || 'NIFTY',
+          direction: globalAtmCfg.direction || 'BELOW',
+          trigger_price: globalAtmCfg.trigger_price ?? null,
+          pct: Number(globalAtmCfg.pct || 100),
+          scope: globalAtmCfg.scope || 'ALL'
+        });
       }
 
       if (isPaperModeRef.current) {
@@ -1632,6 +1887,45 @@ export default function App() {
       }
     } catch (e) {
       showToast('Failed to Set Target/SL', e.message, 'error');
+    }
+  };
+
+  // Configure Global Lowest-ATM Straddle Price Auto-Book Rule (one-shot, Live vs Paper isolated)
+  const handleSetGlobalAtmRule = async (rule) => {
+    const nextRule = {
+      enabled: Boolean(rule?.enabled),
+      instrument: rule?.instrument === 'SENSEX' ? 'SENSEX' : 'NIFTY',
+      direction: rule?.direction === 'ABOVE' ? 'ABOVE' : 'BELOW',
+      trigger_price: rule?.enabled && rule?.trigger_price != null ? Number(rule.trigger_price) : null,
+      pct: Math.max(1, Math.min(100, parseInt(rule?.pct || 100, 10) || 100)),
+      scope: rule?.scope === 'INDEX' ? 'INDEX' : 'ALL'
+    };
+    setGlobalAtmRule(nextRule);
+    try {
+      const res = await fetch(`${API_BASE}/api/set-global-atm-price-rule`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...nextRule,
+          is_paper: isPaperMode
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (data.enabled) {
+          const op = data.direction === 'ABOVE' ? '≥' : '≤';
+          const scopeTxt = data.scope === 'INDEX' ? `${data.instrument} only` : 'All Positions';
+          showToast(
+            'ATM Price Auto-Book Set',
+            `${data.instrument} ATM ${op} ₹${Number(data.trigger_price).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} → Book ${data.pct}% (${scopeTxt})`,
+            'success'
+          );
+        } else {
+          showToast('ATM Price Rule Cleared', 'Auto-book trigger has been removed.', 'info');
+        }
+      }
+    } catch (e) {
+      showToast('Failed to Set ATM Rule', e.message, 'error');
     }
   };
 
@@ -2790,6 +3084,9 @@ export default function App() {
           globalTargetPct={globalTargetPct}
           globalSlPct={globalSlPct}
           onSetGlobalTargetSL={handleSetGlobalTargetSL}
+          globalAtmRule={globalAtmRule}
+          onSetGlobalAtmRule={handleSetGlobalAtmRule}
+          activeInstrument={activeInstrument}
           onOpenMtmChart={() => setIsMtmChartOpen(true)}
           onOpenPayoff={() => setIsPayoffOpen(true)}
           apiBase={API_BASE}
@@ -2853,7 +3150,7 @@ export default function App() {
         onChangeTheme={handleChangeTheme}
       />
 
-      {/* Popeye the Sailor Man Target Mascot */}
+      {/* Popeye the Sailor Man Target & Day Low Mascot */}
       <RetroMascot
         celebrationQueue={mascotQueue}
         onShiftCelebration={handleShiftMascotCelebration}
@@ -2861,6 +3158,12 @@ export default function App() {
         onToggleSound={handleToggleMascotSound}
         onTestCelebration={handleTestMascotCelebration}
         targetHitsToday={mascotHitsToday}
+        dayLowAlertsEnabled={mascotDayLowEnabled}
+        onToggleDayLowAlerts={handleToggleMascotDayLow}
+        onTestDayLowAlert={handleTestMascotDayLow}
+        onTestRiseFromLowAlert={handleTestMascotRiseFromLow}
+        niftyOverview={niftyOverview}
+        sensexOverview={sensexOverview}
       />
 
       {/* Live Feed & Pre-Market Diagnostics Dashboard Modal */}

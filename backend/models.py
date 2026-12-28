@@ -156,6 +156,15 @@ class GlobalMtmTargetSLRequest(BaseModel):
     sl_pct: Optional[int] = 100
     is_paper: bool = False
 
+class GlobalAtmPriceRuleRequest(BaseModel):
+    enabled: bool = True
+    instrument: str = "NIFTY"  # "NIFTY" or "SENSEX"
+    direction: str = "BELOW"   # "BELOW" (<=) or "ABOVE" (>=)
+    trigger_price: Optional[float] = None
+    pct: Optional[int] = 100   # 1..100
+    scope: str = "ALL"         # "ALL" or "INDEX"
+    is_paper: bool = False
+
 class StraddleRuleRequest(BaseModel):
     instrument: str  # "NIFTY" or "SENSEX"
     strike: int
@@ -252,6 +261,10 @@ class MarketOverview(BaseModel):
     lowest_atm_straddle_3m_ref_ltp: Optional[float] = 0.0
     lowest_atm_straddle_3m_ref_time: Optional[str] = ""
     lowest_atm_straddle_3m_window_sec: Optional[int] = 0
+    lowest_atm_straddle_day_low: Optional[float] = None
+    lowest_atm_straddle_day_low_strike: Optional[int] = None
+    lowest_atm_straddle_day_low_time: Optional[str] = ""
+    lowest_atm_straddle_is_day_low: bool = False
     expiry: str
     available_expiries: List[str] = []
     is_market_closed: bool = False

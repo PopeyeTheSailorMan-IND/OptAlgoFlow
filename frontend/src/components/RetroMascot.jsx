@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Volume2, VolumeX, Sparkles, X, Trophy, Move, RotateCcw } from 'lucide-react';
+import { Volume2, VolumeX, Sparkles, X, Trophy, Move, RotateCcw, Anchor, Bell, BellOff } from 'lucide-react';
 import { playRetroTargetJingle } from '../utils/greeksHelper';
 
 const MASCOT_POS_STORAGE_KEY = 'optalgoflow_mascot_pos';
@@ -34,6 +34,21 @@ const KIND_META = {
     badge: 'GLOBAL MTM TARGET',
     headline: 'MEGA WIN! DAILY MTM HIT!',
     isGrand: true
+  },
+  STRADDLE_DAY_LOW: {
+    badge: 'STRADDLE DAY LOW',
+    headline: 'AHOY! FRESH DAY LOW!',
+    isGrand: false,
+    isAlert: true,
+    autoDismissMs: 2000
+  },
+  STRADDLE_RISE_FROM_LOW: {
+    badge: 'RISE FROM DAY LOW',
+    headline: 'AHOY! STRADDLE SPIKING!',
+    isGrand: false,
+    isAlert: true,
+    isRiseAlert: true,
+    autoDismissMs: 2000
   }
 };
 
@@ -62,7 +77,7 @@ function clampPosition(x, y, size = 86) {
  * - Iconic giant muscular forearms with blue anchor tattoo
  * - In Celebration mode: flexes huge bicep & squeezes a green SPINACH can!
  */
-function PopeyeCartoonCharacter({ celebrating = false, frame = 0, blink = false, size = 84 }) {
+function PopeyeCartoonCharacter({ celebrating = false, alertMode = false, frame = 0, blink = false, size = 84 }) {
   const flexBounce = celebrating && frame % 2 === 1 ? -4 : 0;
 
   return (
@@ -199,22 +214,38 @@ function PopeyeCartoonCharacter({ celebrating = false, frame = 0, blink = false,
             d="M178 94 C194 86, 206 102, 200 120 C194 134, 174 132, 170 116 C168 106, 172 97, 178 94 Z"
             fill="url(#popeyeSkin)"
           />
-          {/* Spinach Can */}
-          <g transform="translate(174, 38) rotate(8 20 26)">
-            {/* Flying Spinach Leaves Bursting Out */}
-            <path d="M10 12 C2 0, 14 -6, 18 8 Z" fill="#22c55e" strokeWidth="2.4" />
-            <path d="M22 10 C22 -5, 36 -2, 30 12 Z" fill="#16a34a" strokeWidth="2.4" />
-            <path d="M16 10 C12 -8, 28 -8, 24 10 Z" fill="#4ade80" strokeWidth="2.4" />
-            {/* Open Metal Lid */}
-            <ellipse cx="20" cy="11" rx="16" ry="4.5" fill="#cbd5e1" strokeWidth="2.6" />
-            <path d="M5 10 Q16 -2 32 4" fill="#94a3b8" strokeWidth="2.4" />
-            {/* Can Body */}
-            <path d="M4 11 L4 52 C4 57, 36 57, 36 52 L36 11 Z" fill="url(#spinachCan)" strokeWidth="3" />
-            {/* White Label Band */}
-            <path d="M4 22 L4 41 C14 44, 26 44, 36 41 L36 22 C26 25, 14 25, 4 22 Z" fill="#f8fafc" strokeWidth="2.2" />
-            {/* Spinach Leaf Emblem on Label */}
-            <path d="M20 26 C14 29, 14 37, 20 39 C26 37, 26 29, 20 26 Z" fill="#16a34a" strokeWidth="1.8" />
-          </g>
+          {/* Spinach Can OR Lookout Spyglass in Day Low Alert Mode */}
+          {alertMode ? (
+            <g transform="translate(172, 34) rotate(-18 22 30)">
+              {/* Sonar Alert Arcs */}
+              <path d="M12 -2 Q22 -10 32 -2" fill="none" stroke="#22d3ee" strokeWidth="3" strokeLinecap="round" />
+              <path d="M16 4 Q22 -1 28 4" fill="none" stroke="#facc15" strokeWidth="2.4" strokeLinecap="round" />
+              {/* Spyglass Objective Lens */}
+              <ellipse cx="22" cy="11" rx="11" ry="4" fill="#67e8f9" stroke="#111827" strokeWidth="2.4" />
+              {/* Spyglass Outer Brass Tube */}
+              <path d="M11 11 L14 33 L30 33 L33 11 Z" fill="#f59e0b" stroke="#111827" strokeWidth="2.6" />
+              {/* Spyglass Inner Navy Tube */}
+              <path d="M15 33 L17 52 L27 52 L29 33 Z" fill="#1e293b" stroke="#111827" strokeWidth="2.6" />
+              {/* Brass Eyepiece Ring */}
+              <rect x="15" y="49" width="14" height="5" rx="2" fill="#facc15" stroke="#111827" strokeWidth="2.2" />
+            </g>
+          ) : (
+            <g transform="translate(174, 38) rotate(8 20 26)">
+              {/* Flying Spinach Leaves Bursting Out */}
+              <path d="M10 12 C2 0, 14 -6, 18 8 Z" fill="#22c55e" strokeWidth="2.4" />
+              <path d="M22 10 C22 -5, 36 -2, 30 12 Z" fill="#16a34a" strokeWidth="2.4" />
+              <path d="M16 10 C12 -8, 28 -8, 24 10 Z" fill="#4ade80" strokeWidth="2.4" />
+              {/* Open Metal Lid */}
+              <ellipse cx="20" cy="11" rx="16" ry="4.5" fill="#cbd5e1" strokeWidth="2.6" />
+              <path d="M5 10 Q16 -2 32 4" fill="#94a3b8" strokeWidth="2.4" />
+              {/* Can Body */}
+              <path d="M4 11 L4 52 C4 57, 36 57, 36 52 L36 11 Z" fill="url(#spinachCan)" strokeWidth="3" />
+              {/* White Label Band */}
+              <path d="M4 22 L4 41 C14 44, 26 44, 36 41 L36 22 C26 25, 14 25, 4 22 Z" fill="#f8fafc" strokeWidth="2.2" />
+              {/* Spinach Leaf Emblem on Label */}
+              <path d="M20 26 C14 29, 14 37, 20 39 C26 37, 26 29, 20 26 Z" fill="#16a34a" strokeWidth="1.8" />
+            </g>
+          )}
           {/* Giant Fist Gripping Can */}
           <path
             d="M178 82 C188 76, 206 80, 206 94 C206 104, 192 108, 180 102 C173 98, 173 86, 178 82 Z"
@@ -322,7 +353,13 @@ export default function RetroMascot({
   soundEnabled = true,
   onToggleSound,
   onTestCelebration,
-  targetHitsToday = 0
+  targetHitsToday = 0,
+  dayLowAlertsEnabled = true,
+  onToggleDayLowAlerts,
+  onTestDayLowAlert,
+  onTestRiseFromLowAlert,
+  niftyOverview = null,
+  sensexOverview = null
 }) {
   const activeEvent = celebrationQueue[0] || null;
   const isCelebrating = Boolean(activeEvent);
@@ -395,7 +432,15 @@ export default function RetroMascot({
     const evId = activeEvent.uid || activeEvent.id || activeEvent.headline;
     if (soundEnabled && lastPlayedEventIdRef.current !== evId) {
       lastPlayedEventIdRef.current = evId;
-      playRetroTargetJingle(meta?.isGrand ? 'GRAND' : 'TARGET');
+      playRetroTargetJingle(
+        meta?.isRiseAlert
+          ? 'RISE_FROM_LOW'
+          : meta?.isAlert
+            ? 'DAY_LOW'
+            : meta?.isGrand
+              ? 'GRAND'
+              : 'TARGET'
+      );
     }
 
     const fullText = activeEvent.speech || meta?.headline || 'TARGET HIT!';
@@ -406,20 +451,21 @@ export default function RetroMascot({
           clearInterval(typeInterval);
           return prev;
         }
-        return prev + 2;
+        return prev + (meta?.isAlert ? 3 : 2);
       });
-    }, 24);
+    }, meta?.isAlert ? 16 : 24);
 
     if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
+    const dismissMs = meta?.autoDismissMs || 3000;
     dismissTimerRef.current = setTimeout(() => {
       if (onShiftCelebration) onShiftCelebration();
-    }, 3000);
+    }, dismissMs);
 
     return () => {
       clearInterval(typeInterval);
       if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
     };
-  }, [activeEvent, soundEnabled, meta?.isGrand, meta?.headline, onShiftCelebration]);
+  }, [activeEvent, soundEnabled, meta?.isAlert, meta?.isGrand, meta?.headline, meta?.autoDismissMs, onShiftCelebration]);
 
   // Escape key closes active celebration or mini menu
   useEffect(() => {
@@ -507,8 +553,11 @@ export default function RetroMascot({
 
   // BIG CELEBRATION MODE (Draggable anywhere too!)
   if (activeEvent) {
-    const fullSpeech = activeEvent.speech || meta.headline;
+    const fullSpeech = activeEvent.speech || activeEvent.headline || meta.headline;
     const shownSpeech = fullSpeech.slice(0, typedChars);
+    const isRise = Boolean(meta.isRiseAlert);
+    const displayBadge = activeEvent.badge || meta.badge;
+    const displayHeadline = activeEvent.headline || meta.headline;
 
     return (
       <div
@@ -521,19 +570,29 @@ export default function RetroMascot({
           className={`absolute ${alignLeft ? 'left-0' : 'right-0'} ${
             openBelow ? 'top-full mt-2' : 'bottom-full mb-2'
           } w-[360px] sm:w-[440px] rounded-md bg-slate-950 text-slate-100 p-4 sm:p-5 retro-pixel-font mascot-celebrate-enter ${
-            meta.isGrand ? 'retro-pixel-box-gold' : 'retro-pixel-box'
+            isRise
+              ? 'retro-pixel-box-orange'
+              : meta.isAlert
+                ? 'retro-pixel-box-cyan'
+                : meta.isGrand
+                  ? 'retro-pixel-box-gold'
+                  : 'retro-pixel-box'
           }`}
         >
           <div className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-slate-800">
             <div className="flex items-center gap-2 flex-wrap">
               <span
                 className={`px-2 py-0.5 text-xs font-black uppercase tracking-wider rounded-xs ${
-                  meta.isGrand
-                    ? 'bg-amber-400 text-slate-950'
-                    : 'bg-emerald-400 text-slate-950'
+                  isRise
+                    ? 'bg-orange-400 text-slate-950'
+                    : meta.isAlert
+                      ? 'bg-cyan-400 text-slate-950'
+                      : meta.isGrand
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-emerald-400 text-slate-950'
                 }`}
               >
-                {meta.badge}
+                {displayBadge}
               </span>
               {activeEvent.isTest && (
                 <span className="px-2 py-0.5 text-xs font-bold uppercase bg-indigo-500/30 text-indigo-200 border border-indigo-400/50">
@@ -557,21 +616,37 @@ export default function RetroMascot({
             </button>
           </div>
 
-          <div className="text-base sm:text-lg font-black tracking-wide text-emerald-300 mb-1.5">
-            {meta.headline}
+          <div
+            className={`text-base sm:text-lg font-black tracking-wide mb-1.5 ${
+              isRise ? 'text-orange-300' : meta.isAlert ? 'text-cyan-300' : 'text-emerald-300'
+            }`}
+          >
+            {displayHeadline}
           </div>
 
           <div className="text-sm sm:text-base leading-relaxed text-slate-100 font-bold min-h-[2.4em]">
             {shownSpeech}
             {typedChars < fullSpeech.length && (
-              <span className="inline-block w-2 h-4 bg-emerald-400 ml-1 animate-pulse align-middle" />
+              <span
+                className={`inline-block w-2 h-4 ml-1 animate-pulse align-middle ${
+                  isRise ? 'bg-orange-400' : meta.isAlert ? 'bg-cyan-400' : 'bg-emerald-400'
+                }`}
+              />
             )}
           </div>
 
           {activeEvent.subline && (
-            <div className="mt-3 px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 text-xs sm:text-sm font-bold text-amber-300 flex items-center justify-between gap-2">
+            <div
+              className={`mt-3 px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 text-xs sm:text-sm font-bold flex items-center justify-between gap-2 ${
+                isRise ? 'text-orange-200' : meta.isAlert ? 'text-cyan-200' : 'text-amber-300'
+              }`}
+            >
               <span className="truncate">{activeEvent.subline}</span>
-              <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+              {meta.isAlert ? (
+                <Anchor className={`w-4 h-4 shrink-0 ${isRise ? 'text-orange-400' : 'text-cyan-400'}`} />
+              ) : (
+                <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+              )}
             </div>
           )}
 
@@ -581,30 +656,36 @@ export default function RetroMascot({
               type="button"
               data-no-drag="true"
               onClick={() => onShiftCelebration && onShiftCelebration()}
-              className="px-3.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black uppercase cursor-pointer rounded-xs"
+              className={`px-3.5 py-1 text-slate-950 text-xs font-black uppercase cursor-pointer rounded-xs ${
+                isRise
+                  ? 'bg-orange-400 hover:bg-orange-300'
+                  : meta.isAlert
+                    ? 'bg-cyan-400 hover:bg-cyan-300'
+                    : 'bg-emerald-500 hover:bg-emerald-400'
+              }`}
             >
               OK
             </button>
           </div>
         </div>
 
-        {/* Big Celebrating Cartoon Popeye + Floating Stars */}
+        {/* Big Celebrating / Lookout Cartoon Popeye + Floating Icons */}
         <div className="relative mascot-celebrate-enter">
-          <span className="absolute -top-2 -left-3 text-amber-400 text-base font-black mascot-sparkle-1 pointer-events-none">
-            ★
+          <span className={`absolute -top-2 -left-3 text-base font-black mascot-sparkle-1 pointer-events-none ${isRise ? 'text-orange-300' : meta.isAlert ? 'text-cyan-300' : 'text-amber-400'}`}>
+            {isRise ? '▲' : meta.isAlert ? '▼' : '★'}
           </span>
-          <span className="absolute -top-3 right-2 text-emerald-400 text-lg font-black mascot-sparkle-2 pointer-events-none">
-            ✦
+          <span className={`absolute -top-3 right-2 text-lg font-black mascot-sparkle-2 pointer-events-none ${isRise ? 'text-rose-400' : meta.isAlert ? 'text-amber-400' : 'text-emerald-400'}`}>
+            {isRise ? '⚠' : meta.isAlert ? '⚓' : '✦'}
           </span>
-          <span className="absolute top-8 -left-4 text-emerald-500 text-sm font-black mascot-sparkle-3 pointer-events-none">
-            +₹
+          <span className={`absolute top-8 -left-4 text-sm font-black mascot-sparkle-3 pointer-events-none ${isRise ? 'text-orange-400' : meta.isAlert ? 'text-cyan-400' : 'text-emerald-500'}`}>
+            {isRise ? (activeEvent.milestone ? `+${activeEvent.milestone}%` : 'UP') : meta.isAlert ? 'LOW' : '+₹'}
           </span>
-          <span className="absolute top-6 -right-3 text-amber-400 text-sm font-black mascot-sparkle-1 pointer-events-none">
-            ★
+          <span className={`absolute top-6 -right-3 text-sm font-black mascot-sparkle-1 pointer-events-none ${isRise ? 'text-orange-300' : meta.isAlert ? 'text-cyan-300' : 'text-amber-400'}`}>
+            {isRise ? '▲' : meta.isAlert ? '▼' : '★'}
           </span>
 
           <div className="mascot-flex-bounce">
-            <PopeyeCartoonCharacter celebrating={true} frame={animFrame} blink={false} size={184} />
+            <PopeyeCartoonCharacter celebrating={true} alertMode={Boolean(meta.isAlert)} frame={animFrame} blink={false} size={184} />
           </div>
         </div>
       </div>
@@ -644,13 +725,76 @@ export default function RetroMascot({
           </div>
 
           {targetHitsToday > 0 && (
-            <div className="mb-3 px-3 py-1.5 rounded-lg bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-xs font-bold flex items-center justify-between">
+            <div className="mb-2.5 px-3 py-1.5 rounded-lg bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-xs font-bold flex items-center justify-between">
               <span>Live Targets Hit Today:</span>
               <span className="font-black text-sm text-emerald-200">{targetHitsToday}</span>
             </div>
           )}
 
+          {/* Today's Floating Lowest-ATM Straddle Day Lows */}
+          <div className="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-cyan-500/40 text-xs space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-cyan-300">
+              <Anchor className="w-3 h-3" />
+              <span>Straddle Day Lows (ATM)</span>
+            </div>
+            {[
+              { label: 'NIFTY', ov: niftyOverview },
+              { label: 'SENSEX', ov: sensexOverview }
+            ].map(({ label, ov }) => {
+              const dl = Number(ov?.lowest_atm_straddle_day_low || 0);
+              const ltp = Number(ov?.lowest_atm_straddle_ltp || 0);
+              const stk = Number(ov?.lowest_atm_straddle_day_low_strike || 0);
+              const t = ov?.lowest_atm_straddle_day_low_time || '';
+              const risePct = dl > 0 && ltp > dl ? ((ltp - dl) / dl) * 100 : 0;
+              return (
+                <div key={label} className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-slate-300">
+                    {label}{stk > 0 ? ` ${stk}` : ''}
+                  </span>
+                  {dl > 0 ? (
+                    <span className="tabular-nums font-black flex items-center gap-1.5">
+                      <span className="text-cyan-200">
+                        ₹{dl.toFixed(2)}{t ? ` · ${t.slice(0, 5)}` : ''}
+                      </span>
+                      {risePct >= 1 && (
+                        <span className={risePct >= 10 ? 'text-orange-300' : 'text-slate-400 font-bold'}>
+                          +{risePct.toFixed(1)}%
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500 font-medium">Waiting live</span>
+                  )}
+                </div>
+              );
+            })}
+            <div className="pt-1 border-t border-slate-800 text-[9.5px] font-semibold text-slate-400">
+              Alerts: Fresh Day Low · +10% / +20% / +30% off DL
+            </div>
+          </div>
+
           <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              data-no-drag="true"
+              onClick={() => {
+                if (onToggleDayLowAlerts) onToggleDayLowAlerts();
+              }}
+              className={`w-full py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                dayLowAlertsEnabled
+                  ? 'bg-slate-900 border-cyan-500/50 text-cyan-200 hover:bg-slate-800'
+                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:bg-slate-800'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                {dayLowAlertsEnabled ? <Bell className="w-4 h-4 text-cyan-400" /> : <BellOff className="w-4 h-4 text-slate-500" />}
+                <span>Day Low Alerts (1m)</span>
+              </span>
+              <span className={dayLowAlertsEnabled ? 'text-cyan-400 font-black' : 'text-rose-400 font-black'}>
+                {dayLowAlertsEnabled ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
             <button
               type="button"
               data-no-drag="true"
@@ -684,6 +828,38 @@ export default function RetroMascot({
               <Sparkles className="w-4 h-4" />
               <span>Test Celebration</span>
             </button>
+
+            {(onTestDayLowAlert || onTestRiseFromLowAlert) && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {onTestDayLowAlert && (
+                  <button
+                    type="button"
+                    data-no-drag="true"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onTestDayLowAlert();
+                    }}
+                    className="py-2 px-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-[11px] font-black flex items-center justify-center gap-1 transition-colors cursor-pointer shadow-sm"
+                  >
+                    <Anchor className="w-3 h-3" />
+                    <span>Test Day Low</span>
+                  </button>
+                )}
+                {onTestRiseFromLowAlert && (
+                  <button
+                    type="button"
+                    data-no-drag="true"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onTestRiseFromLowAlert();
+                    }}
+                    className="py-2 px-2 rounded-lg bg-orange-400 hover:bg-orange-300 text-slate-950 text-[11px] font-black flex items-center justify-center gap-1 transition-colors cursor-pointer shadow-sm"
+                  >
+                    <span>▲ Test +10/20/30%</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <button
               type="button"

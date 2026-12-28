@@ -291,6 +291,50 @@ body {
     0 10px 30px rgba(245, 158, 11, 0.35);
 }
 
+.retro-pixel-box-cyan {
+  box-shadow:
+    0 -3px 0 0 #22d3ee,
+    0 3px 0 0 #22d3ee,
+    -3px 0 0 0 #22d3ee,
+    3px 0 0 0 #22d3ee,
+    0 10px 30px rgba(34, 211, 238, 0.38);
+}
+
+.retro-pixel-box-orange {
+  box-shadow:
+    0 -3px 0 0 #f97316,
+    0 3px 0 0 #f97316,
+    -3px 0 0 0 #f97316,
+    3px 0 0 0 #f97316,
+    0 10px 30px rgba(249, 115, 22, 0.42);
+}
+
+@keyframes dayLowBadgeGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55), 0 0 10px rgba(245, 158, 11, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.18), 0 0 18px rgba(34, 211, 238, 0.65);
+  }
+}
+
+.day-low-badge-glow {
+  animation: dayLowBadgeGlow 1.6s ease-in-out infinite;
+}
+
+@keyframes riseFromLowGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.55), 0 0 10px rgba(249, 115, 22, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(244, 63, 94, 0.2), 0 0 18px rgba(249, 115, 22, 0.7);
+  }
+}
+
+.rise-from-low-badge-glow {
+  animation: riseFromLowGlow 1.4s ease-in-out infinite;
+}
+
 @keyframes mascotIdleBob {
   0%, 100% { transform: translateY(0px); }
   50% { transform: translateY(-3px); }

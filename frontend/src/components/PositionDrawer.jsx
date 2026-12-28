@@ -310,6 +310,9 @@ export default function PositionDrawer({
   globalTargetPct = 100,
   globalSlPct = 100,
   onSetGlobalTargetSL,
+  globalAtmRule = null,
+  onSetGlobalAtmRule,
+  activeInstrument = 'NIFTY',
   onOpenMtmChart,
   onOpenPayoff,
   apiBase = '',
@@ -349,6 +352,13 @@ export default function PositionDrawer({
   const [showSlModal, setShowSlModal] = useState(false);
   const [slInput, setSlInput] = useState('');
   const [slPct, setSlPct] = useState(100);
+  const [showAtmModal, setShowAtmModal] = useState(false);
+  const [atmInstrument, setAtmInstrument] = useState('NIFTY');
+  const [atmDirection, setAtmDirection] = useState('BELOW');
+  const [atmTriggerInput, setAtmTriggerInput] = useState('');
+  const [atmPctMode, setAtmPctMode] = useState('100'); // '25' | '50' | '100' | 'custom'
+  const [atmCustomPctInput, setAtmCustomPctInput] = useState('75');
+  const [atmScope, setAtmScope] = useState('ALL'); // 'ALL' | 'INDEX'
   const [isMtmHidden, setIsMtmHidden] = useState(() => {
     try {
       return localStorage.getItem('optalgoflow_hide_mtm') === 'true';
@@ -1095,6 +1105,89 @@ export default function PositionDrawer({
               >
                 <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
                 <span>🛑 SL</span>
+              </button>
+            )}
+          </div>
+
+          {/* ATM Price Auto-Book Button Beside SL */}
+          <div className="flex items-center whitespace-nowrap">
+            {globalAtmRule?.enabled && globalAtmRule?.trigger_price !== null && globalAtmRule?.trigger_price !== undefined ? (
+              <div className={`flex items-center rounded-lg px-2 py-0.5 text-xs font-bold shadow-xs border ${
+                globalAtmRule.direction === 'ABOVE'
+                  ? 'bg-orange-50 text-orange-800 border-orange-300'
+                  : 'bg-indigo-50 text-indigo-800 border-indigo-300'
+              }`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (readOnly) return;
+                    const pctNum = Number(globalAtmRule.pct || 100);
+                    setAtmInstrument(globalAtmRule.instrument || activeInstrument || 'NIFTY');
+                    setAtmDirection(globalAtmRule.direction || 'BELOW');
+                    setAtmTriggerInput(String(globalAtmRule.trigger_price));
+                    setAtmScope(globalAtmRule.scope || 'ALL');
+                    if ([25, 50, 100].includes(pctNum)) {
+                      setAtmPctMode(String(pctNum));
+                    } else {
+                      setAtmPctMode('custom');
+                      setAtmCustomPctInput(String(pctNum));
+                    }
+                    setShowAtmModal(true);
+                  }}
+                  disabled={readOnly}
+                  className="flex items-center gap-1 hover:underline cursor-pointer disabled:cursor-not-allowed"
+                  title="Click to adjust ATM Price auto-book rule"
+                >
+                  <Activity className={`w-3.5 h-3.5 ${globalAtmRule.direction === 'ABOVE' ? 'text-orange-600' : 'text-indigo-600'}`} />
+                  <span>
+                    {globalAtmRule.instrument} ATM {globalAtmRule.direction === 'ABOVE' ? '≥' : '≤'} ₹{Number(globalAtmRule.trigger_price).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ({globalAtmRule.pct}%{globalAtmRule.scope === 'INDEX' ? ` ${globalAtmRule.instrument}` : ''})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={readOnly}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onSetGlobalAtmRule) onSetGlobalAtmRule({ ...globalAtmRule, enabled: false, trigger_price: null });
+                  }}
+                  className="ml-1.5 p-0.5 hover:bg-black/10 rounded cursor-pointer disabled:opacity-40"
+                  title="Cancel ATM Price auto-book rule"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (readOnly) return;
+                  const initInst = globalAtmRule?.instrument || activeInstrument || 'NIFTY';
+                  const initOv = initInst === 'SENSEX' ? sensexOverview : niftyOverview;
+                  const livePrice = Number(initOv?.lowest_atm_straddle_ltp ?? initOv?.atm_straddle_ltp ?? 0);
+                  const initDir = globalAtmRule?.direction || 'BELOW';
+                  const pctNum = Number(globalAtmRule?.pct || 100);
+                  setAtmInstrument(initInst);
+                  setAtmDirection(initDir);
+                  setAtmScope(globalAtmRule?.scope || 'ALL');
+                  setAtmTriggerInput(
+                    livePrice > 0
+                      ? String(Math.max(1, Math.round((initDir === 'ABOVE' ? livePrice + 20 : livePrice - 20) * 100) / 100))
+                      : ''
+                  );
+                  if ([25, 50, 100].includes(pctNum)) {
+                    setAtmPctMode(String(pctNum));
+                  } else {
+                    setAtmPctMode('custom');
+                    setAtmCustomPctInput(String(pctNum));
+                  }
+                  setShowAtmModal(true);
+                }}
+                disabled={readOnly}
+                title={readOnly ? viewOnlyTitle : 'Auto book 25%, 50%, Custom % or 100% when Lowest ATM Straddle Price reaches a level'}
+                className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-300 rounded-lg transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Activity className="w-3.5 h-3.5 text-indigo-600" />
+                <span>ATM Book</span>
               </button>
             )}
           </div>
@@ -3017,6 +3110,327 @@ export default function PositionDrawer({
           </div>
         </div>
       )}
+
+      {/* ATM Price Auto-Book Configuration Modal */}
+      {showAtmModal && (() => {
+        const selectedOv = atmInstrument === 'SENSEX' ? sensexOverview : niftyOverview;
+        const liveAtmStrike = selectedOv?.lowest_atm_strike || selectedOv?.atm_strike || null;
+        const liveAtmPriceRaw = Number(selectedOv?.lowest_atm_straddle_ltp ?? selectedOv?.atm_straddle_ltp ?? 0);
+        const hasLiveAtmPrice = Number.isFinite(liveAtmPriceRaw) && liveAtmPriceRaw > 0;
+        const liveAtmCe = Number(selectedOv?.lowest_atm_ce_ltp ?? selectedOv?.atm_ce_ltp ?? 0);
+        const liveAtmPe = Number(selectedOv?.lowest_atm_pe_ltp ?? selectedOv?.atm_pe_ltp ?? 0);
+
+        const parsedTrigger = parseFloat(atmTriggerInput);
+        const isTriggerValid = Number.isFinite(parsedTrigger) && parsedTrigger > 0;
+        const wouldTriggerNow =
+          hasLiveAtmPrice &&
+          isTriggerValid &&
+          (atmDirection === 'BELOW' ? liveAtmPriceRaw <= parsedTrigger : liveAtmPriceRaw >= parsedTrigger);
+
+        const parsedCustomPct = parseInt(atmCustomPctInput, 10);
+        const effectivePct =
+          atmPctMode === 'custom'
+            ? (Number.isFinite(parsedCustomPct) ? Math.max(1, Math.min(100, parsedCustomPct)) : 0)
+            : Number(atmPctMode);
+
+        const scopedPos = atmScope === 'INDEX'
+          ? positions.filter((p) => String(p.instrument || '').toUpperCase() === atmInstrument)
+          : positions;
+        const previewLots = scopedPos.reduce((acc, p) => {
+          const totalLots = Math.abs(Number(p.lots || 0));
+          if (totalLots <= 0 || effectivePct <= 0) return acc;
+          const lotsToClose = effectivePct >= 100
+            ? totalLots
+            : Math.min(totalLots, Math.max(1, Math.floor((totalLots * effectivePct) / 100 + 0.5)));
+          return acc + lotsToClose;
+        }, 0);
+        const totalScopedLots = scopedPos.reduce((acc, p) => acc + Math.abs(Number(p.lots || 0)), 0);
+        const opSymbol = atmDirection === 'ABOVE' ? '≥' : '≤';
+        const nudgeSteps = atmDirection === 'ABOVE' ? [5, 10, 20, 50] : [-5, -10, -20, -50];
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+            <div className="bg-white rounded-2xl shadow-2xl border border-indigo-200 w-full max-w-sm p-5 space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-indigo-100">
+                <div className="flex items-center gap-2">
+                  <div className="p-2 bg-indigo-100 text-indigo-700 rounded-xl">
+                    <Activity className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">ATM Price Auto-Book</h3>
+                    <p className="text-[11px] text-slate-500">One-shot book by Lowest Straddle ATM Price</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAtmModal(false)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Instrument Selector + Live Lowest ATM Price Readout */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {['NIFTY', 'SENSEX'].map((inst) => (
+                    <button
+                      key={inst}
+                      type="button"
+                      onClick={() => {
+                        setAtmInstrument(inst);
+                        const ov = inst === 'SENSEX' ? sensexOverview : niftyOverview;
+                        const lp = Number(ov?.lowest_atm_straddle_ltp ?? ov?.atm_straddle_ltp ?? 0);
+                        if (lp > 0) {
+                          setAtmTriggerInput(String(Math.max(1, Math.round((atmDirection === 'ABOVE' ? lp + 20 : lp - 20) * 100) / 100)));
+                        }
+                      }}
+                      className={`py-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                        atmInstrument === inst
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-300'
+                      }`}
+                    >
+                      {inst}
+                    </button>
+                  ))}
+                </div>
+                <div className="bg-indigo-50/70 border border-indigo-200/80 rounded-xl px-3 py-2 text-xs text-indigo-900 flex items-center justify-between">
+                  <div>
+                    <span className="font-semibold">Lowest ATM: </span>
+                    <span className="font-bold tabular-nums">{liveAtmStrike ? liveAtmStrike.toLocaleString('en-IN') : '--'}</span>
+                    {hasLiveAtmPrice && liveAtmCe > 0 && liveAtmPe > 0 && (
+                      <div className="text-[10px] text-indigo-600 tabular-nums mt-0.5">
+                        CE ₹{liveAtmCe.toFixed(2)} + PE ₹{liveAtmPe.toFixed(2)}
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[10px] text-indigo-500 font-semibold uppercase tracking-wide">ATM Price</div>
+                    <div className="text-sm font-black tabular-nums text-indigo-800">
+                      {hasLiveAtmPrice ? `₹${liveAtmPriceRaw.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '--'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Direction Toggle (<= Decay/Target or >= Spike/SL) */}
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Trigger Condition</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAtmDirection('BELOW')}
+                    className={`py-2 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                      atmDirection === 'BELOW'
+                        ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300'
+                    }`}
+                  >
+                    ≤ Falls To (Target)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAtmDirection('ABOVE')}
+                    className={`py-2 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                      atmDirection === 'ABOVE'
+                        ? 'bg-rose-600 text-white border-rose-700 shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-rose-50 hover:border-rose-300'
+                    }`}
+                  >
+                    ≥ Rises To (SL)
+                  </button>
+                </div>
+              </div>
+
+              {/* Trigger Level Input + Quick Relative Presets */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-semibold text-slate-600 uppercase tracking-wider block">
+                  Trigger ATM Price (₹)
+                </label>
+                <div className="relative">
+                  <span className={`absolute left-3 top-1/2 -translate-y-1/2 font-bold text-sm ${atmDirection === 'ABOVE' ? 'text-rose-600' : 'text-emerald-600'}`}>
+                    {opSymbol} ₹
+                  </span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    placeholder="e.g. 180"
+                    value={atmTriggerInput}
+                    onChange={(e) => setAtmTriggerInput(e.target.value)}
+                    className="w-full pl-14 pr-3 py-2 bg-slate-50 border border-slate-300 focus:border-indigo-500 focus:bg-white rounded-xl text-sm font-bold tabular-nums text-slate-900 outline-none transition-all"
+                  />
+                </div>
+                {hasLiveAtmPrice && (
+                  <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                    {nudgeSteps.map((delta) => {
+                      const val = Math.max(1, Math.round((liveAtmPriceRaw + delta) * 100) / 100);
+                      return (
+                        <button
+                          key={delta}
+                          type="button"
+                          onClick={() => setAtmTriggerInput(String(val))}
+                          className="py-1 text-[11px] font-bold rounded-lg border bg-slate-50 border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-300 cursor-pointer transition-colors"
+                          title={`Set trigger to ₹${val.toFixed(2)}`}
+                        >
+                          {delta > 0 ? `+${delta}` : delta} pts
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {wouldTriggerNow && (
+                  <div className="flex items-start gap-1.5 rounded-lg bg-amber-50 border border-amber-300 px-2.5 py-1.5 text-[11px] text-amber-800 font-medium">
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Current ATM Price (₹{liveAtmPriceRaw.toFixed(2)}) already meets <b>{opSymbol} ₹{parsedTrigger.toFixed(2)}</b> — saving will trigger immediately!
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Scope Toggle (All Positions vs Selected Index Only) */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Positions Scope</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAtmScope('ALL')}
+                    className={`py-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                      atmScope === 'ALL'
+                        ? 'bg-slate-800 text-white border-slate-900 shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Positions
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAtmScope('INDEX')}
+                    className={`py-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                      atmScope === 'INDEX'
+                        ? 'bg-slate-800 text-white border-slate-900 shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {atmInstrument} Only
+                  </button>
+                </div>
+              </div>
+
+              {/* Book Percentage Selector (25% / 50% / 100% / Custom %) */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">Position To Book:</span>
+                  <span className="text-xs font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                    {effectivePct > 0 ? `${effectivePct}%` : '--'} of {atmScope === 'INDEX' ? atmInstrument : 'All'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[
+                    { key: '25', label: '25%' },
+                    { key: '50', label: '50%' },
+                    { key: '100', label: '100%' },
+                    { key: 'custom', label: 'Custom' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setAtmPctMode(opt.key)}
+                      className={`py-2 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                        atmPctMode === opt.key
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-300'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {atmPctMode === 'custom' && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <span className="text-[11px] font-semibold text-slate-600">Custom % (1–100):</span>
+                    <div className="relative flex-1">
+                      <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        step="1"
+                        placeholder="e.g. 35"
+                        value={atmCustomPctInput}
+                        onChange={(e) => setAtmCustomPctInput(e.target.value)}
+                        className="w-full px-3 py-1.5 pr-7 bg-slate-50 border border-indigo-300 focus:border-indigo-500 focus:bg-white rounded-lg text-xs font-bold tabular-nums text-slate-900 outline-none"
+                      />
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">%</span>
+                    </div>
+                  </div>
+                )}
+                <p className="text-[10px] text-slate-500 italic">
+                  {scopedPos.length === 0
+                    ? `No open ${atmScope === 'INDEX' ? atmInstrument + ' ' : ''}positions right now. Rule will stay armed until positions are open.`
+                    : `Will book ~${previewLots} of ${totalScopedLots} open lot(s) across ${scopedPos.length} leg(s) (shorts exited first, min 1 lot/leg).`}
+                </p>
+              </div>
+
+              <div className="flex gap-2 pt-2 border-t border-slate-100">
+                {globalAtmRule?.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onSetGlobalAtmRule) onSetGlobalAtmRule({ ...globalAtmRule, enabled: false, trigger_price: null });
+                      setShowAtmModal(false);
+                    }}
+                    className="py-2 px-3 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl cursor-pointer transition-colors"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAtmModal(false)}
+                  className="flex-1 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isTriggerValid) {
+                      alert('Please enter a valid positive ATM Price trigger level (e.g. 180).');
+                      return;
+                    }
+                    if (effectivePct < 1 || effectivePct > 100) {
+                      alert('Please enter a valid Custom % between 1 and 100.');
+                      return;
+                    }
+                    if (onSetGlobalAtmRule) {
+                      onSetGlobalAtmRule({
+                        enabled: true,
+                        instrument: atmInstrument,
+                        direction: atmDirection,
+                        trigger_price: Math.round(parsedTrigger * 100) / 100,
+                        pct: effectivePct,
+                        scope: atmScope
+                      });
+                      setShowAtmModal(false);
+                    }
+                  }}
+                  className={`flex-1 py-2 text-xs font-bold text-white rounded-xl shadow-sm cursor-pointer transition-all active:scale-95 ${
+                    wouldTriggerNow
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : atmDirection === 'ABOVE'
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  Save ({effectivePct > 0 ? `${effectivePct}%` : '--'})
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
