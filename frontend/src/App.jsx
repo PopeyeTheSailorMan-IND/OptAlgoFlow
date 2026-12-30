@@ -10,6 +10,7 @@ import VwapBreakdownView from './components/VwapBreakdownView';
 import GreeksHedgeView from './components/GreeksHedgeView';
 import NiftyMartingaleView from './components/NiftyMartingaleView';
 import DeltaNeutralView from './components/DeltaNeutralView';
+import RS555View from './components/RS555View';
 import MarketBiasView from './components/MarketBiasView';
 import MtmChartModal from './components/MtmChartModal';
 import PayoffAnalyzer from './components/PayoffAnalyzer';
@@ -589,6 +590,7 @@ export default function App() {
   const [niftyMartingaleData, setNiftyMartingaleData] = useState(null);
   const [deltaNeutralNiftyData, setDeltaNeutralNiftyData] = useState(null);
   const [deltaNeutralSensexData, setDeltaNeutralSensexData] = useState(null);
+  const [rs555Data, setRs555Data] = useState(null);
   const [marketBiasData, setMarketBiasData] = useState(null);
 
   const wsRef = useRef(null);
@@ -1108,6 +1110,7 @@ export default function App() {
       if (msg.delta_neutral_nifty) setDeltaNeutralNiftyData(msg.delta_neutral_nifty);
       else if (msg.delta_neutral) setDeltaNeutralNiftyData(msg.delta_neutral);
       if (msg.delta_neutral_sensex) setDeltaNeutralSensexData(msg.delta_neutral_sensex);
+      if (msg.rs555) setRs555Data(msg.rs555);
       if (msg.market_bias) {
         setMarketBiasData((prev) => {
           const incoming = msg.market_bias;
@@ -2811,6 +2814,36 @@ export default function App() {
                 )}
               </button>
               <button
+                onClick={async () => {
+                  setActiveTab('rs555');
+                  try {
+                    const res = await fetch(`${API_BASE}/api/rs555/status`);
+                    if (res.ok) setRs555Data(await res.json());
+                  } catch { /* ignore */ }
+                }}
+                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'rs555'
+                    ? 'bg-gradient-to-r from-teal-600 to-cyan-600 text-white shadow-xs font-black ring-1 ring-teal-300'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5 text-teal-300" />
+                <span>RS555</span>
+                {rs555Data?.pending_action && (
+                  <span className="bg-amber-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black animate-pulse">
+                    APPROVE
+                  </span>
+                )}
+                {!rs555Data?.pending_action && rs555Data?.is_active && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
+                )}
+                {!rs555Data?.pending_action && (rs555Data?.open_lots || 0) > 0 && (
+                  <span className="bg-emerald-400 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
+                    {rs555Data?.open_lots}L
+                  </span>
+                )}
+              </button>
+              <button
                 onClick={() => setActiveTab('greeks')}
                 className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg transition-all ${
                   activeTab === 'greeks'
@@ -3065,6 +3098,24 @@ export default function App() {
               onSquareOffAll={() => handleSquareOffDeltaNeutral('SENSEX')}
               onBookPosition={(mode, value) => handleBookDeltaNeutral('SENSEX', mode, value)}
               onUpdateConfig={(cfg) => handleUpdateDeltaNeutralConfig('SENSEX', cfg)}
+              showToast={showToast}
+            />
+          </div>
+        ) : activeTab === 'rs555' ? (
+          <div className="font-scope font-scope-strategy">
+            <RS555View
+              rs555Data={rs555Data}
+              apiBase={API_BASE}
+              onRefresh={async (statusOverride = null) => {
+                if (statusOverride) {
+                  setRs555Data(statusOverride);
+                  return;
+                }
+                try {
+                  const res = await fetch(`${API_BASE}/api/rs555/status`);
+                  if (res.ok) setRs555Data(await res.json());
+                } catch { /* ignore */ }
+              }}
               showToast={showToast}
             />
           </div>

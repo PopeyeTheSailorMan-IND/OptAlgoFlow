@@ -56,6 +56,7 @@ from delta_neutral_engine import (
     delta_neutral_engines,
     get_delta_neutral_engine,
 )
+from rs555_engine import rs555_engine
 from mtm_recorder import mtm_recorder
 from market_bias_engine import market_bias_engine
 from coach_watchdog import coach_watchdog
@@ -105,6 +106,7 @@ async def _complete_fyers_connection(access_token: str):
                 asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                 asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
                 asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                asyncio.to_thread(rs555_engine.sync_with_fyers, fyers_client_wrapper),
                 return_exceptions=True,
             )
         else:
@@ -261,6 +263,7 @@ async def _init_fyers_connection():
                     asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                     asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
                     asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                    asyncio.to_thread(rs555_engine.sync_with_fyers, fyers_client_wrapper),
                     return_exceptions=True,
                 )
     except Exception as e:
@@ -506,6 +509,7 @@ async def background_tick_stream():
                             asyncio.to_thread(rangeflow_engine.sync_with_fyers, fyers_client_wrapper),
                             asyncio.to_thread(sensex_vwap_engine.sync_with_fyers, fyers_client_wrapper),
                             asyncio.to_thread(nifty_martingale_engine.sync_with_fyers, fyers_client_wrapper),
+                            asyncio.to_thread(rs555_engine.sync_with_fyers, fyers_client_wrapper),
                             return_exceptions=True,
                         ))
 
@@ -550,6 +554,17 @@ async def background_tick_stream():
                     if (now - last_err_log_at) >= 5.0:
                         last_err_log_at = now
                         print(f"[Stream] DeltaNeutral ({dn_inst}) tick error: {e}")
+
+            # Feed Live Spot Ticks into RS555 Rolling Straddle Engine
+            for rs_inst in ("NIFTY", "SENSEX"):
+                rs_spot = option_chain_engine.spot_prices.get(rs_inst)
+                if rs_spot:
+                    try:
+                        await rs555_engine.on_spot_tick(rs_inst, rs_spot)
+                    except Exception as e:
+                        if (now - last_err_log_at) >= 5.0:
+                            last_err_log_at = now
+                            print(f"[Stream] RS555 ({rs_inst}) tick error: {e}")
             
             # Build current price map for position updates (active chain + extra OTM position/hedge ticks)
             price_map = dict(option_chain_engine.extra_symbol_ltps)
@@ -768,6 +783,7 @@ async def background_tick_stream():
                 vwap_active = bool(sensex_vwap_engine.is_active or any(sensex_vwap_engine.positions.values()) or sensex_vwap_engine.is_simulation)
                 dn_nifty_active = bool(nifty_delta_neutral_engine.is_active or nifty_delta_neutral_engine.has_open_legs())
                 dn_sensex_active = bool(sensex_delta_neutral_engine.is_active or sensex_delta_neutral_engine.has_open_legs())
+                rs555_active = bool(rs555_engine.is_active or rs555_engine.active_straddles or rs555_engine.pending_action)
 
                 payload_dict = {
                     "type": "TICK_UPDATE",
@@ -843,6 +859,8 @@ async def background_tick_stream():
                     payload_dict["delta_neutral_nifty"] = nifty_delta_neutral_engine.get_status()
                 if include_strategy_full or dn_sensex_active:
                     payload_dict["delta_neutral_sensex"] = sensex_delta_neutral_engine.get_status()
+                if include_strategy_full or rs555_active:
+                    payload_dict["rs555"] = rs555_engine.get_status()
                 cur_alerts_cnt = len(coach_watchdog._recent_alerts)
                 include_bias_alerts = include_slow_full or (cur_alerts_cnt != last_bias_alerts_count)
                 if include_bias_alerts:
@@ -1819,6 +1837,70 @@ async def test_bias_telegram():
         "• Global per-order Telegram spam remains OFF."
     )
     return {"success": ok, "error": None if ok else "Telegram API rejected the message."}
+
+# ==============================================================================
+# RS555 (Rolling Straddle 5-5-5) STRATEGY REST ENDPOINTS
+# ==============================================================================
+@app.get("/api/rs555/status")
+async def get_rs555_status():
+    return rs555_engine.get_status()
+
+@app.post("/api/rs555/start")
+async def start_rs555(payload: Dict[str, Any] = None):
+    if fyers_client_wrapper.is_connected:
+        await asyncio.to_thread(rs555_engine.sync_with_fyers, fyers_client_wrapper)
+    return rs555_engine.start(config_updates=payload or None)
+
+@app.post("/api/rs555/stop")
+async def stop_rs555():
+    return rs555_engine.stop()
+
+@app.post("/api/rs555/config")
+async def update_rs555_config(payload: Dict[str, Any]):
+    return rs555_engine.update_config(payload or {})
+
+@app.post("/api/rs555/sync-ema")
+async def sync_rs555_ema():
+    if not fyers_client_wrapper.is_connected:
+        return {"success": False, "message": "FYERS is not connected.", "status": rs555_engine.get_status()}
+    ok = await asyncio.to_thread(rs555_engine.sync_with_fyers, fyers_client_wrapper)
+    return {"success": ok, "message": "1m 50 EMA synced from FYERS." if ok else "Failed to sync 1m candles.", "status": rs555_engine.get_status()}
+
+@app.post("/api/rs555/approve")
+async def approve_rs555_action():
+    return await rs555_engine.approve_pending_action()
+
+@app.post("/api/rs555/skip")
+async def skip_rs555_action():
+    return rs555_engine.skip_pending_action()
+
+@app.post("/api/rs555/manual-roll")
+async def manual_roll_rs555(payload: Dict[str, Any]):
+    direction = str((payload or {}).get("direction", "")).upper()
+    return await rs555_engine.manual_roll(direction)
+
+@app.post("/api/rs555/book-strike")
+async def book_rs555_strike(payload: Dict[str, Any]):
+    strike = int((payload or {}).get("strike", 0))
+    return await rs555_engine.book_single_strike(strike)
+
+@app.post("/api/rs555/square-off")
+async def square_off_rs555():
+    return await rs555_engine.square_off_all(reason="MANUAL_SQUARE_OFF", mark_eod=False)
+
+@app.post("/api/rs555/reset-day")
+async def reset_rs555_day():
+    return rs555_engine.reset_day()
+
+@app.get("/api/rs555/export-csv")
+async def export_rs555_csv():
+    csv_text = rs555_engine.export_trade_logs_csv()
+    filename = f"RS555_trades_{rs555_engine.session_date}.csv"
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 @app.websocket("/ws/stream")
 async def websocket_stream(websocket: WebSocket):
