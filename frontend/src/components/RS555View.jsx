@@ -83,7 +83,7 @@ export default function RS555View({
     entry_time: cfg.entry_time ?? '09:15:20',
     bias_time: cfg.bias_time ?? '09:20:00',
     eod_exit_time: cfg.eod_exit_time ?? '15:15:00',
-    max_rolls_per_day: cfg.max_rolls_per_day ?? 8,
+    max_rolls_per_day: cfg.max_rolls_per_day ?? 0,
     cooldown_seconds: cfg.cooldown_seconds ?? 0,
     roll_sequence: cfg.roll_sequence ?? 'ADD_FIRST',
     kill_switch_sl_mtm: cfg.kill_switch_sl_mtm ? Math.abs(cfg.kill_switch_sl_mtm) : '',
@@ -103,7 +103,7 @@ export default function RS555View({
         entry_time: cfg.entry_time ?? '09:15:20',
         bias_time: cfg.bias_time ?? '09:20:00',
         eod_exit_time: cfg.eod_exit_time ?? '15:15:00',
-        max_rolls_per_day: cfg.max_rolls_per_day ?? 8,
+        max_rolls_per_day: cfg.max_rolls_per_day ?? 0,
         cooldown_seconds: cfg.cooldown_seconds ?? 0,
         roll_sequence: cfg.roll_sequence ?? 'ADD_FIRST',
         kill_switch_sl_mtm: cfg.kill_switch_sl_mtm ? Math.abs(cfg.kill_switch_sl_mtm) : '',
@@ -521,11 +521,31 @@ export default function RS555View({
               <input type="number" step="0.5" min="0" value={form.ema_buffer_pts} onChange={(e) => setForm({ ...form, ema_buffer_pts: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold" />
             </label>
-            <label className="space-y-1">
-              <span className="font-bold text-slate-500">Max Rolls / Day</span>
-              <input type="number" min="0" value={form.max_rolls_per_day} onChange={(e) => setForm({ ...form, max_rolls_per_day: e.target.value })}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold" />
-            </label>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500">Max Rolls / Day</span>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, max_rolls_per_day: String(form.max_rolls_per_day) === '0' ? 8 : 0 })}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-black border transition-colors ${
+                    String(form.max_rolls_per_day) === '0'
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 text-slate-500 border-slate-300 hover:bg-slate-100'
+                  }`}
+                  title="Toggle Unlimited Rolls (0 = ∞)"
+                >
+                  ∞ Unlimited
+                </button>
+              </div>
+              {String(form.max_rolls_per_day) === '0' ? (
+                <div className="w-full rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-bold text-indigo-700">
+                  ∞ Unlimited (0)
+                </div>
+              ) : (
+                <input type="number" min="0" value={form.max_rolls_per_day} onChange={(e) => setForm({ ...form, max_rolls_per_day: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold" placeholder="0 = Unlimited" />
+              )}
+            </div>
             <label className="space-y-1">
               <span className="font-bold text-slate-500">Cooldown (sec)</span>
               <input type="number" min="0" value={form.cooldown_seconds} onChange={(e) => setForm({ ...form, cooldown_seconds: e.target.value })}
@@ -982,8 +1002,9 @@ export default function RS555View({
             <div className="space-y-2 text-xs text-slate-700 leading-relaxed">
               <p><b>1. Schedule:</b> Mon/Tue/Fri → <b>NIFTY</b> (50-pt step) | Wed/Thu → <b>SENSEX</b> (100-pt step).</p>
               <p><b>2. Opening Entry (09:15:20):</b> Sell 3 straddles (5 lots each = 15 lots): <code>ATM - step</code>, <code>ATM</code>, <code>ATM + step</code>. Save <code>anchor = ATM</code>.</p>
-              <p><b>3. Bias Add (09:20:00):</b> Compare latest 1m close vs <b>1-min 50 EMA</b>. If above → sell <code>ATM + 2×step</code> (Bullish). If below → sell <code>ATM - 2×step</code> (Bearish). Total = <b>20 lots</b>.</p>
-              <p><b>4. Rolling Rule (Option 3 — 1-min Candle Close):</b><br />
+              <p><b>3. Bias Add (09:20:00):</b> Compare latest 1m close vs <b>1-min 50 EMA</b>. If above → sell <code>ATM + 2×step</code> (Bullish). If below → sell <code>ATM - 2×step</code> (Bearish). Total = <b>4 straddles</b>. Anchor updates to the <b>True Center Midpoint</b> (mean of active strikes).</p>
+              <p><b>4. Rolling Rule (Option 3 — 1-min Candle Close, ∞ Unlimited Rolls default):</b><br />
+                • Always uses <code>anchor = mean(active strikes)</code> (symmetric midpoint).<br />
                 • <b>Roll UP</b> only when <i>close &gt; 1m 50 EMA</i> <b>AND</b> <i>close ≥ anchor + step</i> → sell next higher straddle, book lowest straddle.<br />
                 • <b>Roll DOWN</b> only when <i>close &lt; 1m 50 EMA</i> <b>AND</b> <i>close ≤ anchor - step</i> → sell next lower straddle, book highest straddle.<br />
                 • Never roll down above EMA; never roll up below EMA.</p>

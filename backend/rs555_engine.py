@@ -69,7 +69,7 @@ class RS555Engine:
          * Above EMA (Bullish): Sell ATM + 2*step straddle (5 lots)
          * Below EMA (Bearish): Sell ATM - 2*step straddle (5 lots)
     4. Rolling Rule (Option 3 — evaluated on every 1-min candle close):
-       - Keep anchor = Spot level of last basket entry/roll.
+       - Keep anchor = True Center Midpoint of active straddles (mean of active strikes).
        - Roll UP when BOTH: close > 1m 50 EMA (+buffer) AND close >= anchor + step
          -> Sell next higher straddle (5 lots), then book lowest straddle (5 lots).
        - Roll DOWN when BOTH: close < 1m 50 EMA (-buffer) AND close <= anchor - step
@@ -99,7 +99,7 @@ class RS555Engine:
         self.entry_time: str = "09:15:20"
         self.bias_time: str = "09:20:00"
         self.eod_exit_time: str = "15:15:00"
-        self.max_rolls_per_day: int = 8
+        self.max_rolls_per_day: int = 0  # 0 = Unlimited (∞)
         self.cooldown_seconds: int = 0
         self.roll_sequence: str = "ADD_FIRST"  # "ADD_FIRST" | "BOOK_ITM_FIRST"
         self.kill_switch_sl_mtm: Optional[float] = None  # e.g. -50000
@@ -206,6 +206,13 @@ class RS555Engine:
         if step <= 0:
             return int(round(price))
         return int(round(price / step) * step)
+
+    def _basket_center(self) -> float:
+        """True geometric midpoint (mean strike) of all currently active straddles."""
+        if not self.active_straddles:
+            return self.anchor_spot
+        strikes = [int(k) for k in self.active_straddles.keys()]
+        return round(sum(strikes) / len(strikes), 2)
 
     def _maybe_rollover_day(self):
         today = self._today_str()
@@ -842,7 +849,7 @@ class RS555Engine:
         if self.active_straddles:
             self.entry_done = True
             self.initial_atm = atm
-            self.anchor_spot = float(atm)
+            self.anchor_spot = self._basket_center()
             self.state = "OPENING_BASKET_ACTIVE"
             self.pending_action = None
             summary = f"RS555 09:15:20 Entry: Sold {strikes} ({lots}L each = {len(self.active_straddles) * lots}L)"
@@ -867,7 +874,7 @@ class RS555Engine:
         self.bias_add_done = True
         self.bias_mode = direction
         self.state = "ACTIVE_BULLISH" if direction == "BULLISH" else "ACTIVE_BEARISH"
-        self.anchor_spot = float(base_atm)
+        self.anchor_spot = self._basket_center()
         self.pending_action = None
         summary = f"RS555 09:20 Bias ({direction}): Added {new_strike} ({lots}L). Active: 20L ({sorted(int(k) for k in self.active_straddles.keys())})."
         self.roll_history.append({
@@ -959,7 +966,7 @@ class RS555Engine:
         self.last_roll_ts = time.time()
         self.bias_mode = new_bias
         self.state = "ACTIVE_BULLISH" if new_bias == "BULLISH" else "ACTIVE_BEARISH"
-        self.anchor_spot = round(self.anchor_spot + step if direction == "UP" else self.anchor_spot - step, 2)
+        self.anchor_spot = self._basket_center()
         self.pending_action = None
 
         self.roll_history.append({
@@ -1026,6 +1033,7 @@ class RS555Engine:
             ema_50 = self.ema_50_by_inst.get(inst, 0.0)
             ok, pnl_val, msg = await self._book_straddle(int(strike), "MANUAL_BOOK", spot, ema_50)
             if ok:
+                self.anchor_spot = self._basket_center() if self.active_straddles else 0.0
                 self.roll_history.append({
                     "time": self._time_hms(),
                     "type": "MANUAL_BOOK",
@@ -1172,11 +1180,13 @@ class RS555Engine:
         if self.cooldown_seconds > 0 and (time.time() - self.last_roll_ts) < self.cooldown_seconds:
             return
 
-        # Option 3: BOTH conditions must be true
+        # Option 3: BOTH conditions must be true (anchor = true basket midpoint)
+        anchor = self._basket_center()
+        self.anchor_spot = anchor
         roll_dir: Optional[str] = None
-        if close_p > (ema_50 + self.ema_buffer_pts) and close_p >= (self.anchor_spot + step):
+        if close_p > (ema_50 + self.ema_buffer_pts) and close_p >= (anchor + step):
             roll_dir = "UP"
-        elif close_p < (ema_50 - self.ema_buffer_pts) and close_p <= (self.anchor_spot - step):
+        elif close_p < (ema_50 - self.ema_buffer_pts) and close_p <= (anchor - step):
             roll_dir = "DOWN"
 
         if not roll_dir:
@@ -1417,8 +1427,9 @@ class RS555Engine:
                 "is_next_to_book": stk == next_book_strike,
             })
 
-        next_up_trigger = round(self.anchor_spot + step, 2) if self.anchor_spot > 0 else 0.0
-        next_down_trigger = round(self.anchor_spot - step, 2) if self.anchor_spot > 0 else 0.0
+        active_anchor = self._basket_center() if self.active_straddles else self.anchor_spot
+        next_up_trigger = round(active_anchor + step, 2) if active_anchor > 0 else 0.0
+        next_down_trigger = round(active_anchor - step, 2) if active_anchor > 0 else 0.0
         next_up_add = (sorted_strikes[-1] + step) if sorted_strikes else 0
         next_up_book = sorted_strikes[0] if sorted_strikes else 0
         next_down_add = (sorted_strikes[0] - step) if sorted_strikes else 0
@@ -1436,7 +1447,7 @@ class RS555Engine:
             "bias_add_done": self.bias_add_done,
             "eod_done": self.eod_done,
             "initial_atm": self.initial_atm,
-            "anchor_spot": self.anchor_spot,
+            "anchor_spot": active_anchor,
             "rolls_today": self.rolls_today,
             "open_lots": total_open_lots,
             "last_status_message": self.last_status_message,
