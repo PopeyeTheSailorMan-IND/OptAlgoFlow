@@ -6,6 +6,7 @@ import { resolveExpiryDate, calculateOptionDelta } from '../utils/greeksHelper';
 export default function StraddleTable({
   strikes,
   atmStrike,
+  anchorAtm = 0,
   spotLtp,
   expiry,
   strikeRange = 5,
@@ -75,10 +76,11 @@ export default function StraddleTable({
     instStrikes.find((row) => row.is_atm)?.strike ||
     instStrikes[Math.floor(instStrikes.length / 2)]?.strike ||
     0;
+  const windowCenterAtm = anchorAtm || effectiveAtm;
   const displayStrikes =
-    effectiveAtm > 0 && strikeRange > 0
+    windowCenterAtm > 0 && strikeRange > 0
       ? instStrikes.filter((row) => {
-          if (Math.abs(row.strike - effectiveAtm) <= strikeRange * step) return true;
+          if (Math.abs(row.strike - windowCenterAtm) <= strikeRange * step) return true;
           const ceP = getStrikePosition(row.strike, 'CE', row.ce_symbol);
           const peP = getStrikePosition(row.strike, 'PE', row.pe_symbol);
           return Boolean((ceP && peP) || (rulesByStrike[row.strike]?.length > 0));
@@ -267,6 +269,60 @@ export default function StraddleTable({
     return out;
   }, [displayStrikes, activeInstrument]);
 
+  // Track exact Straddle LTP vs VWAP (ATP) state per instrument+strike
+  // Triggers a one-shot brief glow only on a fresh cross from LTP >= VWAP -> LTP < VWAP
+  const prevVwapMapRef = useRef({ instrument: activeInstrument, rows: {} });
+  const vwapStatusByStrike = useMemo(() => {
+    const store = prevVwapMapRef.current;
+    if (store.instrument !== activeInstrument) {
+      store.instrument = activeInstrument;
+      store.rows = {};
+    }
+    const out = {};
+    for (const row of displayStrikes) {
+      const ceAtp = Number(row.ce_atp || 0);
+      const peAtp = Number(row.pe_atp || 0);
+      const computedVwap = ceAtp > 0 && peAtp > 0 ? ceAtp + peAtp : 0;
+      const vwap = Number(row.straddle_vwap || 0) > 0 ? Number(row.straddle_vwap) : computedVwap;
+      const hasVwap = vwap > 0;
+      const straddleLtp = Number(row.straddle_ltp || 0);
+      const ltpPaise = Math.round(straddleLtp * 100);
+      const vwapPaise = Math.round(vwap * 100);
+      const isBelowVwap = hasVwap && ltpPaise < vwapPaise;
+      const isAboveVwap = hasVwap && ltpPaise > vwapPaise;
+
+      const prev = store.rows[row.strike];
+      if (!prev) {
+        store.rows[row.strike] = {
+          hasVwap,
+          isBelow: isBelowVwap,
+          crossSeq: 0
+        };
+      } else {
+        if (prev.hasVwap && !prev.isBelow && isBelowVwap) {
+          prev.crossSeq += 1;
+        }
+        prev.hasVwap = hasVwap;
+        prev.isBelow = isBelowVwap;
+      }
+
+      const cur = store.rows[row.strike];
+      out[row.strike] = {
+        ceAtp,
+        peAtp,
+        vwap,
+        hasVwap,
+        straddleLtp,
+        diffPts: hasVwap ? straddleLtp - vwap : 0,
+        diffPct: hasVwap ? ((straddleLtp - vwap) / vwap) * 100 : 0,
+        isBelowVwap,
+        isAboveVwap,
+        crossSeq: cur.crossSeq
+      };
+    }
+    return out;
+  }, [displayStrikes, activeInstrument]);
+
   // Active open positions helper moved above displayStrikes so out-of-range active straddles stay visible
 
   return (
@@ -298,7 +354,7 @@ export default function StraddleTable({
             <th className="py-2 px-2 bg-blue-50/80 border-r border-slate-300">Buy / Sell</th>
 
             {/* Strike */}
-            <th className="py-2 px-4 text-slate-800 font-extrabold bg-slate-100 border-r border-slate-300">Strike</th>
+            <th className="py-2 px-4 text-slate-800 font-extrabold bg-slate-100 border-r border-slate-300 min-w-[130px] whitespace-nowrap">Strike</th>
 
             {/* Put Side */}
             <th className="py-2 px-2 bg-rose-50/80 border-r border-rose-100">Buy / Sell</th>
@@ -307,8 +363,8 @@ export default function StraddleTable({
 
             {/* Straddle Side */}
             <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/70">Straddle LTP</th>
-            <th className="py-2 px-3 text-indigo-800 font-bold bg-indigo-50/70 border-r border-indigo-100" title="Straddle price change from the latest 3-min checkpoint (09:15, 09:18, 09:21...)">
-              3m Chg
+            <th className="py-2 px-3 text-indigo-800 font-bold bg-indigo-50/70 border-r border-indigo-100 whitespace-nowrap" title="Straddle VWAP / ATP (CE ATP + PE ATP). Green when LTP < VWAP, Red when LTP > VWAP.">
+              VWAP (ATP)
             </th>
             <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/70 border-r border-indigo-100 whitespace-nowrap">Decay (%)</th>
             <th className="py-2 px-3 text-slate-700 font-bold bg-indigo-50/90">1-Click Straddle</th>
@@ -342,6 +398,19 @@ export default function StraddleTable({
               const pePos = getStrikePosition(row.strike, 'PE', row.pe_symbol);
               const hasPosition = Boolean(cePos || pePos);
               const blink = tickBlinks[row.strike] || {};
+              const vwapInfo = vwapStatusByStrike[row.strike] || {
+                ceAtp: 0,
+                peAtp: 0,
+                vwap: 0,
+                hasVwap: false,
+                straddleLtp: Number(row.straddle_ltp || 0),
+                diffPts: 0,
+                diffPct: 0,
+                isBelowVwap: false,
+                isAboveVwap: false,
+                crossSeq: 0
+              };
+              const isBelowVwap = vwapInfo.isBelowVwap;
               const rowDeltas = deltaByStrike[row.strike] || {};
               const ceDeltaVal = rowDeltas.ce?.delta;
               const peDeltaVal = rowDeltas.pe?.delta;
@@ -372,11 +441,11 @@ export default function StraddleTable({
               return (
                 <tr
                   key={row.strike}
-                  className={`transition-colors duration-150 hover:bg-slate-50/90 ${
+                  className={`hover:bg-slate-50/90 ${
                     hasPosition
                       ? 'bg-amber-50/30'
                       : isAtm
-                        ? 'bg-violet-50/60 ring-1 ring-violet-300/70 font-semibold'
+                        ? 'bg-violet-50/60'
                         : ''
                   }`}
                 >
@@ -452,26 +521,47 @@ export default function StraddleTable({
                     </div>
                   </td>
 
-                  {/* 5. Strike Price */}
+                  {/* 5. Strike Price (highlights emerald when Straddle LTP < VWAP; brief glow on fresh cross below) */}
                   <td
-                    className={`py-2 px-4 tabular-nums font-extrabold border-r border-slate-300 transition-colors ${
+                    className={`relative py-2 px-4 tabular-nums font-extrabold border-r border-slate-300 min-w-[130px] whitespace-nowrap transition-colors ${
                       hasPosition
                         ? 'bg-amber-100/60 text-amber-950 ring-1 ring-amber-300'
-                        : isAtm
-                          ? 'bg-violet-100/70 text-violet-950'
-                          : 'text-slate-900 bg-slate-100/60'
+                        : isBelowVwap
+                          ? 'bg-emerald-100/80 text-emerald-950 ring-1 ring-inset ring-emerald-400/80'
+                          : isAtm
+                            ? 'bg-violet-100/70 text-violet-950'
+                            : 'text-slate-900 bg-slate-100/60'
                     }`}
+                    title={
+                      isBelowVwap
+                        ? `Below VWAP: LTP ₹${vwapInfo.straddleLtp.toFixed(2)} < VWAP ₹${vwapInfo.vwap.toFixed(2)} (${vwapInfo.diffPts.toFixed(2)} / ${vwapInfo.diffPct.toFixed(2)}%)`
+                        : undefined
+                    }
                   >
-                    <div className="flex items-center justify-center gap-1.5">
+                    {isBelowVwap && vwapInfo.crossSeq > 0 && (
+                      <span
+                        key={`vwap-cross-${activeInstrument}-${row.strike}-${vwapInfo.crossSeq}`}
+                        className="vwap-cross-glow-layer"
+                      />
+                    )}
+                    <div className="relative z-10 flex items-center justify-center gap-1.5 whitespace-nowrap">
                       <span>{row.strike}</span>
                       {isAtm && (
-                        <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-violet-600 text-white uppercase tracking-wider shadow-xs animate-pulse">
+                        <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-violet-600 text-white uppercase tracking-wider shadow-xs">
                           ATM
                         </span>
                       )}
                       {hasPosition && (
                         <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded-full bg-amber-500 text-amber-950 uppercase tracking-wider shadow-xs">
                           POS
+                        </span>
+                      )}
+                      {isBelowVwap && (
+                        <span
+                          className="text-[9px] font-extrabold px-1 py-0.2 rounded bg-emerald-600 text-white uppercase tracking-wide shadow-xs"
+                          title={`Straddle LTP ₹${vwapInfo.straddleLtp.toFixed(2)} is below VWAP ₹${vwapInfo.vwap.toFixed(2)}`}
+                        >
+                          &lt;V
                         </span>
                       )}
                     </div>
@@ -581,60 +671,25 @@ export default function StraddleTable({
                     </div>
                   </td>
 
-                  {/* 10b. 3-Minute Checkpoint Straddle Price Change */}
-                  {(() => {
-                    const chgPts = Number(row.straddle_3m_change_pts || 0);
-                    const chgPct = Number(row.straddle_3m_change_pct || 0);
-                    const refLtp = Number(row.straddle_3m_ref_ltp || 0);
-                    const refTime = row.straddle_3m_ref_time || '';
-                    const winSec = Number(row.straddle_3m_window_sec || 0);
-                    const winLabel = refTime
-                      ? `vs ${refTime}`
-                      : winSec >= 150 ? '3m' : winSec >= 60 ? `${Math.round(winSec / 60)}m` : winSec > 0 ? `${winSec}s` : '3m';
-                    const isDown = chgPts < -0.05;
-                    const isUp = chgPts > 0.05;
-
-                    return (
-                      <td className="py-2 px-2.5 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30">
-                        <span
-                          title={
-                            refLtp > 0
-                              ? `${refTime ? `Saved @ ${refTime}` : `Last ${winLabel}`}: ₹${refLtp.toFixed(2)} → ₹${row.straddle_ltp.toFixed(2)} (${chgPts >= 0 ? '+' : ''}₹${chgPts.toFixed(2)} / ${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)`
-                              : `Tracking 3-min checkpoint straddle movement`
-                          }
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold transition-all whitespace-nowrap ${
-                            isDown
-                              ? 'text-emerald-700 bg-emerald-100/80 border border-emerald-200/80'
-                              : isUp
-                                ? 'text-rose-700 bg-rose-100/80 border border-rose-200/80'
-                                : 'text-slate-500 bg-slate-100/80 border border-slate-200/70'
-                          }`}
-                        >
-                          {isDown ? (
-                            <>
-                              <span>▼</span>
-                              <span>−₹{Math.abs(chgPts).toFixed(2)}</span>
-                              <span className="text-[10px] font-semibold opacity-80">({chgPct.toFixed(2)}%)</span>
-                              {refTime && <span className="text-[9px] font-bold opacity-70">{refTime}</span>}
-                            </>
-                          ) : isUp ? (
-                            <>
-                              <span>▲</span>
-                              <span>+₹{chgPts.toFixed(2)}</span>
-                              <span className="text-[10px] font-semibold opacity-80">(+{chgPct.toFixed(2)}%)</span>
-                              {refTime && <span className="text-[9px] font-bold opacity-70">{refTime}</span>}
-                            </>
-                          ) : (
-                            <>
-                              <span>•</span>
-                              <span>₹0.00</span>
-                              <span className="text-[10px] font-normal opacity-75">({winLabel})</span>
-                            </>
-                          )}
-                        </span>
-                      </td>
-                    );
-                  })()}
+                  {/* 10b. Straddle VWAP (ATP = CE ATP + PE ATP) */}
+                  <td className="py-2 px-2.5 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30 whitespace-nowrap">
+                    <span
+                      title={
+                        vwapInfo.hasVwap
+                          ? `CE ATP: ₹${vwapInfo.ceAtp.toFixed(2)} + PE ATP: ₹${vwapInfo.peAtp.toFixed(2)} = VWAP: ₹${vwapInfo.vwap.toFixed(2)} | LTP: ₹${vwapInfo.straddleLtp.toFixed(2)} (${vwapInfo.diffPts >= 0 ? '+' : ''}₹${vwapInfo.diffPts.toFixed(2)} / ${vwapInfo.diffPct >= 0 ? '+' : ''}${vwapInfo.diffPct.toFixed(2)}%)`
+                          : 'Waiting for CE & PE ATP (VWAP) from FYERS'
+                      }
+                      className={`inline-flex items-center justify-center px-2.5 py-0.5 rounded text-xs font-bold transition-all whitespace-nowrap ${
+                        vwapInfo.isBelowVwap
+                          ? 'text-emerald-700 bg-emerald-100/80 border border-emerald-200/80'
+                          : vwapInfo.isAboveVwap
+                            ? 'text-rose-700 bg-rose-100/80 border border-rose-200/80'
+                            : 'text-slate-500 bg-slate-100/80 border border-slate-200/70'
+                      }`}
+                    >
+                      {vwapInfo.hasVwap ? `₹${vwapInfo.vwap.toFixed(2)}` : '—'}
+                    </span>
+                  </td>
 
                   {/* 11. Straddle Decay (%) */}
                   <td className="py-2 px-3 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30 whitespace-nowrap">

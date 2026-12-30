@@ -390,6 +390,13 @@ export default function RetroMascot({
   const didDragRef = useRef(false);
   const latestPosRef = useRef(pos);
   latestPosRef.current = pos;
+  const onShiftRef = useRef(onShiftCelebration);
+  onShiftRef.current = onShiftCelebration;
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const activeEventRef = useRef(activeEvent);
+  activeEventRef.current = activeEvent;
+  const activeEventUid = activeEvent ? (activeEvent.uid || activeEvent.id || `${activeEvent.kind}_${activeEvent.headline}`) : null;
 
   const meta = activeEvent
     ? KIND_META[activeEvent.kind] || KIND_META.TARGET
@@ -421,29 +428,33 @@ export default function RetroMascot({
     };
   }, [isCelebrating]);
 
-  // Play 8-bit chiptune jingle, typewriter animation, & auto-dismiss timer per celebration event
+  // Play 8-bit chiptune jingle, typewriter animation, & auto-dismiss timer ONCE per event UID
+  // (Uses refs so live tick re-renders in App.jsx NEVER cancel/reset the 2s or 3s auto-dismiss timer!)
   useEffect(() => {
-    if (!activeEvent) {
+    if (!activeEventUid) {
       setTypedChars(0);
       return;
     }
 
+    const ev = activeEventRef.current;
+    if (!ev) return;
+    const evMeta = KIND_META[ev.kind] || KIND_META.TARGET;
+
     setIsMenuOpen(false);
-    const evId = activeEvent.uid || activeEvent.id || activeEvent.headline;
-    if (soundEnabled && lastPlayedEventIdRef.current !== evId) {
-      lastPlayedEventIdRef.current = evId;
+    if (soundEnabledRef.current && lastPlayedEventIdRef.current !== activeEventUid) {
+      lastPlayedEventIdRef.current = activeEventUid;
       playRetroTargetJingle(
-        meta?.isRiseAlert
+        evMeta.isRiseAlert
           ? 'RISE_FROM_LOW'
-          : meta?.isAlert
+          : evMeta.isAlert
             ? 'DAY_LOW'
-            : meta?.isGrand
+            : evMeta.isGrand
               ? 'GRAND'
               : 'TARGET'
       );
     }
 
-    const fullText = activeEvent.speech || meta?.headline || 'TARGET HIT!';
+    const fullText = ev.speech || ev.headline || evMeta.headline || 'TARGET HIT!';
     setTypedChars(0);
     const typeInterval = setInterval(() => {
       setTypedChars((prev) => {
@@ -451,21 +462,21 @@ export default function RetroMascot({
           clearInterval(typeInterval);
           return prev;
         }
-        return prev + (meta?.isAlert ? 3 : 2);
+        return prev + (evMeta.isAlert ? 3 : 2);
       });
-    }, meta?.isAlert ? 16 : 24);
+    }, evMeta.isAlert ? 16 : 24);
 
     if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
-    const dismissMs = meta?.autoDismissMs || 3000;
+    const dismissMs = evMeta.autoDismissMs || 3000;
     dismissTimerRef.current = setTimeout(() => {
-      if (onShiftCelebration) onShiftCelebration();
+      if (onShiftRef.current) onShiftRef.current();
     }, dismissMs);
 
     return () => {
       clearInterval(typeInterval);
       if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
     };
-  }, [activeEvent, soundEnabled, meta?.isAlert, meta?.isGrand, meta?.headline, meta?.autoDismissMs, onShiftCelebration]);
+  }, [activeEventUid]);
 
   // Escape key closes active celebration or mini menu
   useEffect(() => {

@@ -461,7 +461,13 @@ async def background_tick_stream():
     chain_sync_task: Optional[asyncio.Task] = None
     strategy_sync_task: Optional[asyncio.Task] = None
     mtm_flush_task: Optional[asyncio.Task] = None
+    checkpoints_flush_task: Optional[asyncio.Task] = None
     last_strategy_payload_at: float = 0.0
+    last_slow_payload_at: float = 0.0
+    last_booked_live_sig: Any = None
+    last_booked_paper_sig: Any = None
+    last_snapshot_sig: Any = None
+    last_bias_alerts_count: int = -1
     last_ui_push_at: float = 0.0
     last_ui_tick_seq: int = -1
     last_ui_event_seq: int = 0
@@ -579,20 +585,18 @@ async def background_tick_stream():
                 if mtm_flush_task is None or mtm_flush_task.done():
                     mtm_flush_task = asyncio.create_task(asyncio.to_thread(mtm_recorder.flush_to_disk))
 
-            if option_chain_engine._checkpoints_dirty and (now - option_chain_engine._last_checkpoints_save_ts) >= 15.0:
-                asyncio.create_task(asyncio.to_thread(option_chain_engine.flush_straddle_checkpoints_if_dirty))
+            if option_chain_engine._checkpoints_dirty and (now - option_chain_engine._last_checkpoints_save_ts) >= 60.0:
+                if checkpoints_flush_task is None or checkpoints_flush_task.done():
+                    checkpoints_flush_task = asyncio.create_task(asyncio.to_thread(option_chain_engine.flush_straddle_checkpoints_if_dirty))
 
-            positions_live = [p.dict() for p in live_pos_objs]
-            positions_paper = [p.dict() for p in paper_pos_objs]
             booked_positions_live = execution_engine.get_booked_positions(is_paper=False)
             booked_positions_paper = execution_engine.get_booked_positions(is_paper=True)
 
-            # Persist last known LIVE XTS positions snapshot (only on good sync / change / every 3 min)
+            # Persist last known LIVE XTS positions snapshot (fast signature check avoids per-frame json.dumps)
             try:
                 execution_engine.sync_live_positions_snapshot(live_pos_objs, booked_positions_live)
             except Exception as snap_err:
                 print(f"[LIVE SNAPSHOT] Sync error: {snap_err}")
-            live_snapshot = execution_engine.get_live_snapshot_payload()
 
             # Global Total MTM Target & Stop-Loss Auto-Book Watchdog (isolated per Live vs Paper mode)
             # Single authoritative executor: squares off immediately with zero confirmation prompt when hit!
@@ -602,7 +606,7 @@ async def background_tick_stream():
             live_tgt_pct = live_cfg["target_pct"]
             live_sl_pct = live_cfg["sl_pct"]
 
-            if len(positions_live) > 0 and (live_tgt is not None or live_sl is not None):
+            if len(live_pos_objs) > 0 and (live_tgt is not None or live_sl is not None):
                 live_pnl = mtm_live.get("total_pnl", 0.0)
                 if live_tgt is not None and live_pnl >= live_tgt:
                     execution_engine.set_global_mtm_target_sl(None, live_sl, live_tgt_pct, live_sl_pct, is_paper=False)
@@ -629,7 +633,7 @@ async def background_tick_stream():
             paper_tgt_pct = paper_cfg["target_pct"]
             paper_sl_pct = paper_cfg["sl_pct"]
 
-            if len(positions_paper) > 0 and (paper_tgt is not None or paper_sl is not None):
+            if len(paper_pos_objs) > 0 and (paper_tgt is not None or paper_sl is not None):
                 paper_pnl = mtm_paper.get("total_pnl", 0.0)
                 if paper_tgt is not None and paper_pnl >= paper_tgt:
                     execution_engine.set_global_mtm_target_sl(None, paper_sl, paper_tgt_pct, paper_sl_pct, is_paper=True)
@@ -719,7 +723,7 @@ async def background_tick_stream():
                 and (
                     has_new_order_event
                     or (
-                        (now - last_ui_push_at) >= 0.12
+                        (now - last_ui_push_at) >= 0.10
                         and (cur_seq != last_ui_tick_seq or (now - last_ui_push_at) >= 1.5)
                     )
                 )
@@ -728,6 +732,8 @@ async def background_tick_stream():
                 last_ui_push_at = now
                 last_ui_tick_seq = cur_seq
                 last_ui_event_seq = cur_event_seq
+                positions_live = [p.dict() for p in live_pos_objs]
+                positions_paper = [p.dict() for p in paper_pos_objs]
                 nifty_overview = option_chain_engine.get_market_overview("NIFTY").dict()
                 sensex_overview = option_chain_engine.get_market_overview("SENSEX").dict()
                 
@@ -752,17 +758,16 @@ async def background_tick_stream():
                 nifty_strikes = [s.dict() for s in option_chain_engine.get_strikes("NIFTY", strike_range=stream_range, include_strikes=extra_nifty)]
                 sensex_strikes = [s.dict() for s in option_chain_engine.get_strikes("SENSEX", strike_range=stream_range, include_strikes=extra_sensex)]
 
-                include_strategy_full = (now - last_strategy_payload_at) >= 1.0
+                include_strategy_full = (now - last_strategy_payload_at) >= 2.0
                 if include_strategy_full:
                     last_strategy_payload_at = now
+                include_slow_full = (now - last_slow_payload_at) >= 3.0
+                if include_slow_full:
+                    last_slow_payload_at = now
                 rf_active = bool(rangeflow_engine.is_active or rangeflow_engine.active_trade or rangeflow_engine.is_simulation)
                 vwap_active = bool(sensex_vwap_engine.is_active or any(sensex_vwap_engine.positions.values()) or sensex_vwap_engine.is_simulation)
-                mart_active = bool(
-                    nifty_martingale_engine.is_active
-                    or nifty_martingale_engine.is_simulation
-                    or nifty_martingale_engine.ce_leg.get("state") in ("IN_TRADE", "WAITING_REENTRY")
-                    or nifty_martingale_engine.pe_leg.get("state") in ("IN_TRADE", "WAITING_REENTRY")
-                )
+                dn_nifty_active = bool(nifty_delta_neutral_engine.is_active or nifty_delta_neutral_engine.has_open_legs())
+                dn_sensex_active = bool(sensex_delta_neutral_engine.is_active or sensex_delta_neutral_engine.has_open_legs())
 
                 payload_dict = {
                     "type": "TICK_UPDATE",
@@ -772,18 +777,6 @@ async def background_tick_stream():
                     "sensex_strikes": sensex_strikes,
                     "positions_live": positions_live,
                     "positions_paper": positions_paper,
-                    "booked_positions_live": booked_positions_live,
-                    "booked_positions_paper": booked_positions_paper,
-                    "live_positions_snapshot": {
-                        "available": live_snapshot.get("available", False),
-                        "positions": live_snapshot.get("positions", []),
-                        "booked_positions": live_snapshot.get("booked_positions", []),
-                        "saved_at": live_snapshot.get("saved_at", 0.0),
-                        "saved_at_text": live_snapshot.get("saved_at_text", ""),
-                        "fetch_status": live_snapshot.get("fetch_status", "UNKNOWN"),
-                        "fetch_error": live_snapshot.get("fetch_error", ""),
-                        "xts_connected": live_snapshot.get("xts_connected", False),
-                    },
                     "mtm_live": mtm_live,
                     "mtm_paper": mtm_paper,
                     "mtm_snapshot": mtm_snapshot,
@@ -817,18 +810,46 @@ async def background_tick_stream():
                         "xts_connected": xts_client.is_connected,
                     }
                 }
+                # Only include bulky booked positions & saved snapshot when changed or on 3s slow refresh
+                cur_booked_live_sig = (len(booked_positions_live), tuple((b.get("id"), b.get("booked_qty"), b.get("realized_pnl"), b.get("status")) for b in booked_positions_live))
+                if include_slow_full or has_new_order_event or cur_booked_live_sig != last_booked_live_sig:
+                    last_booked_live_sig = cur_booked_live_sig
+                    payload_dict["booked_positions_live"] = booked_positions_live
+                cur_booked_paper_sig = (len(booked_positions_paper), tuple((b.get("id"), b.get("booked_qty"), b.get("realized_pnl"), b.get("status")) for b in booked_positions_paper))
+                if include_slow_full or has_new_order_event or cur_booked_paper_sig != last_booked_paper_sig:
+                    last_booked_paper_sig = cur_booked_paper_sig
+                    payload_dict["booked_positions_paper"] = booked_positions_paper
+                live_snapshot = execution_engine.get_live_snapshot_payload()
+                cur_snap_sig = (live_snapshot.get("available"), live_snapshot.get("saved_at"), live_snapshot.get("fetch_status"), live_snapshot.get("xts_connected"))
+                if include_slow_full or has_new_order_event or cur_snap_sig != last_snapshot_sig:
+                    last_snapshot_sig = cur_snap_sig
+                    payload_dict["live_positions_snapshot"] = {
+                        "available": live_snapshot.get("available", False),
+                        "positions": live_snapshot.get("positions", []),
+                        "booked_positions": live_snapshot.get("booked_positions", []),
+                        "saved_at": live_snapshot.get("saved_at", 0.0),
+                        "saved_at_text": live_snapshot.get("saved_at_text", ""),
+                        "fetch_status": live_snapshot.get("fetch_status", "UNKNOWN"),
+                        "fetch_error": live_snapshot.get("fetch_error", ""),
+                        "xts_connected": live_snapshot.get("xts_connected", False),
+                    }
                 if include_strategy_full or rf_active:
                     payload_dict["rangeflow"] = rangeflow_engine.get_status()
                 if include_strategy_full or vwap_active:
                     payload_dict["sensex_vwap"] = sensex_vwap_engine.get_status()
                 # Always stream NIFTY Martingale rates live so strike picker & LTP cards update tick-by-tick even in Standby
                 payload_dict["nifty_martingale"] = nifty_martingale_engine.get_status()
-                payload_dict["delta_neutral_nifty"] = nifty_delta_neutral_engine.get_status()
-                payload_dict["delta_neutral_sensex"] = sensex_delta_neutral_engine.get_status()
-                payload_dict["delta_neutral"] = payload_dict["delta_neutral_nifty"]
+                if include_strategy_full or dn_nifty_active:
+                    payload_dict["delta_neutral_nifty"] = nifty_delta_neutral_engine.get_status()
+                if include_strategy_full or dn_sensex_active:
+                    payload_dict["delta_neutral_sensex"] = sensex_delta_neutral_engine.get_status()
+                cur_alerts_cnt = len(coach_watchdog._recent_alerts)
+                include_bias_alerts = include_slow_full or (cur_alerts_cnt != last_bias_alerts_count)
+                if include_bias_alerts:
+                    last_bias_alerts_count = cur_alerts_cnt
                 payload_dict["market_bias"] = {
-                    **market_bias_engine.get_status(),
-                    "coach": coach_watchdog.get_status_payload(),
+                    **market_bias_engine.get_ws_status(),
+                    "coach": coach_watchdog.get_status_payload(include_alerts=include_bias_alerts),
                 }
 
                 payload = json.dumps(payload_dict)
@@ -1224,9 +1245,14 @@ async def square_off_strategy(strategy: str = Query(..., description="Strategy n
 
 @app.post("/api/roll-position")
 async def roll_position(req: RollPositionRequest):
-    """Rolls/shifts position closer to ATM or farther OTM."""
+    """Rolls/shifts position closer to ATM or farther OTM (instant BUY-first, then SELL)."""
+    import time
+    t0 = time.perf_counter()
     try:
         result = await execution_engine.roll_position(req)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[API] /api/roll-position {req.symbol} -> {req.target_symbol} ({req.lots}L) completed in {elapsed_ms:.1f}ms (success={result.get('success')})")
+        asyncio.create_task(asyncio.to_thread(fyers_ws_manager.sync_new_symbols))
         return result
     except Exception as e:
         print(f"[API] roll_position error: {e}")
@@ -1669,6 +1695,7 @@ async def shutdown_event():
         option_chain_engine.save_market_state()
         mtm_recorder.flush_to_disk(force=True)
         coach_watchdog._save_journal()
+        market_bias_engine._save_signal_history()
     except Exception as e:
         print(f"[App] Shutdown save error: {e}")
 
@@ -1717,8 +1744,11 @@ async def background_market_bias_loop():
                     # Subscribe the single resolved NIFTY Futures symbol on the existing WS
                     await asyncio.to_thread(fyers_ws_manager.sync_new_symbols)
 
-            # Evaluate snapshot purely from RAM cache
-            snapshot = market_bias_engine.compute_snapshot(option_chain_engine)
+            # Evaluate snapshot purely from RAM cache; offload JSON persistence to worker thread
+            snapshot = market_bias_engine.compute_snapshot(option_chain_engine, defer_save=True)
+            sig_dirty = snapshot.pop("_signal_history_dirty", False)
+            if sig_dirty:
+                asyncio.create_task(asyncio.to_thread(market_bias_engine._save_signal_history))
             new_flips = snapshot.pop("_new_flips", [])
 
             # Run Against-the-Wind & EOD Watchdog against Net Positions
@@ -1743,6 +1773,12 @@ async def get_bias_status():
 async def get_bias_journal():
     """Returns Accountability Scorecard and episode/alert history."""
     return coach_watchdog.get_journal_payload()
+
+
+@app.get("/api/bias/signals")
+async def get_bias_signals(date: Optional[str] = None, instrument: Optional[str] = None):
+    """Returns persisted full-timing Bias Coach signal change history."""
+    return market_bias_engine.get_signal_history_payload(date_filter=date, instrument=instrument)
 
 
 @app.post("/api/bias/config")

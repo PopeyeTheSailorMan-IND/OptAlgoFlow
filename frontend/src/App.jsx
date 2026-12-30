@@ -95,15 +95,43 @@ export default function App() {
   activeInstrumentRef.current = activeInstrument;
   isPaperModeRef.current = isPaperMode;
 
+  const anchorAtmRef = useRef({ NIFTY: 0, SENSEX: 0 });
+  const [anchorAtmMap, setAnchorAtmMap] = useState({ NIFTY: 0, SENSEX: 0 });
+
+  const resolveAnchorAtm = useCallback((inst, liveAtm, range, forceReset = false) => {
+    const key = inst === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+    const step = key === 'SENSEX' ? 100 : 50;
+    const r = Number(range) || 5;
+    const currentAnchor = anchorAtmRef.current[key] || 0;
+    const validLive = Number(liveAtm) || 0;
+    if (!validLive) return currentAnchor;
+
+    // Keep the option chain window locked so ATM oscillations do not shift/blink rows while placing orders.
+    // Only re-center on first load, explicit reset (instrument/range change), or when ATM reaches the edge.
+    const shouldUpdate =
+      forceReset ||
+      currentAnchor === 0 ||
+      Math.abs(validLive - currentAnchor) >= r * step;
+
+    if (shouldUpdate) {
+      anchorAtmRef.current[key] = validLive;
+      setAnchorAtmMap((prev) => (prev[key] === validLive ? prev : { ...prev, [key]: validLive }));
+      return validLive;
+    }
+    return currentAnchor;
+  }, []);
+
   const filterStrikesByRange = (list, inst, range, overviewOverride = null) => {
     if (!Array.isArray(list) || list.length === 0) return [];
     const r = Number(range) || 5;
     const step = inst === 'SENSEX' ? 100 : 50;
     const ov = overviewOverride || overviewsRef.current[inst];
-    const atm =
+    const liveAtm =
       ov?.atm_strike ||
       list.find((row) => row.is_atm)?.strike ||
-      list[Math.floor(list.length / 2)]?.strike;
+      list[Math.floor(list.length / 2)]?.strike ||
+      0;
+    const atm = resolveAnchorAtm(inst, liveAtm, r) || liveAtm;
     if (!atm) return list;
     const minS = atm - r * step;
     const maxS = atm + r * step;
@@ -439,9 +467,9 @@ export default function App() {
     });
   }, [niftyOverview, sensexOverview, mascotDayLowEnabled, enqueueMascotDayLowEvent, enqueueMascotRiseFromLowEvent]);
 
-  const handleShiftMascotCelebration = () => {
+  const handleShiftMascotCelebration = useCallback(() => {
     setMascotQueue((prev) => prev.slice(1));
-  };
+  }, []);
 
   const buildMascotSpeech = (ev) => {
     const kind = String(ev?.kind || 'TARGET').toUpperCase();
@@ -760,6 +788,10 @@ export default function App() {
     setStrikeRange(parsed);
     const inst = activeInstrumentRef.current;
     const cached = strikesCacheRef.current[inst];
+    const liveAtm = overviewsRef.current[inst]?.atm_strike || cached?.find((r) => r.is_atm)?.strike || 0;
+    if (liveAtm > 0) {
+      resolveAnchorAtm(inst, liveAtm, parsed, true);
+    }
     if (Array.isArray(cached) && cached.length > 0) {
       const immediate = filterStrikesByRange(cached, inst, parsed);
       if (immediate.length > 0) {
@@ -774,8 +806,12 @@ export default function App() {
     activeInstrumentRef.current = newInst;
     setActiveInstrument(newInst);
 
-    // 1. INSTANT ZERO-LATENCY SWITCH from in-memory cache (strictly filtered to active strikeRange)
+    // 1. INSTANT ZERO-LATENCY SWITCH from in-memory cache (re-centered on current live ATM)
     const cached = strikesCacheRef.current[newInst];
+    const liveAtm = overviewsRef.current[newInst]?.atm_strike || cached?.find((r) => r.is_atm)?.strike || 0;
+    if (liveAtm > 0) {
+      resolveAnchorAtm(newInst, liveAtm, strikeRangeRef.current, true);
+    }
     if (cached && cached.length > 0) {
       setStrikes(filterStrikesByRange(cached, newInst, strikeRangeRef.current));
     }
@@ -1072,7 +1108,21 @@ export default function App() {
       if (msg.delta_neutral_nifty) setDeltaNeutralNiftyData(msg.delta_neutral_nifty);
       else if (msg.delta_neutral) setDeltaNeutralNiftyData(msg.delta_neutral);
       if (msg.delta_neutral_sensex) setDeltaNeutralSensexData(msg.delta_neutral_sensex);
-      if (msg.market_bias) setMarketBiasData(msg.market_bias);
+      if (msg.market_bias) {
+        setMarketBiasData((prev) => {
+          const incoming = msg.market_bias;
+          const prevCoach = prev?.coach;
+          const incCoach = incoming.coach;
+          const mergedCoach = incCoach && !Array.isArray(incCoach.recent_alerts) && Array.isArray(prevCoach?.recent_alerts)
+            ? { ...incCoach, recent_alerts: prevCoach.recent_alerts }
+            : incCoach;
+          return {
+            ...incoming,
+            signal_history: Array.isArray(incoming.signal_history) ? incoming.signal_history : (prev?.signal_history || []),
+            coach: mergedCoach
+          };
+        });
+      }
 
       const globalCfg = isPaperModeRef.current ? msg.global_mtm_paper : msg.global_mtm_live;
       if (globalCfg) {
@@ -1089,31 +1139,39 @@ export default function App() {
 
       const globalAtmCfg = isPaperModeRef.current ? msg.global_atm_price_paper : msg.global_atm_price_live;
       if (globalAtmCfg && typeof globalAtmCfg === 'object') {
-        setGlobalAtmRule({
-          enabled: Boolean(globalAtmCfg.enabled),
-          instrument: globalAtmCfg.instrument || 'NIFTY',
-          direction: globalAtmCfg.direction || 'BELOW',
-          trigger_price: globalAtmCfg.trigger_price ?? null,
-          pct: Number(globalAtmCfg.pct || 100),
-          scope: globalAtmCfg.scope || 'ALL'
-        });
+        const nextEnabled = Boolean(globalAtmCfg.enabled);
+        const nextInst = globalAtmCfg.instrument || 'NIFTY';
+        const nextDir = globalAtmCfg.direction || 'BELOW';
+        const nextPrice = globalAtmCfg.trigger_price ?? null;
+        const nextPct = Number(globalAtmCfg.pct || 100);
+        const nextScope = globalAtmCfg.scope || 'ALL';
+        setGlobalAtmRule((prev) => (
+          prev.enabled === nextEnabled &&
+          prev.instrument === nextInst &&
+          prev.direction === nextDir &&
+          prev.trigger_price === nextPrice &&
+          prev.pct === nextPct &&
+          prev.scope === nextScope
+            ? prev
+            : { enabled: nextEnabled, instrument: nextInst, direction: nextDir, trigger_price: nextPrice, pct: nextPct, scope: nextScope }
+        ));
       }
 
       if (isPaperModeRef.current) {
-        if (msg.positions_paper) setPositions(msg.positions_paper);
-        if (msg.booked_positions_paper) setBookedPositions(msg.booked_positions_paper);
+        if (msg.positions_paper) setPositions((prev) => (prev.length === 0 && msg.positions_paper.length === 0 ? prev : msg.positions_paper));
+        if (msg.booked_positions_paper) setBookedPositions((prev) => (prev.length === 0 && msg.booked_positions_paper.length === 0 ? prev : msg.booked_positions_paper));
       } else {
-        if (msg.positions_live) setPositions(msg.positions_live);
-        if (msg.booked_positions_live) setBookedPositions(msg.booked_positions_live);
+        if (msg.positions_live) setPositions((prev) => (prev.length === 0 && msg.positions_live.length === 0 ? prev : msg.positions_live));
+        if (msg.booked_positions_live) setBookedPositions((prev) => (prev.length === 0 && msg.booked_positions_live.length === 0 ? prev : msg.booked_positions_live));
       }
       if (msg.live_positions_snapshot && typeof msg.live_positions_snapshot === 'object') {
         setLiveSnapshot(msg.live_positions_snapshot);
       }
       if (Array.isArray(msg.straddle_rules_live)) {
-        setStraddleRulesLive(msg.straddle_rules_live);
+        setStraddleRulesLive((prev) => (prev.length === 0 && msg.straddle_rules_live.length === 0 ? prev : msg.straddle_rules_live));
       }
       if (Array.isArray(msg.strangle_rules_live)) {
-        setStrangleRulesLive(msg.strangle_rules_live);
+        setStrangleRulesLive((prev) => (prev.length === 0 && msg.strangle_rules_live.length === 0 ? prev : msg.strangle_rules_live));
       }
 
       if (Array.isArray(msg.order_events) && msg.order_events.length > 0) {
@@ -1182,9 +1240,10 @@ export default function App() {
 
         const currentRange = strikeRangeRef.current;
         const activeInst = activeInstrumentRef.current;
+        const activePool = strikesCacheRef.current[activeInst] || (activeInst === 'NIFTY' ? msg.nifty_strikes : msg.sensex_strikes);
         const activeList = activeInst === 'NIFTY'
-          ? filterStrikesByRange(msg.nifty_strikes, 'NIFTY', currentRange, msg.nifty)
-          : filterStrikesByRange(msg.sensex_strikes, 'SENSEX', currentRange, msg.sensex);
+          ? filterStrikesByRange(activePool, 'NIFTY', currentRange, msg.nifty)
+          : filterStrikesByRange(activePool, 'SENSEX', currentRange, msg.sensex);
         if (activeList && activeList.length > 0) {
           setStrikes(activeList);
         }
@@ -2639,7 +2698,7 @@ export default function App() {
                 }`}
               >
                 <Target className="w-3.5 h-3.5" />
-                RangeFlow Engine (SENSEX)
+                RangeFlow
                 {rangeflowData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
@@ -2716,7 +2775,7 @@ export default function App() {
                 }`}
               >
                 <Activity className="w-3.5 h-3.5 text-blue-300" />
-                <span>NIFTY Delta Neutral</span>
+                <span>NF DN</span>
                 {deltaNeutralNiftyData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
@@ -2741,7 +2800,7 @@ export default function App() {
                 }`}
               >
                 <Activity className="w-3.5 h-3.5 text-purple-300" />
-                <span>SENSEX Delta Neutral</span>
+                <span>SN DN</span>
                 {deltaNeutralSensexData?.is_active && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
                 )}
@@ -2753,38 +2812,18 @@ export default function App() {
               </button>
               <button
                 onClick={() => setActiveTab('greeks')}
-                className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg transition-all ${
-                  portfolioGreeks.tier === 'RED'
-                    ? 'bg-rose-950 text-rose-100 border border-rose-500 shadow-[0_0_15px_rgba(244,63,94,0.5)] ring-2 ring-rose-500 animate-pulse font-black'
-                    : portfolioGreeks.tier === 'ORANGE'
-                      ? 'bg-orange-950 text-orange-200 border border-orange-500 shadow-[0_0_15px_rgba(249,115,22,0.4)] animate-pulse font-black'
-                      : activeTab === 'greeks'
-                        ? 'bg-slate-950 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
+                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'greeks'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/60'
                 }`}
               >
-                <Activity className={`w-3.5 h-3.5 ${
-                  portfolioGreeks.tier === 'RED'
-                    ? 'text-rose-400 animate-bounce'
-                    : portfolioGreeks.tier === 'ORANGE'
-                      ? 'text-orange-400 animate-pulse'
-                      : 'text-sky-400'
-                }`} />
-                <span>Greeks & Hedge</span>
-                {portfolioGreeks.tier === 'RED' ? (
-                  <span className="bg-rose-500 text-white text-[10px] px-1.5 py-0.2 rounded-full font-black animate-bounce shadow-md">
-                    🚨
+                <Activity className="w-3.5 h-3.5 text-slate-500" />
+                <span>Greeks</span>
+                {Array.isArray(positions) && positions.length > 0 && (
+                  <span className="bg-slate-200 text-slate-700 text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums">
+                    {positions.length}
                   </span>
-                ) : portfolioGreeks.tier === 'ORANGE' ? (
-                  <span className="bg-orange-500 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black animate-pulse shadow-sm">
-                    WATCH
-                  </span>
-                ) : (
-                  Array.isArray(positions) && positions.length > 0 && (
-                    <span className="bg-sky-500 text-slate-950 text-[10px] px-1.5 py-0.2 rounded-full font-black">
-                      {positions.length}
-                    </span>
-                  )
                 )}
               </button>
               {(() => {
@@ -2868,41 +2907,39 @@ export default function App() {
               {/* Permanent Live Portfolio Delta Monitor (ALWAYS VISIBLE across ALL TABS) */}
               <div
                 onClick={() => setActiveTab('greeks')}
-                className="flex items-center gap-2 text-xs cursor-pointer hover:opacity-90 transition-all select-none"
+                className="flex items-center gap-2 text-xs cursor-pointer hover:opacity-90 transition-opacity select-none shrink-0"
                 title={
                   portfolioGreeks.hasImbalanceData
-                    ? `Live Portfolio Delta (All Positions)\nNet Δ: ${portfolioGreeks.unitDelta >= 0 ? '+' : ''}${portfolioGreeks.unitDelta.toFixed(1)}\nCE Δ: ${portfolioGreeks.callUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.callUnitDelta.toFixed(1)} (${portfolioGreeks.ceSharePct.toFixed(1)}%)\nPE Δ: ${portfolioGreeks.putUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.putUnitDelta.toFixed(1)} (${portfolioGreeks.peSharePct.toFixed(1)}%)\nImbalance: ${portfolioGreeks.isOneSided ? `100% ${portfolioGreeks.heavySide} only` : portfolioGreeks.heavySide ? `${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide} heavy` : '0.0% (Balanced)'}\nClick to open Greeks & Hedge terminal`
-                    : 'Live Portfolio Delta (All Positions) • Click to open Greeks & Hedge terminal'
+                    ? `Live Portfolio Delta (All Positions)\nNet Δ: ${portfolioGreeks.unitDelta >= 0 ? '+' : ''}${portfolioGreeks.unitDelta.toFixed(1)}\nCE Δ: ${portfolioGreeks.callUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.callUnitDelta.toFixed(1)} (${portfolioGreeks.ceSharePct.toFixed(1)}%)\nPE Δ: ${portfolioGreeks.putUnitDelta >= 0 ? '+' : ''}${portfolioGreeks.putUnitDelta.toFixed(1)} (${portfolioGreeks.peSharePct.toFixed(1)}%)\nImbalance: ${portfolioGreeks.isOneSided ? `100% ${portfolioGreeks.heavySide} only` : portfolioGreeks.heavySide ? `${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide} heavy` : '0.0% (Balanced)'}\nClick to open Greeks terminal`
+                    : 'Live Portfolio Delta (All Positions) • Click to open Greeks terminal'
                 }
               >
-                <span className="text-slate-500 font-medium hidden sm:inline">Monitoring:</span>
+                <span className="text-slate-500 font-medium hidden sm:inline shrink-0">Monitoring:</span>
                 <span
-                  className={`font-mono font-bold px-2.5 py-0.5 rounded-lg border flex items-center gap-1.5 whitespace-nowrap transition-all shadow-xs ${
+                  className={`w-[14.25rem] shrink-0 font-bold tabular-nums px-2.5 py-0.5 rounded-lg border inline-flex items-center justify-between gap-1.5 whitespace-nowrap shadow-xs ${
                     portfolioGreeks.tier === 'RED'
-                      ? 'bg-rose-950/95 text-rose-200 border-rose-500/90 shadow-[0_0_20px_rgba(244,63,94,0.65)] ring-2 ring-rose-500/60 font-black animate-pulse'
+                      ? 'bg-rose-950/95 text-rose-200 border-rose-500/90 shadow-[0_0_20px_rgba(244,63,94,0.65)] ring-2 ring-rose-500/60 animate-pulse'
                       : portfolioGreeks.tier === 'ORANGE'
-                        ? 'bg-orange-950/90 text-orange-200 border-orange-500/80 shadow-[0_0_15px_rgba(249,115,22,0.45)] ring-1 ring-orange-400/50 font-black animate-pulse'
+                        ? 'bg-orange-950/90 text-orange-200 border-orange-500/80 shadow-[0_0_15px_rgba(249,115,22,0.45)] ring-1 ring-orange-400/50 animate-pulse'
                         : 'bg-slate-900/95 text-sky-400 border-sky-500/40 shadow-[0_0_10px_rgba(56,189,248,0.25)]'
                   }`}
                 >
-                  <span className="text-xs">
+                  <span className="text-xs w-4 text-center shrink-0">
                     {portfolioGreeks.tier === 'RED' ? '🚨' : portfolioGreeks.tier === 'ORANGE' ? '⚠️' : '🎯'}
                   </span>
-                  <span>
+                  <span className="w-[4.2rem] text-right shrink-0 tabular-nums">
                     {portfolioGreeks.unitDelta >= 0 ? '+' : ''}{portfolioGreeks.unitDelta.toFixed(1)}Δ
                   </span>
-                  {portfolioGreeks.hasImbalanceData && (
-                    <>
-                      <span className="opacity-40">|</span>
-                      <span>
-                        {portfolioGreeks.isOneSided
-                          ? `100% ${portfolioGreeks.heavySide} only`
-                          : portfolioGreeks.heavySide
-                            ? `Imb: ${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide}`
-                            : 'Imb: 0%'}
-                      </span>
-                    </>
-                  )}
+                  <span className="opacity-40 shrink-0">|</span>
+                  <span className="w-[6rem] text-left shrink-0 tabular-nums">
+                    {portfolioGreeks.hasImbalanceData
+                      ? portfolioGreeks.isOneSided
+                        ? `100% ${portfolioGreeks.heavySide} only`
+                        : portfolioGreeks.heavySide
+                          ? `Imb: ${portfolioGreeks.imbalancePct.toFixed(1)}% ${portfolioGreeks.heavySide}`
+                          : 'Imb: 0.0%'
+                      : 'Imb: --'}
+                  </span>
                 </span>
               </div>
             </div>
@@ -2917,6 +2954,7 @@ export default function App() {
             <StraddleTable
               strikes={strikes}
               atmStrike={atmStrike}
+              anchorAtm={anchorAtmMap[activeInstrument] || atmStrike}
               spotLtp={currentOverview?.spot_ltp}
               expiry={currentOverview?.expiry}
               strikeRange={strikeRange}
@@ -2940,6 +2978,7 @@ export default function App() {
               strikes={strikes}
               allStrikes={strikesCacheRef.current?.[activeInstrument] || strikes}
               atmStrike={atmStrike}
+              anchorAtm={anchorAtmMap[activeInstrument] || atmStrike}
               spotLtp={currentOverview?.spot_ltp}
               expiry={currentOverview?.expiry}
               strikeRange={strikeRange}

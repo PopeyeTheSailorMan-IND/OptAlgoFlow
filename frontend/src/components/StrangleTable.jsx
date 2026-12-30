@@ -7,6 +7,7 @@ export default function StrangleTable({
   strikes,
   allStrikes,
   atmStrike,
+  anchorAtm = 0,
   spotLtp,
   expiry,
   strikeRange = 5,
@@ -93,6 +94,7 @@ export default function StrangleTable({
     strikePool.find((row) => row.is_atm)?.strike ||
     strikePool[Math.floor(strikePool.length / 2)]?.strike ||
     0;
+  const windowCenterAtm = anchorAtm || effectiveAtm;
 
   // Detect active short strangles (explicitly ruled pairs + unambiguous manual/STRANGLE-tagged OTM short pairs)
   const detectedActivePairs = useMemo(() => {
@@ -182,14 +184,14 @@ export default function StrangleTable({
 
   // Build Strangle display pairs (Symmetric or Match Premium + pinned active pairs)
   const displayPairs = useMemo(() => {
-    if (!effectiveAtm || strikePool.length === 0) return [];
+    if (!windowCenterAtm || strikePool.length === 0) return [];
 
     const count = Math.max(1, Number(strikeRange) || 5);
     const otmPesDesc = strikePool
-      .filter((r) => r.strike < effectiveAtm && Number(r.pe_ltp) > 0)
+      .filter((r) => r.strike < windowCenterAtm && Number(r.pe_ltp) > 0)
       .sort((a, b) => b.strike - a.strike); // Nearest ATM PE first
     const otmCesAsc = strikePool
-      .filter((r) => r.strike > effectiveAtm && Number(r.ce_ltp) > 0)
+      .filter((r) => r.strike > windowCenterAtm && Number(r.ce_ltp) > 0)
       .sort((a, b) => a.strike - b.strike); // Nearest ATM CE first
 
     const generated = [];
@@ -235,8 +237,8 @@ export default function StrangleTable({
 
     if (matchMode === 'symmetric') {
       for (let k = 1; k <= count; k++) {
-        const peStk = effectiveAtm - k * step;
-        const ceStk = effectiveAtm + k * step;
+        const peStk = windowCenterAtm - k * step;
+        const ceStk = windowCenterAtm + k * step;
         const peRow = strikeMap.get(peStk);
         const ceRow = strikeMap.get(ceStk);
         if (!peRow || !ceRow) continue;
@@ -314,7 +316,7 @@ export default function StrangleTable({
     }
 
     return [...pinned, ...generated];
-  }, [effectiveAtm, strikePool, strikeMap, strikeRange, step, matchMode, premiumAnchor, detectedActivePairs]);
+  }, [windowCenterAtm, strikePool, strikeMap, strikeRange, step, matchMode, premiumAnchor, detectedActivePairs]);
 
   const isLoading = strikePool.length === 0 || displayPairs.length === 0;
 
@@ -512,12 +514,12 @@ export default function StrangleTable({
 
   const effectiveAutoSide = useMemo(() => {
     if (premiumAnchor !== 'auto') return premiumAnchor;
-    const otmPes = strikePool.filter((r) => r.strike < effectiveAtm && Number(r.pe_ltp) > 0).sort((a, b) => b.strike - a.strike);
-    const otmCes = strikePool.filter((r) => r.strike > effectiveAtm && Number(r.ce_ltp) > 0).sort((a, b) => a.strike - b.strike);
+    const otmPes = strikePool.filter((r) => r.strike < windowCenterAtm && Number(r.pe_ltp) > 0).sort((a, b) => b.strike - a.strike);
+    const otmCes = strikePool.filter((r) => r.strike > windowCenterAtm && Number(r.ce_ltp) > 0).sort((a, b) => a.strike - b.strike);
     const firstPe = Number(otmPes[0]?.pe_ltp || 0);
     const firstCe = Number(otmCes[0]?.ce_ltp || 0);
     return firstCe > 0 && (firstPe <= 0 || firstCe <= firstPe) ? 'CE' : 'PE';
-  }, [premiumAnchor, strikePool, effectiveAtm]);
+  }, [premiumAnchor, strikePool, windowCenterAtm]);
 
   return (
     <div className="mx-4 mb-20 overflow-x-auto rounded-xl glass-panel border border-slate-200/80 shadow-md transition-all">

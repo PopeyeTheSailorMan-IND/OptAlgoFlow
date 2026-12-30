@@ -78,6 +78,7 @@ class StrikeRow(BaseModel):
     ce_high: float
     ce_ltp: float
     ce_prev_close: float
+    ce_atp: float = 0.0
     ce_volume: int = 0
     ce_oi: int = 0
     
@@ -87,11 +88,13 @@ class StrikeRow(BaseModel):
     pe_high: float
     pe_ltp: float
     pe_prev_close: float
+    pe_atp: float = 0.0
     pe_volume: int = 0
     pe_oi: int = 0
     
     # Straddle Metrics
     straddle_ltp: float
+    straddle_vwap: float = 0.0
     straddle_prev_close: float
     straddle_decay_pts: float
     straddle_decay_pct: float
@@ -249,6 +252,8 @@ class MarketOverview(BaseModel):
     spot_high: float
     spot_low: float
     atm_strike: int
+    spot_atm_strike: Optional[int] = None
+    synthetic_future: Optional[float] = None
     atm_straddle_ltp: Optional[float] = None
     atm_ce_ltp: Optional[float] = None
     atm_pe_ltp: Optional[float] = None

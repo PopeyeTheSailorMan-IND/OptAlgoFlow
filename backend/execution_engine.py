@@ -49,7 +49,11 @@ class ExecutionEngine:
         self.live_positions_snapshot_file = self.data_dir / "live_positions_snapshot.json"
         self._live_snapshot_cache: Optional[Dict[str, Any]] = None
         self._live_snapshot_last_sig: str = ""
+        self._live_snapshot_last_fast_sig: Any = None
         self._live_snapshot_last_saved_ts: float = 0.0
+        self._booked_live_cache: List[Dict[str, Any]] = []
+        self._booked_live_cache_sig: Any = None
+        self._booked_live_cache_ts: float = 0.0
         self.live_targets_sl: Dict[str, Dict] = {}
         self.live_straddle_rules: List[Dict[str, Any]] = []
         self.live_strangle_rules: List[Dict[str, Any]] = []
@@ -1468,9 +1472,21 @@ class ExecutionEngine:
                 "saved_at_text": "",
             }
             self._live_snapshot_last_sig = ""
+            self._live_snapshot_last_fast_sig = None
             self._live_snapshot_last_saved_ts = 0.0
             return
         if status != "OK" or not live_positions:
+            return
+
+        now = time.time()
+        fast_sig = (
+            tuple(
+                (p.symbol, p.action, p.qty, p.lots, p.avg_price, p.strategy_tag, p.product_type, p.target, p.sl)
+                for p in live_positions
+            ),
+            tuple(b.get("id") or b.get("symbol") for b in booked_positions),
+        )
+        if fast_sig == self._live_snapshot_last_fast_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
             return
 
         positions = [p.dict() if hasattr(p, "dict") else dict(p) for p in live_positions]
@@ -1480,8 +1496,8 @@ class ExecutionEngine:
             "b": [b.get("id") or b.get("symbol") for b in booked_positions],
         }
         sig = json.dumps(sig_payload, sort_keys=True, default=str)
-        now = time.time()
         if sig == self._live_snapshot_last_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
+            self._live_snapshot_last_fast_sig = fast_sig
             return
 
         ist = datetime.utcnow() + timedelta(hours=5, minutes=30)
@@ -1496,6 +1512,7 @@ class ExecutionEngine:
         daily_file = self.data_dir / f"live_positions_{ist.strftime('%Y-%m-%d')}.json"
         self._write_json_atomic(daily_file, payload)
         self._live_snapshot_last_sig = sig
+        self._live_snapshot_last_fast_sig = fast_sig
         self._live_snapshot_last_saved_ts = now
         self._live_snapshot_cache = {
             "available": True,
@@ -1617,7 +1634,25 @@ class ExecutionEngine:
             return items
 
         if not (self.xts_client and self.xts_client.is_connected and self.xts_client.cached_positions):
+            self._booked_live_cache = []
+            self._booked_live_cache_sig = None
             return []
+
+        now_ts = time.time()
+        raw_sig = tuple(
+            (
+                p.get("TradingSymbol") or p.get("ExchangeInstrumentID"),
+                p.get("OpenBuyQuantity"),
+                p.get("OpenSellQuantity"),
+                p.get("Quantity", p.get("OpenPositionQuantity")),
+                p.get("BuyAveragePrice"),
+                p.get("SellAveragePrice"),
+                p.get("ProductType"),
+            )
+            for p in self.xts_client.cached_positions
+        )
+        if raw_sig == self._booked_live_cache_sig and (now_ts - self._booked_live_cache_ts) < 1.5:
+            return self._booked_live_cache
 
         booked: List[Dict[str, Any]] = []
         for p in self.xts_client.cached_positions:
@@ -1675,6 +1710,9 @@ class ExecutionEngine:
                 })
             except Exception as e:
                 print(f"[XTS BOOKED PARSE] Error: {e}")
+        self._booked_live_cache = booked
+        self._booked_live_cache_sig = raw_sig
+        self._booked_live_cache_ts = now_ts
         return booked
 
     def get_mtm_summary(self, is_paper: bool = True, positions_cache: Optional[List[PositionItem]] = None) -> Dict:
@@ -1848,12 +1886,14 @@ class ExecutionEngine:
         return cur
 
     async def _ensure_live_positions_and_ltps(self) -> None:
-        """Refreshes XTS positions and missing out-of-range OTM option LTPs before executing live exits."""
+        """Refreshes XTS positions only if empty/stale (>3s) and syncs missing LTPs before live exits."""
         if self.xts_client:
             if not self.xts_client.is_connected and self.xts_client.app_key and self.xts_client.secret_key:
                 await self.xts_client.login()
             if self.xts_client.is_connected:
-                await self.xts_client.get_positions(force=True)
+                cache_age = time.time() - float(getattr(self.xts_client, "_last_positions_time", 0.0) or 0.0)
+                if not self.xts_client.cached_positions or cache_age > 3.0:
+                    await self.xts_client.get_positions(force=True)
 
         if self.fyers_client and self.xts_client and self.xts_client.cached_positions:
             try:
@@ -1951,13 +1991,9 @@ class ExecutionEngine:
                     "count": len(pos_targets),
                     "details": [r if isinstance(r, dict) else {"success": False, "message": str(r)} for r in results],
                 }
-            if not is_paper and long_reqs:
-                short_slices = []
-                for r in short_results:
-                    if isinstance(r, dict) and isinstance(r.get("slices"), list):
-                        short_slices.extend(r["slices"])
-                if short_slices:
-                    await self.resolve_order_fills(short_slices, fallback_ltp=1.0, is_paper=False, wait_seconds=1.2)
+            if long_reqs:
+                # Brief socket-ordering yield (20ms live / 0ms paper) instead of polling orderbook for 1.2s+
+                await asyncio.sleep(0 if is_paper else 0.02)
 
         if long_reqs:
             long_results = list(await asyncio.gather(*[self.execute_order(r) for r in long_reqs], return_exceptions=True))
@@ -2431,14 +2467,15 @@ class ExecutionEngine:
 
     async def roll_position(self, req: RollPositionRequest) -> Dict:
         """
-        Adjusts/Rolls a position safely (Move Closer / Move Away):
-        1. Resolves real live LTPs for both current and target strikes (never relying on rough UI estimates).
-        2. Executes the CLOSING leg FIRST (e.g., BUY back existing SHORT to free margin BEFORE firing new SELL).
-        3. STRICT GATE: Verifies the closing leg actually succeeded & filled at broker before firing the new leg!
-        4. Verifies the opening leg succeeded and returns exact broker failure reasons if rejected.
+        Adjusts/Rolls (switches) a position instantly (Move Closer / Move Away):
+        1. Resolves LTPs strictly from in-memory chain/position cache (falls back to UI LTP — zero blocking HTTP lookup).
+        2. Fires the BUY leg FIRST immediately, then dispatches the SELL leg immediately right after
+           (20ms live / 0ms paper socket-ordering yield — zero orderbook fill polling delay).
+        3. Gathers both broker responses and reports exact success/failure details for each leg.
         """
         from option_chain_engine import option_chain_engine
 
+        t0 = time.perf_counter()
         instrument = self.resolve_instrument(req.instrument, symbol=req.symbol)
         lot_size = self.get_lot_size(instrument, symbol=req.symbol)
         roll_qty = req.lots * lot_size
@@ -2446,24 +2483,16 @@ class ExecutionEngine:
         close_strike, close_opt = self._parse_strike_and_opt(req.symbol)
         open_strike, open_opt = self._parse_strike_and_opt(req.target_symbol)
 
-        # Resolve accurate live market LTPs so MPO limit prices never miss the market
+        # Resolve accurate live LTPs from in-memory cache (0ms, no blocking REST round-trip)
         close_ltp = option_chain_engine.get_position_ltp(instrument, close_strike, close_opt, req.symbol)
         if not close_ltp or close_ltp <= 0:
             close_ltp = max(0.5, float(req.current_ltp or 0.5))
 
         open_ltp = option_chain_engine.get_position_ltp(instrument, open_strike, open_opt, req.target_symbol)
-        if (not open_ltp or open_ltp <= 0) and not req.is_paper and self.fyers_client:
-            try:
-                fyers_sym = option_chain_engine.resolve_fyers_symbol_for_position(
-                    instrument, open_strike, open_opt, req.target_symbol
-                )
-                if fyers_sym:
-                    await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, self.fyers_client, [fyers_sym])
-                    open_ltp = option_chain_engine.get_position_ltp(instrument, open_strike, open_opt, fyers_sym)
-            except Exception as e:
-                print(f"[ExecutionEngine] Roll live quote lookup warning: {e}")
         if not open_ltp or open_ltp <= 0:
             open_ltp = max(0.5, float(req.target_ltp or 0.5))
+
+        pos_product = None if req.is_paper else self._resolve_live_product_type(req.symbol, None)
 
         # Closing action opposes existing position; opening action matches existing direction
         close_action = "BUY" if req.action.upper() == "SELL" else "SELL"
@@ -2478,6 +2507,7 @@ class ExecutionEngine:
             instrument=instrument,
             strike=close_strike,
             opt_type=close_opt if close_opt in ("CE", "PE") else None,
+            product_type=pos_product,
             is_paper=req.is_paper,
             tag=f"ROLL_CLOSE_{req.symbol}",
         )
@@ -2491,69 +2521,79 @@ class ExecutionEngine:
             instrument=instrument,
             strike=open_strike,
             opt_type=open_opt if open_opt in ("CE", "PE") else None,
+            product_type=pos_product,
             is_paper=req.is_paper,
             tag=f"ROLL_OPEN_{req.target_symbol}",
         )
 
-        # STEP 1: Execute CLOSING leg FIRST (e.g., BUY back short) and confirm broker fill so margin is released
-        print(f"[ExecutionEngine] 🔄 ROLL STEP 1: Closing {close_order.symbol} ({close_action} {roll_qty} qty @ ~₹{close_ltp:.2f})...")
-        close_res = await self.execute_order(close_order)
-        close_slices = close_res.get("slices", []) if isinstance(close_res, dict) else []
-        if not close_res.get("success") or not close_slices:
-            err_msg = close_res.get("message", "Closing leg failed at broker") if isinstance(close_res, dict) else "Closing leg failed"
-            print(f"[ExecutionEngine] ❌ ROLL ABORTED on Step 1 ({close_action}): {err_msg}")
+        # ALWAYS fire BUY leg FIRST immediately, then fire SELL leg immediately without waiting for fill polling
+        if close_action == "BUY":
+            buy_order, sell_order = close_order, open_order
+        else:
+            buy_order, sell_order = open_order, close_order
+
+        print(f"[ExecutionEngine] ⚡ ROLL INSTANT: Firing BUY {buy_order.symbol} FIRST, dispatching SELL {sell_order.symbol} immediately ({roll_qty} qty)...")
+        buy_task = asyncio.create_task(self.execute_order(buy_order))
+        # Yield event loop briefly (20ms live / 0ms paper) so BUY HTTP request leaves socket strictly before SELL
+        await asyncio.sleep(0 if req.is_paper else 0.02)
+        gap_ms = (time.perf_counter() - t0) * 1000.0
+        sell_task = asyncio.create_task(self.execute_order(sell_order))
+
+        raw_buy_res, raw_sell_res = await asyncio.gather(buy_task, sell_task, return_exceptions=True)
+
+        def _normalize_res(res: Any, order: OrderRequest) -> Dict:
+            if isinstance(res, dict):
+                return res
             return {
                 "success": False,
-                "message": f"Roll aborted: {close_action} {req.symbol} failed ({err_msg}). New {open_action} order was NOT fired.",
-                "close_res": close_res,
-                "open_res": None,
+                "symbol": order.symbol,
+                "action": order.action,
+                "slices": [],
+                "message": str(res),
             }
 
-        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
-            close_fill = await self.resolve_order_fills(
-                slices=close_slices,
-                fallback_ltp=close_ltp,
-                is_paper=False,
-                wait_seconds=1.5,
-            )
-            if int(close_fill.get("filled_qty", 0)) <= 0:
-                err_msg = f"Closing {close_action} {req.symbol} has not filled yet at XTS"
-                print(f"[ExecutionEngine] ❌ ROLL ABORTED: {err_msg}")
-                return {
-                    "success": False,
-                    "message": f"{err_msg}. New {open_action} {req.target_symbol} was NOT fired to protect margin.",
-                    "close_res": close_res,
-                    "open_res": None,
-                }
+        buy_res = _normalize_res(raw_buy_res, buy_order)
+        sell_res = _normalize_res(raw_sell_res, sell_order)
 
-        # STEP 2: Fire OPENING leg (new SELL / BUY strike) immediately now that margin is freed
-        print(f"[ExecutionEngine] 🔄 ROLL STEP 2: Opening {open_order.symbol} ({open_action} {roll_qty} qty @ ~₹{open_ltp:.2f})...")
-        open_res = await self.execute_order(open_order)
+        if close_action == "BUY":
+            close_res, open_res = buy_res, sell_res
+        else:
+            close_res, open_res = sell_res, buy_res
+
+        close_slices = close_res.get("slices", []) if isinstance(close_res, dict) else []
         open_slices = open_res.get("slices", []) if isinstance(open_res, dict) else []
-        if not open_res.get("success") or not open_slices:
-            err_msg = open_res.get("message", "New strike order rejected by broker") if isinstance(open_res, dict) else "New strike order failed"
-            print(f"[ExecutionEngine] ❌ ROLL STEP 2 FAILED ({open_action} {req.target_symbol}): {err_msg}")
+        close_ok = bool(close_res.get("success")) and bool(close_slices)
+        open_ok = bool(open_res.get("success")) and bool(open_slices)
+        overall_ok = close_ok and open_ok
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[ExecutionEngine] ⚡ ROLL dispatched in {elapsed_ms:.1f}ms (BUY→SELL gap: {gap_ms:.1f}ms) | "
+            f"{close_action} {req.symbol} ok={close_ok} | {open_action} {req.target_symbol} ok={open_ok}"
+        )
+
+        # Invalidate positions and margin cache immediately in background so fresh state is fetched with 0ms delay
+        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
+            self.xts_client._last_positions_time = 0.0
+            asyncio.create_task(self.xts_client.get_positions(force=True))
+            asyncio.create_task(self.xts_client.get_balance(force=True))
+
+        if not overall_ok:
+            close_err = close_res.get("message", "Closing leg failed at broker")
+            open_err = open_res.get("message", "New strike order rejected by broker")
+            if close_ok and not open_ok:
+                msg = f"Closed {req.symbol}, BUT new {open_action} {req.target_symbol} failed: {open_err}"
+            elif not close_ok and open_ok:
+                msg = f"Opened {req.target_symbol}, BUT closing {close_action} {req.symbol} failed: {close_err}"
+            else:
+                msg = f"Roll failed: {close_action} {req.symbol} ({close_err}) | {open_action} {req.target_symbol} ({open_err})"
+            print(f"[ExecutionEngine] ❌ {msg}")
             return {
                 "success": False,
-                "message": f"Closed {req.symbol}, BUT new {open_action} {req.target_symbol} failed: {err_msg}",
+                "message": msg,
                 "close_res": close_res,
                 "open_res": open_res,
             }
-
-        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
-            open_fill = await self.resolve_order_fills(
-                slices=open_slices,
-                fallback_ltp=open_ltp,
-                is_paper=False,
-                wait_seconds=0.8,
-            )
-            if int(open_fill.get("filled_qty", 0)) <= 0 and not open_fill.get("open_order_ids"):
-                return {
-                    "success": False,
-                    "message": f"Closed {req.symbol}, BUT new {open_action} {req.target_symbol} did not fill / was rejected at XTS.",
-                    "close_res": close_res,
-                    "open_res": open_res,
-                }
 
         # Telegram notification (non-blocking)
         asyncio.create_task(telegram_notifier.send_message(
@@ -2562,12 +2602,6 @@ class ExecutionEngine:
             f"To: <b>{req.target_symbol}</b> ({open_action} @ ₹{open_ltp:.2f})\n"
             f"Lots: <b>{req.lots}</b> ({roll_qty} Qty) | Mode: {'PAPER' if req.is_paper else 'LIVE'}"
         ))
-
-        # Invalidate positions and margin cache immediately so fresh state is fetched with 0ms delay
-        if not req.is_paper and self.xts_client and self.xts_client.is_connected:
-            self.xts_client._last_positions_time = 0.0
-            asyncio.create_task(self.xts_client.get_positions(force=True))
-            asyncio.create_task(self.xts_client.get_balance(force=True))
 
         return {
             "success": True,

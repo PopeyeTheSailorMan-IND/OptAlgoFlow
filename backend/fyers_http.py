@@ -94,8 +94,8 @@ def resilient_fyers_request_raw(
             req_headers[k] = v
 
     strategies = [
-        ("default TLS + keep-alive", False, False),
         ("IPv4 + ignore EOF", True, False),
+        ("default TLS + keep-alive", False, False),
         ("IPv4 + TLS 1.2", True, True),
         ("default + TLS 1.2", False, True),
     ]

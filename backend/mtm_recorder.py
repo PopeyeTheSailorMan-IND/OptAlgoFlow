@@ -35,7 +35,7 @@ class MtmRecorder:
         self.min_recording_interval_sec: float = 2.0  # Record at most every 2 seconds
         self.heartbeat_interval_sec: float = 15.0     # Record at least every 15s even if MTM is unchanged
         self.last_disk_flush_ts: float = 0.0
-        self.disk_flush_interval_sec: float = 5.0    # Persist to disk every 5s
+        self.disk_flush_interval_sec: float = 30.0    # Persist to disk every 30s (full buffer stays in RAM)
 
         # Last values to detect meaningful changes
         self._last_live_total: Optional[float] = None

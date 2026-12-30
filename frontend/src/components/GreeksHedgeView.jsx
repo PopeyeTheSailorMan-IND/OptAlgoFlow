@@ -574,7 +574,8 @@ export default function GreeksHedgeView({
 
     const spot = primaryInst === 'SENSEX' ? sensexSpot : niftySpot;
     const step = primaryInst === 'SENSEX' ? 100 : 50;
-    const atmStrike = Math.round(spot / step) * step;
+    const ov = primaryInst === 'SENSEX' ? sensexOverview : niftyOverview;
+    const atmStrike = Number(ov?.lowest_atm_strike || ov?.atm_strike) || Math.round(spot / step) * step;
 
     const chain = Array.isArray(strikesCache?.[primaryInst]) ? strikesCache[primaryInst] : [];
     const atmRow = chain.find((row) => row.strike === atmStrike) || null;
@@ -631,7 +632,7 @@ export default function GreeksHedgeView({
         explanation: `Portfolio has ${formatNumber(netDelta, 0)} Unit Delta short exposure. Using ${primaryInst} Lot Size = ${lotSize} (ATM ${atmStrike} CE Δ ≈ ${formatNumber(atmCeDelta, 2)} → ~${formatNumber(deltaPerLot, 1)} Δ/lot), consider BUYing ~${lotsToHedge} Lot(s) (${qtyToHedge} Qty) of ${primaryInst} ${atmStrike} CE or SELLing ATM PE.`
       };
     }
-  }, [aggregates.total.unitDelta, activeCalcInstrument, legsWithGreeks.length, niftySpot, sensexSpot, strikesCache]);
+  }, [aggregates.total.unitDelta, activeCalcInstrument, legsWithGreeks.length, niftySpot, sensexSpot, niftyOverview, sensexOverview, strikesCache]);
 
   return (
     <div className="greeks-view flex flex-col gap-3 p-3 bg-slate-950 text-slate-100 min-h-[calc(100vh-140px)] rounded-2xl border border-slate-800 shadow-2xl font-sans">

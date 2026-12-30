@@ -160,6 +160,40 @@ function fmtCompactSigned(v) {
   return `${n > 0 ? '+' : ''}${fmtCompact(n)}`;
 }
 
+function fmtDurationSec(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return `${m}m ${String(remS).padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}h ${String(remM).padStart(2, '0')}m ${String(remS).padStart(2, '0')}s`;
+}
+
+function signalBadgeClass(cmdCode, cmdLabel, regime) {
+  const lbl = String(cmdLabel || '').toUpperCase();
+  if (regime === 'STRONG_BULLISH' || lbl === 'GO BULLISH') {
+    return 'bg-emerald-600 text-white border border-emerald-700';
+  }
+  if (regime === 'MILD_BULLISH' || lbl === 'LEAN BULLISH') {
+    return 'bg-emerald-100 text-emerald-900 border border-emerald-300';
+  }
+  if (regime === 'STRONG_BEARISH' || lbl === 'GO BEARISH') {
+    return 'bg-rose-600 text-white border border-rose-700';
+  }
+  if (regime === 'MILD_BEARISH' || lbl === 'LEAN BEARISH') {
+    return 'bg-rose-100 text-rose-900 border border-rose-300';
+  }
+  if (cmdCode === 'WAIT_HEDGE' || regime === 'CHOPPY_VOLATILE') {
+    return 'bg-amber-500 text-white border border-amber-600';
+  }
+  if (cmdCode === 'KEEP_BALANCE' || regime === 'RANGE_BOUND') {
+    return 'bg-sky-100 text-sky-900 border border-sky-300';
+  }
+  return 'bg-slate-200 text-slate-800 border border-slate-300';
+}
+
 function ScoreGauge({ score = 0, mildThr = 35, strongThr = 55 }) {
   const clamped = Math.max(-100, Math.min(100, Number(score) || 0));
   const pct = ((clamped + 100) / 200) * 100;
@@ -883,8 +917,12 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
   const [showSettings, setShowSettings] = useState(false);
   const [expandAllSignal, setExpandAllSignal] = useState(null);
   const [allExpanded, setAllExpanded] = useState(false);
-  const [bottomTab, setBottomTab] = useState('scorecard'); // scorecard | alerts | flips | positions
+  const [bottomTab, setBottomTab] = useState('signals'); // signals | scorecard | alerts | flips | positions
   const [alertFilter, setAlertFilter] = useState('ALL');
+  const [signalInstFilter, setSignalInstFilter] = useState('ALL'); // ALL | NIFTY | SENSEX
+  const [signalDateFilter, setSignalDateFilter] = useState('TODAY'); // TODAY | ALL | YYYY-MM-DD
+  const [signalApiData, setSignalApiData] = useState(null);
+  const [loadingSignals, setLoadingSignals] = useState(false);
   const [journalData, setJournalData] = useState(null);
   const [loadingJournal, setLoadingJournal] = useState(false);
   const [warmingUp, setWarmingUp] = useState(false);
@@ -897,6 +935,9 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
   const orderflow = marketBiasData?.orderflow || {};
   const indiaVix = marketBiasData?.india_vix || {};
   const recentFlips = marketBiasData?.recent_flips || [];
+  const wsSignalHistory = Array.isArray(marketBiasData?.signal_history) ? marketBiasData.signal_history : [];
+  const wsSignalCounts = marketBiasData?.signal_counts || {};
+  const sessionDate = marketBiasData?.session_date || signalApiData?.session_date || '';
   const coach = marketBiasData?.coach || {};
   const alignment = coach.alignment || {};
   const config = coach.config || {};
@@ -937,11 +978,44 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
     }
   }, [apiBase]);
 
+  const fetchSignals = useCallback(async (dateOverride = null) => {
+    setLoadingSignals(true);
+    try {
+      const targetDate = dateOverride || signalDateFilter;
+      const params = new URLSearchParams();
+      if (targetDate === 'TODAY' && sessionDate) {
+        params.set('date', sessionDate);
+      } else if (targetDate && targetDate !== 'TODAY') {
+        params.set('date', targetDate);
+      }
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      const res = await fetch(`${apiBase}/api/bias/signals${qs}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setSignalApiData(data);
+    } catch (e) {
+      // silent
+    } finally {
+      setLoadingSignals(false);
+    }
+  }, [apiBase, signalDateFilter, sessionDate]);
+
+  const lastSignalTotalRef = React.useRef(null);
+  useEffect(() => {
+    const curTotal = Number(wsSignalCounts?.today_total ?? 0);
+    if (bottomTab === 'signals' && lastSignalTotalRef.current !== null && curTotal !== lastSignalTotalRef.current) {
+      fetchSignals();
+    }
+    lastSignalTotalRef.current = curTotal;
+  }, [bottomTab, wsSignalCounts?.today_total, fetchSignals]);
+
   useEffect(() => {
     if (bottomTab === 'scorecard') {
       fetchJournal();
+    } else if (bottomTab === 'signals') {
+      fetchSignals();
     }
-  }, [bottomTab, fetchJournal]);
+  }, [bottomTab, fetchJournal, fetchSignals]);
 
   const handleSaveConfig = async (overrides = null) => {
     setSaving(true);
@@ -1020,6 +1094,53 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
     if (alertFilter === 'FLIPS') return a.kind === 'REGIME_FLIP';
     return true;
   });
+
+  // Merge live WS signal rows (real-time ticking durations/spot) with persisted API history
+  const availableSignalDates = Array.isArray(signalApiData?.available_dates) && signalApiData.available_dates.length > 0
+    ? signalApiData.available_dates
+    : (sessionDate ? [sessionDate] : []);
+
+  const displayedSignals = (() => {
+    const useLiveWs = signalDateFilter === 'TODAY';
+    const baseMap = new Map();
+    const apiRows = Array.isArray(signalApiData?.signals) ? signalApiData.signals : [];
+
+    // Seed with API rows first (full history beyond WS cap)
+    for (const r of apiRows) {
+      if (r && r.id) baseMap.set(r.id, r);
+    }
+    // Overlay live WS rows for today so active signal duration/spot ticks live
+    if (useLiveWs || signalDateFilter === 'ALL' || signalDateFilter === sessionDate) {
+      for (const r of wsSignalHistory) {
+        if (!r || !r.id) continue;
+        if (useLiveWs && sessionDate && r.date !== sessionDate) continue;
+        if (signalDateFilter !== 'ALL' && !useLiveWs && r.date !== signalDateFilter) continue;
+        baseMap.set(r.id, r);
+      }
+    }
+
+    let list = Array.from(baseMap.values());
+    if (useLiveWs && sessionDate) {
+      list = list.filter((r) => r.date === sessionDate);
+    } else if (signalDateFilter !== 'ALL' && !useLiveWs) {
+      list = list.filter((r) => r.date === signalDateFilter);
+    }
+    if (signalInstFilter !== 'ALL') {
+      list = list.filter((r) => r.instrument === signalInstFilter);
+    }
+    list.sort((a, b) => Number(b.start_ts || 0) - Number(a.start_ts || 0));
+    return list;
+  })();
+
+  const todaySignalCount = Number(wsSignalCounts.today_total ?? signalApiData?.counts?.today_total ?? 0);
+  const todayNiftyCount = Number(wsSignalCounts.today_nifty ?? signalApiData?.counts?.today_nifty ?? 0);
+  const todaySensexCount = Number(wsSignalCounts.today_sensex ?? signalApiData?.counts?.today_sensex ?? 0);
+  const activeNiftySig = displayedSignals.find((r) => r.instrument === 'NIFTY' && r.is_active)
+    || wsSignalHistory.find((r) => r.instrument === 'NIFTY' && r.is_active)
+    || null;
+  const activeSensexSig = displayedSignals.find((r) => r.instrument === 'SENSEX' && r.is_active)
+    || wsSignalHistory.find((r) => r.instrument === 'SENSEX' && r.is_active)
+    || null;
 
   return (
     <div className="space-y-5 pb-6">
@@ -1361,9 +1482,10 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
+              { id: 'signals', label: `Signal Log (${todaySignalCount || displayedSignals.length})`, icon: <History className="w-4 h-4" /> },
               { id: 'scorecard', label: 'Scorecard & Episodes', icon: <BarChart3 className="w-4 h-4" /> },
               { id: 'alerts', label: `Alert Log (${recentAlerts.length})`, icon: <ShieldAlert className="w-4 h-4" /> },
-              { id: 'flips', label: `Regime Flips (${recentFlips.length})`, icon: <History className="w-4 h-4" /> },
+              { id: 'flips', label: `Strong Flips (${recentFlips.length})`, icon: <Zap className="w-4 h-4" /> },
               { id: 'positions', label: 'Position Guard', icon: <Wind className="w-4 h-4" /> },
             ].map((tab) => (
               <button
@@ -1381,6 +1503,16 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
             ))}
           </div>
 
+          {bottomTab === 'signals' && (
+            <button
+              onClick={() => fetchSignals()}
+              disabled={loadingSignals}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingSignals ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          )}
           {bottomTab === 'scorecard' && (
             <button
               onClick={fetchJournal}
@@ -1394,6 +1526,200 @@ export default function MarketBiasView({ marketBiasData, apiBase, showToast }) {
         </div>
 
         <div className="p-5">
+          {/* Tab 0: Full-Timing Signal Change Log (Bias Coach tab only) */}
+          {bottomTab === 'signals' && (
+            <div className="space-y-4">
+              {/* Active Signal Timing Summary */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  { label: 'NIFTY Active Signal', sig: activeNiftySig, count: todayNiftyCount },
+                  { label: 'SENSEX Active Signal', sig: activeSensexSig, count: todaySensexCount },
+                ].map((item) => (
+                  <div key={item.label} className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wide text-slate-500">{item.label}</span>
+                      <span className="text-[10px] font-bold text-slate-500 tabular-nums">{item.count} chg today</span>
+                    </div>
+                    {item.sig ? (
+                      <>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] font-black ${signalBadgeClass(item.sig.command_code, item.sig.command_label, item.sig.regime)}`}>
+                            {item.sig.command_emoji} {item.sig.command_label}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-100 border border-emerald-300 px-1.5 py-0.5 rounded-full">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                            LIVE
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-600 tabular-nums">
+                          Since {item.sig.start_time} · Running <strong className="text-slate-900">{item.sig.duration_label || fmtDurationSec(item.sig.duration_sec)}</strong>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-xs font-semibold text-slate-400">Waiting for live market signal...</div>
+                    )}
+                  </div>
+                ))}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-col justify-center">
+                  <div className="text-[11px] font-black uppercase tracking-wide text-slate-500">Changes Today</div>
+                  <div className="text-2xl font-black tabular-nums text-slate-900 mt-0.5">{todaySignalCount}</div>
+                  <div className="text-[11px] font-semibold text-slate-500">NIFTY: {todayNiftyCount} · SENSEX: {todaySensexCount}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-col justify-center">
+                  <div className="text-[11px] font-black uppercase tracking-wide text-slate-500">Recorded History</div>
+                  <div className="text-2xl font-black tabular-nums text-indigo-700 mt-0.5">{displayedSignals.length}</div>
+                  <div className="text-[11px] font-semibold text-slate-500">Saved automatically on disk</div>
+                </div>
+              </div>
+
+              {/* Filter Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ListFilter className="w-4 h-4 text-slate-500 mr-1" />
+                  {['ALL', 'NIFTY', 'SENSEX'].map((inst) => (
+                    <button
+                      key={inst}
+                      onClick={() => setSignalInstFilter(inst)}
+                      className={`px-3 py-1 rounded-lg text-xs font-black cursor-pointer transition-all ${
+                        signalInstFilter === inst ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {inst}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <Clock className="w-3.5 h-3.5 text-slate-500" />
+                  <select
+                    value={signalDateFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSignalDateFilter(val);
+                      fetchSignals(val);
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer"
+                  >
+                    <option value="TODAY">Today ({sessionDate || 'Live'})</option>
+                    <option value="ALL">All Recorded Days</option>
+                    {availableSignalDates
+                      .filter((d) => d && d !== sessionDate)
+                      .map((d) => (
+                        <option key={d} value={d}>{d}</option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Signal Change Timeline Table */}
+              {displayedSignals.length === 0 ? (
+                <div className="text-sm font-medium text-slate-500 py-10 text-center bg-slate-50 rounded-xl border border-dashed border-slate-300 space-y-1">
+                  <div className="font-bold text-slate-700">No signal changes recorded yet for this filter.</div>
+                  <div className="text-xs text-slate-500">
+                    Every time NIFTY or SENSEX changes signal during live market hours (09:15–15:29 IST), it is recorded here with full start time, end time, duration, score, and spot move.
+                  </div>
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-slate-200 max-h-[28rem] overflow-y-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-100 text-slate-700 font-black uppercase sticky top-0 z-10 border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-2.5 text-left whitespace-nowrap">Date &amp; Timing (IST)</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Duration</th>
+                        <th className="px-3 py-2.5 text-left whitespace-nowrap">Index</th>
+                        <th className="px-3 py-2.5 text-left whitespace-nowrap">Signal Change</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Score</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Spot (Move)</th>
+                        <th className="px-3 py-2.5 text-left">Reason / Details</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 bg-white">
+                      {displayedSignals.map((rec) => {
+                        const spotMove = Number(rec.spot_change || 0);
+                        const hasEnd = Boolean(rec.end_time);
+                        const isLive = Boolean(rec.is_active) && !hasEnd;
+                        return (
+                          <tr
+                            key={rec.id}
+                            className={`hover:bg-slate-50 transition-colors ${isLive ? 'bg-indigo-50/35' : ''}`}
+                          >
+                            <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">
+                              <div className="font-black text-slate-900 flex items-center gap-1.5">
+                                <span>{rec.start_time || '--:--:--'}</span>
+                                <span className="text-slate-400">→</span>
+                                {isLive ? (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-100 border border-emerald-300 px-1.5 py-0.5 rounded-full">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                    LIVE
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-700">{rec.end_time || 'EOD'}</span>
+                                )}
+                              </div>
+                              <div className="text-[10px] font-semibold text-slate-500 mt-0.5">{rec.date}</div>
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap font-mono font-bold tabular-nums text-slate-800">
+                              {rec.duration_label || fmtDurationSec(rec.duration_sec)}
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                                rec.instrument === 'NIFTY'
+                                  ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                                  : 'bg-purple-100 text-purple-800 border border-purple-200'
+                              }`}>
+                                {rec.instrument}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {rec.from_label && rec.from_label !== 'START' && (
+                                  <>
+                                    <span className="text-[10px] font-bold text-slate-500">{rec.from_label}</span>
+                                    <span className="text-slate-400 text-[10px]">→</span>
+                                  </>
+                                )}
+                                <span className={`px-2 py-0.5 rounded-full text-[11px] font-black ${signalBadgeClass(rec.command_code, rec.command_label, rec.regime)}`}>
+                                  {rec.command_emoji} {rec.command_label}
+                                </span>
+                                {rec.fast_move && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-amber-300 text-slate-950">
+                                    ⚡ FAST
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] font-semibold text-slate-500 mt-0.5">
+                                {rec.regime_label || String(rec.regime || '').replace(/_/g, ' ')}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap font-bold tabular-nums text-slate-800">
+                              <span>{fmtSigned(rec.entry_score, 0)}</span>
+                              {rec.exit_score !== undefined && Number(rec.exit_score) !== Number(rec.entry_score) && (
+                                <span className="text-slate-400 font-semibold"> → {fmtSigned(rec.exit_score, 0)}</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap tabular-nums">
+                              <div className="font-bold text-slate-800">
+                                {fmtNum(rec.entry_spot, 0)}
+                                {rec.exit_spot && Number(rec.exit_spot) !== Number(rec.entry_spot) ? ` → ${fmtNum(rec.exit_spot, 0)}` : ''}
+                              </div>
+                              {spotMove !== 0 && (
+                                <div className={`text-[10px] font-black ${spotMove > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                  {fmtSigned(spotMove, 1)} pts
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-600 font-medium max-w-xs truncate" title={rec.headline || ''}>
+                              {rec.headline || '--'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Tab 1: Scorecard & Episodes */}
           {bottomTab === 'scorecard' && (
             <div className="space-y-4">

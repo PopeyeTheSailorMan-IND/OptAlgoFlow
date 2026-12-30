@@ -1,5 +1,5 @@
 import React from 'react';
-import { TrendingUp, TrendingDown, Clock, Activity } from 'lucide-react';
+import { TrendingUp, TrendingDown, Clock } from 'lucide-react';
 
 export default function TickerBar({
   niftyData,
@@ -182,8 +182,8 @@ export default function TickerBar({
             <span
               title={
                 displayAtmStrike
-                  ? `Lowest Straddle ATM Strike: ${displayAtmStrike.toLocaleString('en-IN')}${current?.atm_strike && current.atm_strike !== displayAtmStrike ? ` (Spot ATM: ${current.atm_strike.toLocaleString('en-IN')})` : ''}`
-                  : 'Lowest Straddle ATM Strike'
+                  ? `Synthetic / Lowest-Straddle ATM Strike: ${displayAtmStrike.toLocaleString('en-IN')}${typeof current?.synthetic_future === 'number' && current.synthetic_future > 0 ? ` | Syn Fut: ₹${current.synthetic_future.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ''}${current?.spot_atm_strike && current.spot_atm_strike !== displayAtmStrike ? ` | Spot ATM: ${current.spot_atm_strike.toLocaleString('en-IN')}` : ''}`
+                  : 'Synthetic / Lowest-Straddle ATM Strike'
               }
               className="tabular-nums font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200"
             >
@@ -298,11 +298,10 @@ export default function TickerBar({
         {/* MTM Line Chart Button */}
         <button
           onClick={onOpenMtmChart}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold transition-all shadow-xs cursor-pointer active:scale-95"
+          className="inline-flex items-center px-3 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold transition-all shadow-xs cursor-pointer active:scale-95"
           title="Open Real-Time Intraday MTM Line Chart"
         >
-          <Activity className="w-3.5 h-3.5 text-indigo-600" />
-          <span>📈 MTM Chart</span>
+          MTM
         </button>
       </div>
 

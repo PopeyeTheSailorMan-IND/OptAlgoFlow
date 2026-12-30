@@ -53,8 +53,9 @@ class FyersWebSocketManager:
         self.access_token: Optional[str] = None
         self.subscribed_symbols: List[str] = []
         self._lock = threading.Lock()
-        self._subscribe_lock = threading.Lock()
+        self._subscribe_lock = threading.RLock()
         self._rest_sync_task: Optional[asyncio.Task] = None
+        self._start_task: Optional[asyncio.Task] = None
         self._reconnecting: bool = False
         self._last_reconnect_at: float = 0.0
         self._last_quiet_sync_at: float = 0.0
@@ -264,14 +265,16 @@ class FyersWebSocketManager:
         with self._subscribe_lock:
             if conn_id is not None and conn_id != self._conn_seq:
                 return
-            self.subscribed_symbols = desired
-            feed_monitor.record_subscribed_symbols(self.subscribed_symbols)
-            try:
-                ws_obj.subscribe(symbols=self.subscribed_symbols, data_type="SymbolUpdate", channel=11)
-                feed_monitor.record_event("SUBSCRIBE_SENT", {"symbol_count": len(self.subscribed_symbols)})
-                print(f"[FYERS WS] Subscribed to {len(self.subscribed_symbols)} symbols on channel 11.")
-            except Exception as e:
-                feed_monitor.record_error(f"Error subscribing symbols: {str(e)}")
+            self.subscribed_symbols = list(desired)
+        feed_monitor.record_subscribed_symbols(desired)
+        try:
+            # Never hold _subscribe_lock across SDK subscribe(): it performs HTTP I/O
+            # and may synchronously invoke on_error({"invalid_symbols": ...}).
+            ws_obj.subscribe(symbols=desired, data_type="SymbolUpdate", channel=11)
+            feed_monitor.record_event("SUBSCRIBE_SENT", {"symbol_count": len(desired)})
+            print(f"[FYERS WS] Subscribed to {len(desired)} symbols on channel 11.")
+        except Exception as e:
+            feed_monitor.record_error(f"Error subscribing symbols: {str(e)}")
 
     def sync_new_symbols(self) -> int:
         """Subscribes newly opened positions or newly shifted ATM +- 20 strikes."""
@@ -290,16 +293,27 @@ class FyersWebSocketManager:
             new_syms = [s for s in desired if s not in current_set]
             if not new_syms:
                 return 0
-            try:
-                ws_obj.subscribe(symbols=new_syms, data_type="SymbolUpdate", channel=11)
-                self.subscribed_symbols = list(current_set.union(new_syms))
-                feed_monitor.record_subscribed_symbols(self.subscribed_symbols)
-                feed_monitor.record_event("DYNAMIC_SUBSCRIBE_ADDED", {"added": len(new_syms), "total": len(self.subscribed_symbols)})
-                print(f"[FYERS WS] Dynamically subscribed {len(new_syms)} new symbols (total: {len(self.subscribed_symbols)}).")
-                return len(new_syms)
-            except Exception as e:
-                feed_monitor.record_error(f"Error in dynamic symbol subscribe: {str(e)}")
-                return 0
+            # Reserve symbols before releasing lock so concurrent callers do not double-subscribe
+            self.subscribed_symbols = list(current_set.union(new_syms))
+        try:
+            # Never hold _subscribe_lock across SDK subscribe(): it performs HTTP I/O
+            # and may synchronously invoke on_error({"invalid_symbols": ...}).
+            ws_obj.subscribe(symbols=new_syms, data_type="SymbolUpdate", channel=11)
+            with self._subscribe_lock:
+                invalid_set = self._get_invalid_symbols_today()
+                self.subscribed_symbols = [s for s in self.subscribed_symbols if s not in invalid_set]
+                subscribed_snapshot = list(self.subscribed_symbols)
+                added_count = len([s for s in new_syms if s not in invalid_set])
+            feed_monitor.record_subscribed_symbols(subscribed_snapshot)
+            feed_monitor.record_event("DYNAMIC_SUBSCRIBE_ADDED", {"added": added_count, "total": len(subscribed_snapshot)})
+            print(f"[FYERS WS] Dynamically subscribed {added_count} new symbols (total: {len(subscribed_snapshot)}).")
+            return added_count
+        except Exception as e:
+            with self._subscribe_lock:
+                rollback_set = set(new_syms)
+                self.subscribed_symbols = [s for s in self.subscribed_symbols if s not in rollback_set]
+            feed_monitor.record_error(f"Error in dynamic symbol subscribe: {str(e)}")
+            return 0
 
     def _on_message(self, message: Any, conn_id: Optional[int] = None):
         """Callback for incoming WebSocket frames from FYERS."""
@@ -340,11 +354,11 @@ class FyersWebSocketManager:
                     msg_dict = parsed
             except Exception:
                 msg_dict = None
-        if msg_dict and isinstance(msg_dict.get("invalid_symbols"), list):
-            self._record_invalid_symbols(msg_dict["invalid_symbols"])
         err_str = str(message)
         feed_monitor.record_error(f"FYERS WS Error: {err_str}")
         print(f"[FYERS WS ERROR] {err_str}")
+        if msg_dict and isinstance(msg_dict.get("invalid_symbols"), list):
+            self._record_invalid_symbols(msg_dict["invalid_symbols"])
 
     def _on_close(self, message: Any, conn_id: Optional[int] = None):
         """Callback when WebSocket connection closes."""
@@ -422,9 +436,10 @@ class FyersWebSocketManager:
                     token = auth_manager.access_token or auth_manager.load_cached_token()
                     if token and not self._reconnecting:
                         if (now - feed_monitor.last_disconnect_time) > 6.0 and (now - self._last_reconnect_at) > 8.0:
-                            self._last_reconnect_at = now
-                            feed_monitor.record_event("WATCHDOG_AUTO_START", {"reason": f"Status {conn_status} during market hours"})
-                            await asyncio.to_thread(self.start, token, stuck_connecting)
+                            if self._start_task is None or self._start_task.done():
+                                self._last_reconnect_at = now
+                                feed_monitor.record_event("WATCHDOG_AUTO_START", {"reason": f"Status {conn_status} during market hours"})
+                                self._start_task = asyncio.create_task(asyncio.to_thread(self.start, token, stuck_connecting))
 
                 # 2. Full stall (>20s no WS tick while connected during market hours): single-owner reconnect + REST sync
                 elif report.get("is_stalled"):

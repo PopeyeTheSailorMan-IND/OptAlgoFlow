@@ -648,6 +648,13 @@ class RangeFlowEngine:
             print(f"[RangeFlowEngine] 📉 BEARISH BREAKDOWN! Spot {effective_spot:.2f} < Range Low {self.range_low:.2f}")
             await self._execute_bearish_entry(effective_spot)
 
+    def _select_atm_strike(self, spot: float) -> int:
+        """Selects Lowest Straddle Price ATM (tie-break by Synthetic Future), falling back to spot ATM."""
+        atm = option_chain_engine.get_atm_strike(self.instrument)
+        if atm and atm > 0 and (not spot or abs(atm - spot) <= 10 * self.strike_step):
+            return int(atm)
+        return int(round(spot / self.strike_step) * self.strike_step)
+
     async def _execute_bullish_entry(self, spot: float):
         """
         Bullish Breakout:
@@ -660,7 +667,7 @@ class RangeFlowEngine:
                 print(f"[RangeFlowEngine] Bullish entry blocked: {reason}")
                 return
 
-        atm_strike = int(round(spot / self.strike_step) * self.strike_step)
+        atm_strike = self._select_atm_strike(spot)
         hedge_strike = atm_strike - (self.hedge_distance * self.strike_step)
         qty = self.lots * self.lot_size
 
@@ -755,7 +762,7 @@ class RangeFlowEngine:
                 print(f"[RangeFlowEngine] Bearish entry blocked: {reason}")
                 return
 
-        atm_strike = int(round(spot / self.strike_step) * self.strike_step)
+        atm_strike = self._select_atm_strike(spot)
         hedge_strike = atm_strike + (self.hedge_distance * self.strike_step)
         qty = self.lots * self.lot_size
 

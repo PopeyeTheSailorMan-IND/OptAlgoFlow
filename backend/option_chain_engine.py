@@ -21,6 +21,13 @@ def is_market_open() -> bool:
         return False
     return dt_time(9, 0) <= now.time() <= dt_time(15, 45)
 
+def is_regular_trading_session() -> bool:
+    """Checks if NSE/BSE regular trading session is open: Mon-Fri 09:15 to 15:30 IST."""
+    now = datetime.now(IST)
+    if now.weekday() >= 5:  # Saturday or Sunday
+        return False
+    return dt_time(9, 15) <= now.time() <= dt_time(15, 30)
+
 class OptionChainEngine:
     def __init__(self):
         # Current realistic market state (aligned with official NSE/BSE closing numbers)
@@ -59,13 +66,22 @@ class OptionChainEngine:
         self._invalid_fyers_symbols: set = set()
         self._last_ws_tick_at: Dict[str, float] = {}
         self._last_ws_spot_at: Dict[str, float] = {}
+        self._atp_seed_attempted_at: Dict[str, float] = {}
+        self._atp_date: str = datetime.now(IST).strftime("%Y-%m-%d")
         self._straddle_history: Dict[Tuple[str, int], deque] = {}
         self._straddle_window_sec: float = 180.0  # 3-minute checkpoint interval
         self._straddle_checkpoints: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self._straddle_checkpoints_date: str = datetime.now(IST).strftime("%Y-%m-%d")
         self._straddle_day_lows: Dict[str, Dict[str, Any]] = {}
+        self._day_lows_dirty: bool = False
+        self._last_day_lows_save_ts: float = 0.0
+        self._last_live_option_tick_at: Dict[str, float] = {}
         self._checkpoints_dirty: bool = False
         self._last_checkpoints_save_ts: float = 0.0
+        self._bucket_cache_id: int = -1
+        self._bucket_cache_val: Tuple[str, str, float, bool] = ("", "", 0.0, False)
+        self._hms_cache_sec: int = -1
+        self._hms_cache_str: str = ""
         self._tick_seq: int = 0
         self._tick_loop = None
         self._tick_event = None
@@ -83,9 +99,11 @@ class OptionChainEngine:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.saved_market_file = self.data_dir / "last_saved_market_data.json"
         self.checkpoints_file = self.data_dir / "straddle_3m_checkpoints.json"
+        self.day_lows_file = self.data_dir / "straddle_day_lows.json"
         self.last_saved_time: Optional[str] = None
 
         self._load_straddle_checkpoints()
+        self._load_straddle_day_lows()
         # Attempt to load last saved market state from disk
         loaded = self.load_saved_market_state()
         if not loaded:
@@ -177,13 +195,17 @@ class OptionChainEngine:
                     str(k): str(v) for k, v in loaded_resolved.items() if k and v
                 }
 
+            saved_at_str = str(data.get("saved_at") or "")
+            saved_date_str = saved_at_str[:10] if len(saved_at_str) >= 10 else ""
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            keep_saved_atp = (saved_date_str == today_str) or (not is_regular_trading_session())
+
             for inst in ["NIFTY", "SENSEX"]:
                 inst_chain = chains.get(inst, {})
-                atm = self.get_atm_strike(inst)
                 self.chain_cache[inst] = {}
                 for strike_str, row_data in inst_chain.items():
                     strike = int(strike_str)
-                    row_data["is_atm"] = (strike == atm)
+                    row_data["is_atm"] = False
                     row = StrikeRow(**row_data)
                     row.straddle_3m_change_pts = 0.0
                     row.straddle_3m_change_pct = 0.0
@@ -192,10 +214,17 @@ class OptionChainEngine:
                     row.straddle_3m_window_sec = 0
                     row.ce_3m_ref_ltp = row.ce_ltp
                     row.pe_3m_ref_ltp = row.pe_ltp
+                    if not keep_saved_atp:
+                        row.ce_atp = 0.0
+                        row.pe_atp = 0.0
+                    self._recompute_straddle_vwap(row)
                     self.chain_cache[inst][strike] = row
                     self._record_straddle_3m_sample(inst, row, record=False)
                     self.symbol_to_strike[row.ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                     self.symbol_to_strike[row.pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
+                atm = self.get_atm_strike(inst)
+                for strike, row in self.chain_cache[inst].items():
+                    row.is_atm = (strike == atm)
 
             print(f"[OptionChainEngine] ⚡ Successfully loaded last saved market data from disk! (Saved at: {self.last_saved_time})")
             return True
@@ -209,14 +238,26 @@ class OptionChainEngine:
             return False
         return dt_time(9, 0) <= dt.time() <= dt_time(15, 45)
 
-    @staticmethod
-    def _get_3m_bucket_info(now_ts: float) -> Tuple[str, str, float, str]:
-        """Returns (date_str, bucket_label 'HH:MM', bucket_ts, exact_hms 'HH:MM:SS') aligned to 3-min IST marks (09:15, 09:18, 09:21...)."""
-        dt = datetime.fromtimestamp(now_ts, IST)
-        date_str = dt.strftime("%Y-%m-%d")
-        bucket_minute = (dt.minute // 3) * 3
-        bucket_dt = dt.replace(minute=bucket_minute, second=0, microsecond=0)
-        return date_str, bucket_dt.strftime("%H:%M"), bucket_dt.timestamp(), dt.strftime("%H:%M:%S")
+    def _get_3m_bucket_info(self, now_ts: float) -> Tuple[str, str, float, str, bool]:
+        """Cached lookup returning (date_str, bucket_label 'HH:MM', bucket_ts, exact_hms 'HH:MM:SS', is_open)."""
+        sec_i = int(now_ts)
+        bucket_id = sec_i // 180
+        if bucket_id != self._bucket_cache_id:
+            dt = datetime.fromtimestamp(sec_i, IST)
+            date_str = dt.strftime("%Y-%m-%d")
+            bucket_minute = (dt.minute // 3) * 3
+            bucket_dt = dt.replace(minute=bucket_minute, second=0, microsecond=0)
+            is_open_val = self._is_dt_market_open(dt)
+            self._bucket_cache_val = (date_str, bucket_dt.strftime("%H:%M"), bucket_dt.timestamp(), is_open_val)
+            self._bucket_cache_id = bucket_id
+        date_str, bucket_label, bucket_ts, is_open_val = self._bucket_cache_val
+        if sec_i != self._hms_cache_sec:
+            rem = (sec_i + 19800) % 86400  # IST (+05:30) seconds since midnight
+            hh, r = divmod(rem, 3600)
+            mm, ss = divmod(r, 60)
+            self._hms_cache_str = f"{hh:02d}:{mm:02d}:{ss:02d}"
+            self._hms_cache_sec = sec_i
+        return date_str, bucket_label, bucket_ts, self._hms_cache_str, is_open_val
 
     def _load_straddle_checkpoints(self) -> None:
         if not self.checkpoints_file.exists():
@@ -241,33 +282,95 @@ class OptionChainEngine:
                 if saved_date:
                     self._straddle_checkpoints_date = saved_date
                 print(f"[OptionChainEngine] Loaded {len(restored)} straddle 3m checkpoints for {self._straddle_checkpoints_date}")
-            saved_day_lows = data.get("day_lows") or {}
-            if isinstance(saved_day_lows, dict) and saved_day_lows:
-                today_str = datetime.now(IST).strftime("%Y-%m-%d")
-                restored_lows: Dict[str, Dict[str, Any]] = {}
-                for k_inst, v in saved_day_lows.items():
-                    if not isinstance(v, dict):
-                        continue
-                    try:
-                        low_val = float(v.get("low") or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if low_val <= 0:
-                        continue
-                    # Restore today's lows (or most recent saved low if market is currently closed)
-                    v_date = str(v.get("date") or saved_date or "")
-                    if v_date == today_str or not self.is_market_open():
-                        restored_lows[str(k_inst).upper()] = {
-                            "low": round(low_val, 2),
-                            "strike": int(v.get("strike") or 0),
-                            "time": str(v.get("time") or ""),
-                            "date": v_date,
-                        }
-                if restored_lows:
-                    self._straddle_day_lows = restored_lows
-                    print(f"[OptionChainEngine] Loaded straddle day lows: { {k: v['low'] for k, v in restored_lows.items()} }")
+            # Legacy migration fallback if dedicated straddle_day_lows.json does not exist yet
+            if not self.day_lows_file.exists():
+                saved_day_lows = data.get("day_lows") or {}
+                if isinstance(saved_day_lows, dict) and saved_day_lows:
+                    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                    restored_lows: Dict[str, Dict[str, Any]] = {}
+                    for k_inst, v in saved_day_lows.items():
+                        if not isinstance(v, dict):
+                            continue
+                        try:
+                            low_val = float(v.get("low") or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+                        if low_val <= 0:
+                            continue
+                        v_date = str(v.get("date") or saved_date or "")
+                        if v_date == today_str or not is_regular_trading_session():
+                            restored_lows[str(k_inst).upper()] = {
+                                "low": round(low_val, 2),
+                                "strike": int(v.get("strike") or 0),
+                                "time": str(v.get("time") or ""),
+                                "date": v_date,
+                            }
+                    if restored_lows:
+                        self._straddle_day_lows = restored_lows
+                        print(f"[OptionChainEngine] Migrated straddle day lows from checkpoints: { {k: v['low'] for k, v in restored_lows.items()} }")
         except Exception as e:
             print(f"[OptionChainEngine] Error loading straddle 3m checkpoints: {e}")
+
+    def _load_straddle_day_lows(self) -> None:
+        """Loads persisted Start-of-Day to EOD Lowest-ATM Straddle Day Lows from dedicated JSON."""
+        if not self.day_lows_file.exists():
+            if self._straddle_day_lows:
+                self.save_straddle_day_lows(force=True)
+            return
+        try:
+            with open(self.day_lows_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            restored_lows: Dict[str, Dict[str, Any]] = {}
+            for k_inst, v in data.items():
+                if not isinstance(v, dict):
+                    continue
+                try:
+                    low_val = float(v.get("low") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if low_val <= 0:
+                    continue
+                v_date = str(v.get("date") or "")
+                # Keep today's saved Day Low across all restarts; keep last session's EOD low when outside 09:15-15:30
+                if v_date == today_str or not is_regular_trading_session():
+                    restored_lows[str(k_inst).upper()] = {
+                        "low": round(low_val, 2),
+                        "strike": int(v.get("strike") or 0),
+                        "time": str(v.get("time") or ""),
+                        "date": v_date,
+                    }
+            if restored_lows:
+                self._straddle_day_lows = restored_lows
+                print(f"[OptionChainEngine] Loaded straddle day lows from disk: { {k: v['low'] for k, v in restored_lows.items()} }")
+        except Exception as e:
+            print(f"[OptionChainEngine] Error loading straddle day lows: {e}")
+
+    def save_straddle_day_lows(self, force: bool = False) -> bool:
+        """Atomically saves straddle day lows to disk immediately on new low (1s throttle unless force=True)."""
+        now_ts = time.time()
+        if not force and (now_ts - self._last_day_lows_save_ts) < 1.0:
+            self._day_lows_dirty = True
+            return False
+        try:
+            with self._sync_lock:
+                day_lows_copy = {
+                    inst: dict(val)
+                    for inst, val in self._straddle_day_lows.items()
+                }
+                self._day_lows_dirty = False
+                self._last_day_lows_save_ts = now_ts
+            with self._save_lock:
+                temp_file = self.day_lows_file.with_suffix(".tmp")
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(day_lows_copy, f, indent=2)
+                temp_file.replace(self.day_lows_file)
+            return True
+        except Exception as e:
+            print(f"[OptionChainEngine] Error saving straddle day lows: {e}")
+            return False
 
     def save_straddle_checkpoints(self) -> bool:
         try:
@@ -294,7 +397,9 @@ class OptionChainEngine:
             return False
 
     def flush_straddle_checkpoints_if_dirty(self) -> None:
-        if self._checkpoints_dirty and (time.time() - self._last_checkpoints_save_ts) >= 15.0:
+        if self._day_lows_dirty and (time.time() - self._last_day_lows_save_ts) >= 1.0:
+            self.save_straddle_day_lows(force=True)
+        if self._checkpoints_dirty and (time.time() - self._last_checkpoints_save_ts) >= 60.0:
             self.save_straddle_checkpoints()
 
     def _record_straddle_3m_sample(self, instrument: str, row: StrikeRow, now_ts: Optional[float] = None, record: bool = True) -> None:
@@ -316,9 +421,7 @@ class OptionChainEngine:
             return
 
         now = float(now_ts if now_ts is not None else time.time())
-        dt_now = datetime.fromtimestamp(now, IST)
-        date_str, bucket_label, bucket_ts, exact_hms = self._get_3m_bucket_info(now)
-        is_open_at_ts = self._is_dt_market_open(dt_now)
+        date_str, bucket_label, bucket_ts, exact_hms, is_open_at_ts = self._get_3m_bucket_info(now)
 
         if date_str != self._straddle_checkpoints_date and (record or is_open_at_ts):
             self._straddle_checkpoints.clear()
@@ -624,6 +727,113 @@ class OptionChainEngine:
             print(f"[OptionChainEngine] Error calling FYERS quotes: {e}")
         return {}
 
+    @staticmethod
+    def _recompute_straddle_vwap(row: StrikeRow) -> None:
+        """Sets straddle_vwap = CE ATP + PE ATP when both legs have valid ATP (> 0)."""
+        ce_atp = float(getattr(row, "ce_atp", 0.0) or 0.0)
+        pe_atp = float(getattr(row, "pe_atp", 0.0) or 0.0)
+        if ce_atp > 0 and pe_atp > 0:
+            row.straddle_vwap = round(ce_atp + pe_atp, 2)
+        else:
+            row.straddle_vwap = 0.0
+
+    @staticmethod
+    def _extract_atp_from_dict(data: Dict[str, Any]) -> float:
+        """Safely extracts Average Traded Price (ATP/VWAP) from FYERS WS or REST payloads."""
+        raw = data.get("avg_trade_price")
+        if raw is None:
+            raw = data.get("atp")
+        if raw is None:
+            return 0.0
+        try:
+            val = float(raw)
+            return round(val, 2) if val > 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _seed_missing_atp_quotes(self, fyers_client_wrapper, cooldown_sec: float = 300.0) -> int:
+        """
+        Seeds missing CE/PE ATP (VWAP) via batched FYERS /quotes calls (max 50 symbols/batch)
+        for strikes within active ATM +- range. During live WS hours, SymbolUpdate keeps ATP
+        updated on every tick so this only runs for symbols that do not yet have ATP.
+        """
+        if not fyers_client_wrapper or not getattr(fyers_client_wrapper, "is_connected", False):
+            return 0
+
+        now_ts = time.time()
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        effective_range = max(10, int(self.active_strike_range or 10))
+        missing_symbols: List[str] = []
+
+        with self._sync_lock:
+            if self._atp_date != today_str:
+                self._atp_date = today_str
+                self._atp_seed_attempted_at.clear()
+                for inst in ("NIFTY", "SENSEX"):
+                    for row in self.chain_cache.get(inst, {}).values():
+                        row.ce_atp = 0.0
+                        row.pe_atp = 0.0
+                        row.straddle_vwap = 0.0
+
+            for inst in ("NIFTY", "SENSEX"):
+                chain = self.chain_cache.get(inst, {})
+                if not chain:
+                    continue
+                atm = self.get_atm_strike(inst)
+                step = self.strike_steps.get(inst, 50)
+                min_s = atm - (effective_range * step)
+                max_s = atm + (effective_range * step)
+                for strike, row in chain.items():
+                    if not (min_s <= strike <= max_s):
+                        continue
+                    if (row.ce_atp or 0.0) <= 0 and row.ce_symbol:
+                        if (now_ts - self._atp_seed_attempted_at.get(row.ce_symbol, 0.0)) >= cooldown_sec:
+                            missing_symbols.append(row.ce_symbol)
+                    if (row.pe_atp or 0.0) <= 0 and row.pe_symbol:
+                        if (now_ts - self._atp_seed_attempted_at.get(row.pe_symbol, 0.0)) >= cooldown_sec:
+                            missing_symbols.append(row.pe_symbol)
+
+        missing_symbols = list(dict.fromkeys(missing_symbols))
+        if not missing_symbols:
+            return 0
+
+        for sym in missing_symbols:
+            self._atp_seed_attempted_at[sym] = now_ts
+
+        updated = 0
+        for i in range(0, len(missing_symbols), 50):
+            chunk = missing_symbols[i:i + 50]
+            res = self._call_fyers_quotes(fyers_client_wrapper, chunk)
+            if not isinstance(res, dict) or res.get("s") != "ok":
+                continue
+            with self._sync_lock:
+                for item in res.get("d", []):
+                    v = item.get("v", {}) if isinstance(item, dict) else {}
+                    sym = item.get("n") or v.get("symbol") or ""
+                    if not sym or item.get("s", "ok") != "ok":
+                        continue
+                    atp_val = self._extract_atp_from_dict(v)
+                    if atp_val <= 0:
+                        continue
+                    info = self.symbol_to_strike.get(sym)
+                    if not info:
+                        continue
+                    row = self.chain_cache.get(info["instrument"], {}).get(info["strike"])
+                    if not row:
+                        continue
+                    if info["is_ce"]:
+                        row.ce_atp = atp_val
+                    else:
+                        row.pe_atp = atp_val
+                    self._recompute_straddle_vwap(row)
+                    updated += 1
+
+        if updated > 0:
+            self._tick_seq += 1
+            self._notify_tick()
+            print(f"[OptionChainEngine] Seeded ATP/VWAP for {updated} option legs via FYERS /quotes.")
+        return updated
+
     def sync_extra_position_quotes(
         self,
         fyers_client_wrapper,
@@ -675,6 +885,13 @@ class OptionChainEngine:
                                         row.ce_ltp = lp_val
                                     else:
                                         row.pe_ltp = lp_val
+                                    atp_val = self._extract_atp_from_dict(v)
+                                    if atp_val > 0:
+                                        if info["is_ce"]:
+                                            row.ce_atp = atp_val
+                                        else:
+                                            row.pe_atp = atp_val
+                                        self._recompute_straddle_vwap(row)
                                     row.straddle_ltp = round(row.ce_ltp + row.pe_ltp, 2)
                                     row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
                                     if row.straddle_prev_close > 0:
@@ -724,10 +941,93 @@ class OptionChainEngine:
     def is_market_open(self) -> bool:
         return is_market_open()
 
+    def get_spot_atm_strike(self, instrument: str, spot_override: Optional[float] = None) -> int:
+        """Returns the spot-rounded strike (fallback when option chain CE/PE quotes are unavailable)."""
+        inst = instrument.upper()
+        spot = float(
+            spot_override
+            if spot_override is not None
+            else self.spot_prices.get(inst, 25800.0 if inst == "NIFTY" else 83900.0)
+        )
+        step = self.strike_steps.get(inst, 50)
+        return int(round(spot / step) * step) if spot > 0 else 0
+
+    def _compute_synthetic_future_and_atm(
+        self,
+        instrument: str,
+        chain_rows: Optional[Dict[int, StrikeRow]] = None,
+        spot_override: Optional[float] = None,
+    ) -> Tuple[Optional[float], int, Optional[StrikeRow]]:
+        """
+        Computes Synthetic Future and Lowest Straddle Price ATM strike:
+        1. Candidate band: spot_atm +- 10 steps (falling back to all valid CE/PE rows).
+        2. Synthetic Future (F_syn = K + CE - PE) using the candidate strike with smallest |CE - PE|.
+        3. ATM Strike = strike with Lowest Straddle Price (CE + PE), tie-break closest to F_syn, then spot.
+        Falls back to spot-rounded strike if no valid CE/PE quotes exist.
+        """
+        inst = instrument.upper()
+        spot = float(
+            spot_override
+            if spot_override is not None
+            else self.spot_prices.get(inst, 25800.0 if inst == "NIFTY" else 83900.0)
+        )
+        step = self.strike_steps.get(inst, 50)
+        spot_atm = int(round(spot / step) * step) if spot > 0 else 0
+        rows = chain_rows if chain_rows is not None else self.chain_cache.get(inst, {})
+        if not rows:
+            return None, spot_atm, None
+
+        band_min = spot_atm - (10 * step)
+        band_max = spot_atm + (10 * step)
+        candidates = [
+            r for s, r in rows.items()
+            if band_min <= s <= band_max and (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
+        ]
+        if not candidates:
+            candidates = [
+                r for r in rows.values()
+                if (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
+            ]
+        if not candidates:
+            return None, spot_atm, None
+
+        ref_row = min(
+            candidates,
+            key=lambda r: (abs(float(r.ce_ltp) - float(r.pe_ltp)), abs(r.strike - spot))
+        )
+        synthetic_future = round(float(ref_row.strike) + float(ref_row.ce_ltp) - float(ref_row.pe_ltp), 2)
+
+        best_row = min(
+            candidates,
+            key=lambda r: (
+                round(float(r.ce_ltp) + float(r.pe_ltp), 2),
+                abs(r.strike - synthetic_future),
+                abs(r.strike - spot),
+            )
+        )
+        return synthetic_future, int(best_row.strike), best_row
+
+    def resolve_atm_from_chain(
+        self,
+        instrument: str,
+        chain_rows: Dict[int, StrikeRow],
+        spot: Optional[float] = None,
+    ) -> int:
+        """Public helper to compute Lowest Straddle Price ATM (with Synthetic Future tie-break) from a chain snapshot."""
+        _, atm, _ = self._compute_synthetic_future_and_atm(instrument, chain_rows=chain_rows, spot_override=spot)
+        return atm
+
+    def get_synthetic_future(self, instrument: str) -> Optional[float]:
+        """Returns current Synthetic Future price (K + CE - PE) for NIFTY or SENSEX."""
+        with self._sync_lock:
+            syn_fut, _, _ = self._compute_synthetic_future_and_atm(instrument)
+            return syn_fut
+
     def get_atm_strike(self, instrument: str) -> int:
-        spot = self.spot_prices.get(instrument, 25800.0 if instrument == "NIFTY" else 83900.0)
-        step = self.strike_steps.get(instrument, 50)
-        return int(round(spot / step) * step)
+        """Returns Lowest Straddle Price ATM strike (tie-break by Synthetic Future), falling back to spot ATM."""
+        with self._sync_lock:
+            _, atm, _ = self._compute_synthetic_future_and_atm(instrument)
+            return atm
 
     def set_requested_strike_range(self, strike_range: int) -> bool:
         """
@@ -800,7 +1100,6 @@ class OptionChainEngine:
                     if rest_expiry:
                         self.selected_expiries[inst] = rest_expiry
 
-                    atm = self.get_atm_strike(inst)
                     old_chain = self.chain_cache.get(inst, {})
 
                     new_chain = {}
@@ -814,6 +1113,7 @@ class OptionChainEngine:
                         ce_ch = float(ce_leg.get("ltp_ch", ce_leg.get("ltpch", 0.0)))
                         ce_prev = round(ce_ltp - ce_ch, 2) if ce_ch != 0 else ce_ltp
                         ce_symbol = ce_leg.get("symbol", f"NSE:{inst}{strike}CE")
+                        ce_atp = self._extract_atp_from_dict(ce_leg)
                         ce_vol = int(ce_leg.get("volume", 0))
                         ce_oi = int(ce_leg.get("oi", 0))
 
@@ -821,6 +1121,7 @@ class OptionChainEngine:
                         pe_ch = float(pe_leg.get("ltp_ch", pe_leg.get("ltpch", 0.0)))
                         pe_prev = round(pe_ltp - pe_ch, 2) if pe_ch != 0 else pe_ltp
                         pe_symbol = pe_leg.get("symbol", f"NSE:{inst}{strike}PE")
+                        pe_atp = self._extract_atp_from_dict(pe_leg)
                         pe_vol = int(pe_leg.get("volume", 0))
                         pe_oi = int(pe_leg.get("oi", 0))
 
@@ -833,8 +1134,17 @@ class OptionChainEngine:
                             pe_ltp = old_row.pe_ltp
                             pe_vol = max(pe_vol, old_row.pe_volume)
                             pe_oi = old_row.pe_oi or pe_oi
+                        # Preserve existing ATP for the same contract when optionchain omits it
+                        if old_row and old_row.ce_symbol == ce_symbol and (old_row.ce_atp or 0.0) > 0:
+                            if ce_atp <= 0 or self._last_ws_tick_at.get(ce_symbol, 0.0) > ws_fresh_cutoff:
+                                ce_atp = float(old_row.ce_atp)
+                        if old_row and old_row.pe_symbol == pe_symbol and (old_row.pe_atp or 0.0) > 0:
+                            if pe_atp <= 0 or self._last_ws_tick_at.get(pe_symbol, 0.0) > ws_fresh_cutoff:
+                                pe_atp = float(old_row.pe_atp)
 
                         straddle_ltp = round(ce_ltp + pe_ltp, 2)
+                        if ce_ltp > 0 and pe_ltp > 0:
+                            self._last_live_option_tick_at[inst] = time.time()
                         straddle_prev = round(ce_prev + pe_prev, 2)
                         decay_pts = round(straddle_prev - straddle_ltp, 2)
                         decay_pct = round((decay_pts / straddle_prev * 100), 2) if straddle_prev > 0 else 0.0
@@ -855,12 +1165,13 @@ class OptionChainEngine:
 
                         row = StrikeRow(
                             strike=strike,
-                            is_atm=(strike == atm),
+                            is_atm=False,
                             ce_symbol=ce_symbol,
                             ce_low=ce_low_val,
                             ce_high=ce_high_val,
                             ce_ltp=ce_ltp,
                             ce_prev_close=ce_prev,
+                            ce_atp=ce_atp,
                             ce_volume=ce_vol,
                             ce_oi=ce_oi,
                             pe_symbol=pe_symbol,
@@ -868,9 +1179,11 @@ class OptionChainEngine:
                             pe_high=pe_high_val,
                             pe_ltp=pe_ltp,
                             pe_prev_close=pe_prev,
+                            pe_atp=pe_atp,
                             pe_volume=pe_vol,
                             pe_oi=pe_oi,
                             straddle_ltp=straddle_ltp,
+                            straddle_vwap=round(ce_atp + pe_atp, 2) if (ce_atp > 0 and pe_atp > 0) else 0.0,
                             straddle_prev_close=straddle_prev,
                             straddle_decay_pts=decay_pts,
                             straddle_decay_pct=decay_pct
@@ -879,6 +1192,10 @@ class OptionChainEngine:
                         new_chain[strike] = row
                         new_symbol_map[ce_symbol] = {"instrument": inst, "strike": strike, "is_ce": True}
                         new_symbol_map[pe_symbol] = {"instrument": inst, "strike": strike, "is_ce": False}
+
+                    _, atm, _ = self._compute_synthetic_future_and_atm(inst, new_chain)
+                    for strike, row in new_chain.items():
+                        row.is_atm = (strike == atm)
 
                     self.chain_cache[inst] = new_chain
                     stale_syms = [s for s, m in self.symbol_to_strike.items() if m.get("instrument") == inst]
@@ -898,6 +1215,11 @@ class OptionChainEngine:
         synced_any = any(results)
         if synced_any:
             self.fetched_strike_range = max(self.fetched_strike_range, req_strikecount)
+            # Seed any missing CE/PE ATP values from FYERS /quotes so Straddle VWAP shows immediately
+            try:
+                self._seed_missing_atp_quotes(fyers_client_wrapper)
+            except Exception as e:
+                print(f"[OptionChainEngine] Error seeding ATP quotes: {e}")
             try:
                 from feed_monitor import feed_monitor
                 feed_monitor.record_rest_sync()
@@ -1006,35 +1328,18 @@ class OptionChainEngine:
             if inst not in self.chain_cache or not self.chain_cache[inst]:
                 self._init_default_chains()
             spot = self.spot_prices.get(inst, 25819.25 if inst == "NIFTY" else 83938.28)
-            atm = self.get_atm_strike(inst)
+            spot_atm = self.get_spot_atm_strike(inst, spot_override=spot)
             metrics = dict(self.spot_metrics.get(inst, {}))
             expiry = self.selected_expiries.get(inst, "Current Weekly")
             last_saved = getattr(self, "last_saved_time", None)
-            atm_row = self.chain_cache.get(inst, {}).get(atm)
-            atm_straddle_ltp = round(atm_row.straddle_ltp, 2) if atm_row else None
-            atm_ce_ltp = round(atm_row.ce_ltp, 2) if atm_row else None
-            atm_pe_ltp = round(atm_row.pe_ltp, 2) if atm_row else None
 
-            # Lowest Straddle Price ATM (CE + PE minimum among valid strikes near spot)
-            step = self.strike_steps.get(inst, 50)
+            # Synthetic Future & Lowest Straddle Price ATM (CE + PE minimum, tie-break closest to Synthetic Future)
             chain_rows = self.chain_cache.get(inst, {})
-            band_min = atm - (10 * step)
-            band_max = atm + (10 * step)
-            candidates = [
-                r for s, r in chain_rows.items()
-                if band_min <= s <= band_max and (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
-            ]
-            if not candidates:
-                candidates = [
-                    r for r in chain_rows.values()
-                    if (r.ce_ltp or 0) > 0 and (r.pe_ltp or 0) > 0
-                ]
+            synthetic_future, atm, best_row = self._compute_synthetic_future_and_atm(
+                inst, chain_rows=chain_rows, spot_override=spot
+            )
 
-            if candidates:
-                best_row = min(
-                    candidates,
-                    key=lambda r: (round(float(r.ce_ltp) + float(r.pe_ltp), 2), abs(r.strike - spot))
-                )
+            if best_row:
                 self._record_straddle_3m_sample(inst, best_row, record=False)
                 lowest_atm_strike = best_row.strike
                 lowest_atm_straddle_ltp = round(float(best_row.ce_ltp) + float(best_row.pe_ltp), 2)
@@ -1045,7 +1350,14 @@ class OptionChainEngine:
                 lowest_atm_3m_ref_ltp = round(float(best_row.straddle_3m_ref_ltp or 0.0), 2)
                 lowest_atm_3m_ref_time = str(best_row.straddle_3m_ref_time or "")
                 lowest_atm_3m_win = int(best_row.straddle_3m_window_sec or 0)
+                atm_straddle_ltp = lowest_atm_straddle_ltp
+                atm_ce_ltp = lowest_atm_ce_ltp
+                atm_pe_ltp = lowest_atm_pe_ltp
             else:
+                atm_row = chain_rows.get(atm)
+                atm_straddle_ltp = round(atm_row.straddle_ltp, 2) if atm_row else None
+                atm_ce_ltp = round(atm_row.ce_ltp, 2) if atm_row else None
+                atm_pe_ltp = round(atm_row.pe_ltp, 2) if atm_row else None
                 lowest_atm_strike = atm
                 lowest_atm_straddle_ltp = atm_straddle_ltp
                 lowest_atm_ce_ltp = atm_ce_ltp
@@ -1056,19 +1368,26 @@ class OptionChainEngine:
                 lowest_atm_3m_ref_time = ""
                 lowest_atm_3m_win = 0
 
-            # Track intraday Lowest-ATM Straddle Day Low per index
+            # Track intraday Lowest-ATM Straddle Day Low strictly from Start-of-Day (09:15) to EOD (15:30 IST)
+            # Persists immediately to dedicated backend/data/straddle_day_lows.json so restarts never lose the true Day Low.
             now_dt = datetime.now(IST)
             today_str = now_dt.strftime("%Y-%m-%d")
             now_hms = now_dt.strftime("%H:%M:%S")
-            market_open_now = self.is_market_open()
+            today_open_ts = now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+            in_regular_session = is_regular_trading_session()
+            has_fresh_today_tick = self._last_live_option_tick_at.get(inst, 0.0) >= today_open_ts
+            day_low_updated = False
+
             cur_day_low = self._straddle_day_lows.get(inst)
-            if cur_day_low and market_open_now and cur_day_low.get("date") != today_str:
+            if cur_day_low and in_regular_session and cur_day_low.get("date") != today_str:
                 cur_day_low = None
                 self._straddle_day_lows.pop(inst, None)
+                self._day_lows_dirty = True
                 self._checkpoints_dirty = True
 
             if (
-                market_open_now
+                in_regular_session
+                and has_fresh_today_tick
                 and lowest_atm_straddle_ltp is not None
                 and lowest_atm_straddle_ltp > 0
                 and (lowest_atm_ce_ltp or 0) > 0
@@ -1083,7 +1402,9 @@ class OptionChainEngine:
                         "date": today_str,
                     }
                     self._straddle_day_lows[inst] = cur_day_low
+                    self._day_lows_dirty = True
                     self._checkpoints_dirty = True
+                    day_low_updated = True
 
             if cur_day_low:
                 day_low_val = round(float(cur_day_low["low"]), 2)
@@ -1100,6 +1421,9 @@ class OptionChainEngine:
                 day_low_time = ""
                 is_at_day_low = False
 
+        if day_low_updated:
+            self.save_straddle_day_lows()
+
         change = metrics.get("change", 469.60 if inst == "NIFTY" else 1502.29)
         pct = metrics.get("change_pct", round((change / (spot - change)) * 100, 2) if (spot - change) != 0 else 0.0)
         high = metrics.get("high", spot + 130.0)
@@ -1115,6 +1439,8 @@ class OptionChainEngine:
             spot_high=high,
             spot_low=low,
             atm_strike=atm,
+            spot_atm_strike=spot_atm,
+            synthetic_future=synthetic_future,
             atm_straddle_ltp=atm_straddle_ltp,
             atm_ce_ltp=atm_ce_ltp,
             atm_pe_ltp=atm_pe_ltp,
@@ -1198,10 +1524,12 @@ class OptionChainEngine:
                     return False
 
                 self._last_ws_tick_at[symbol] = now
+                self._last_live_option_tick_at[inst] = now
                 high_val = float(tick["high_price"]) if tick.get("high_price") else None
                 low_val = float(tick["low_price"]) if tick.get("low_price") else None
                 vol_val = int(tick["vol_traded_today"]) if tick.get("vol_traded_today") is not None else None
                 oi_val = int(tick["oi"]) if tick.get("oi") is not None else None
+                atp_val = self._extract_atp_from_dict(tick)
 
                 if is_ce:
                     row.ce_ltp = ltp
@@ -1209,15 +1537,19 @@ class OptionChainEngine:
                     if low_val: row.ce_low = min(row.ce_low, low_val)
                     if vol_val: row.ce_volume = vol_val
                     if oi_val: row.ce_oi = oi_val
+                    if atp_val > 0: row.ce_atp = atp_val
                 else:
                     row.pe_ltp = ltp
                     if high_val: row.pe_high = max(row.pe_high, high_val)
                     if low_val: row.pe_low = min(row.pe_low, low_val)
                     if vol_val: row.pe_volume = vol_val
                     if oi_val: row.pe_oi = oi_val
+                    if atp_val > 0: row.pe_atp = atp_val
 
                 # Recompute straddle metrics
                 row.straddle_ltp = round(row.ce_ltp + row.pe_ltp, 2)
+                if atp_val > 0:
+                    self._recompute_straddle_vwap(row)
                 row.straddle_decay_pts = round(row.straddle_prev_close - row.straddle_ltp, 2)
                 if row.straddle_prev_close > 0:
                     row.straddle_decay_pct = round((row.straddle_decay_pts / row.straddle_prev_close) * 100, 2)
@@ -1271,6 +1603,7 @@ class OptionChainEngine:
         """Updates strike cache with live incoming WebSocket tick."""
         inst = instrument.upper()
         if inst in self.chain_cache and strike in self.chain_cache[inst]:
+            self._last_live_option_tick_at[inst] = time.time()
             row = self.chain_cache[inst][strike]
             if is_ce:
                 row.ce_ltp = ltp

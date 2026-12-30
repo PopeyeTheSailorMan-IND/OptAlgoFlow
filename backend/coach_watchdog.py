@@ -626,16 +626,19 @@ class CoachWatchdog:
             "total_episodes": len(all_eps),
         }
 
-    def get_status_payload(self) -> Dict[str, Any]:
+    def get_status_payload(self, include_alerts: bool = True) -> Dict[str, Any]:
         with self._lock:
-            return {
+            payload: Dict[str, Any] = {
                 "alignment": dict(self._latest_alignment),
                 "eod_alert": self._latest_eod_alert,
                 "config": dict(self.config),
                 "scorecard": self.compute_scorecard(),
-                "recent_alerts": list(self._recent_alerts)[:25],
+                "recent_alerts_count": len(self._recent_alerts),
                 "telegram_configured": bool(telegram_notifier.bot_token and telegram_notifier.chat_id),
             }
+            if include_alerts:
+                payload["recent_alerts"] = list(self._recent_alerts)[:25]
+            return payload
 
     def get_journal_payload(self) -> Dict[str, Any]:
         with self._lock:

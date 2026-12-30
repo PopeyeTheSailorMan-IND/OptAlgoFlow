@@ -439,17 +439,16 @@ class SensexVwapBreakdownEngine:
         lock_for_day: bool = True,
     ) -> int:
         """
-        Rule 2.1 & Rule 5: Synthetic ATM Determination at 09:25:00 AM
+        Rule 2.1 & Rule 5: Synthetic Future & Lowest Straddle ATM Determination at 09:25:00 AM
         - Record SENSEX spot S, compute Base = round(S / 100) * 100.
         - Candidate set: [Base - 100, Base, Base + 100].
-        - Select strike with lowest |CE - PE| premium difference.
+        - Compute Synthetic Future (F_syn = K + CE - PE) from the candidate with lowest |CE - PE|.
+        - Select strike with Lowest Straddle Price (CE + PE), tie-break closest to F_syn, then spot.
         - Lock for the entire day ONLY when lock_for_day=True (at/after 09:25:00 AM).
         """
         base = int(round(spot / self.strike_step) * self.strike_step)
         candidates = [base - self.strike_step, base, base + self.strike_step]
 
-        best_strike = base
-        min_diff = float("inf")
         candidate_details = []
 
         chain = option_chain_engine.chain_cache.get("SENSEX", {})
@@ -475,31 +474,44 @@ class SensexVwapBreakdownEngine:
                 pe_p = max(50.0, round(500.0 + dist * 0.5, 2))
 
             diff = round(abs(ce_p - pe_p), 2)
+            straddle_price = round(ce_p + pe_p, 2)
             candidate_details.append({
                 "strike": strike,
                 "ce_price": round(ce_p, 2),
                 "pe_price": round(pe_p, 2),
-                "diff": diff
+                "diff": diff,
+                "straddle_price": straddle_price,
             })
 
-            if diff < min_diff:
-                min_diff = diff
-                best_strike = strike
+        ref_cand = min(candidate_details, key=lambda c: (c["diff"], abs(c["strike"] - spot)))
+        synthetic_future = round(ref_cand["strike"] + ref_cand["ce_price"] - ref_cand["pe_price"], 2)
+        best_cand = min(
+            candidate_details,
+            key=lambda c: (c["straddle_price"], abs(c["strike"] - synthetic_future), abs(c["strike"] - spot))
+        )
+        best_strike = int(best_cand["strike"])
+        min_diff = float(best_cand["diff"])
+        min_straddle_price = float(best_cand["straddle_price"])
 
         self.session_date = datetime.now(IST).strftime("%Y-%m-%d")
         self.atm_selection_details = {
             "time": "09:25:00" if lock_for_day else datetime.now(IST).strftime("%H:%M:%S"),
             "spot": round(spot, 2),
+            "synthetic_future": synthetic_future,
             "base_strike": base,
             "candidates": candidate_details,
             "selected_strike": best_strike,
             "min_diff": round(min_diff, 2),
+            "min_straddle_price": round(min_straddle_price, 2),
             "persistence": "Day-Long Locked" if lock_for_day else "Provisional (Locks 09:25)"
         }
         if lock_for_day:
             self.atm_strike = best_strike
             self.atm_locked_today = True
-            self.last_status_message = f"Synthetic ATM Strike {best_strike} locked for today (Spot: {spot:,.2f} | Straddle Diff: ₹{min_diff:.2f})."
+            self.last_status_message = (
+                f"Synthetic ATM Strike {best_strike} locked for today "
+                f"(SynFut: {synthetic_future:,.2f} | ATM Price: ₹{min_straddle_price:.2f} | Diff: ₹{min_diff:.2f})."
+            )
             print(f"[SensexVwapEngine] {self.last_status_message}")
             self._save_persisted_state()
         return best_strike
@@ -851,9 +863,12 @@ class SensexVwapBreakdownEngine:
             return
 
     def _get_effective_strike(self) -> Optional[int]:
-        """Returns locked ATM strike, or provisional ATM from live SENSEX spot if before 09:25 AM."""
+        """Returns locked ATM strike, or provisional Lowest-Straddle/Synthetic ATM if before 09:25 AM."""
         if self.atm_strike:
             return self.atm_strike
+        atm = option_chain_engine.get_atm_strike("SENSEX")
+        if atm and atm > 0:
+            return int(atm)
         spot = option_chain_engine.spot_prices.get("SENSEX")
         if spot and spot > 0:
             return int(round(spot / self.strike_step) * self.strike_step)

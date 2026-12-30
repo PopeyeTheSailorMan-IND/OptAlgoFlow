@@ -227,6 +227,10 @@ class NiftyMartingaleBuyEngine:
             print(f"[NiftyMartingaleBuy] Instrument sync warning: {e}")
 
     def select_atm_strike(self, spot: float) -> int:
+        """Selects Lowest Straddle Price ATM (tie-break by Synthetic Future), falling back to spot ATM."""
+        atm = option_chain_engine.get_atm_strike("NIFTY")
+        if atm and atm > 0 and (not spot or abs(atm - spot) <= 10 * 50):
+            return int(atm)
         return int(round(spot / 50.0) * 50)
 
     def get_locked_fyers_symbols(self) -> List[str]:
@@ -315,7 +319,9 @@ class NiftyMartingaleBuyEngine:
             leg["token"] = tok
             leg["fyers_symbol"] = fs
 
-        self.last_status_message = f"🔒 09:20 ATM Strike Locked at {atm} (Custom strikes preserved) | Spot: {spot:,.2f}"
+        syn_fut = option_chain_engine.get_synthetic_future("NIFTY")
+        syn_txt = f" | SynFut: {syn_fut:,.2f}" if syn_fut else ""
+        self.last_status_message = f"🔒 09:20 ATM Strike Locked at {atm} (Custom strikes preserved) | Spot: {spot:,.2f}{syn_txt}"
         print(f"[NiftyMartingaleBuy] {self.last_status_message}")
         self._save_persisted_state()
         return True

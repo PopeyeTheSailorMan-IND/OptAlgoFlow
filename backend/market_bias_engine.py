@@ -32,7 +32,20 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 OI_BASELINE_FILE = DATA_DIR / "bias_oi_baseline.json"
+SIGNAL_HISTORY_FILE = DATA_DIR / "bias_signal_history.json"
 _MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Formats elapsed duration cleanly, e.g. '45s', '12m 08s', '1h 05m 12s'."""
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}s"
+    m, rem_s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m {rem_s:02d}s"
+    h, rem_m = divmod(m, 60)
+    return f"{h}h {rem_m:02d}m {rem_s:02d}s"
 
 
 def _clamp(val: float, lo: float = -100.0, hi: float = 100.0) -> float:
@@ -93,12 +106,11 @@ def build_nifty_futures_candidates(ref_date: Optional[date] = None) -> List[str]
         yy = y + (mm - 1) // 12
         mm = ((mm - 1) % 12) + 1
         sym = f"NSE:NIFTY{str(yy)[-2:]}{_MONTH_ABBR[mm - 1]}FUT"
-        # Skip current month only if unambiguously past the last day of the month
+        # Skip current month once past its expiry (NSE monthly expiry is last Tuesday since Sep 2025;
+        # holiday shifts only move expiry earlier, never later than the last Tuesday).
         if offset == 0:
-            # NSE uses last Tuesday (since Sep 2025) or last Thursday; keep candidate if before month-end
             last_tue = _last_weekday_of_month(yy, mm, 1)
-            last_thu = _last_weekday_of_month(yy, mm, 3)
-            if today > max(last_tue, last_thu):
+            if today > last_tue:
                 continue
         if sym not in candidates:
             candidates.append(sym)
@@ -171,6 +183,8 @@ class MarketBiasEngine:
             },
             "orderflow": self._empty_orderflow(),
             "recent_flips": [],
+            "signal_history": [],
+            "signal_counts": {"today_total": 0, "today_nifty": 0, "today_sensex": 0, "all_total": 0},
         }
 
         # Regime flip history + Hysteresis / Fast Spike Override tracking
@@ -183,6 +197,11 @@ class MarketBiasEngine:
         self._fast_override_until: Dict[str, float] = {"NIFTY": 0.0, "SENSEX": 0.0}
         self._fast_override_reason: Dict[str, str] = {"NIFTY": "", "SENSEX": ""}
         self._recent_flips: Deque[Dict[str, Any]] = deque(maxlen=40)
+
+        # Persistent full-timing Signal Change History (every displayed signal change)
+        self._signal_history: Deque[Dict[str, Any]] = deque(maxlen=1000)
+        self._active_signal: Dict[str, Optional[Dict[str, Any]]] = {"NIFTY": None, "SENSEX": None}
+        self._load_signal_history()
 
         # Previous-day OHLC levels (extracted directly from startup history warmup — 0 extra REST calls!)
         self._prev_day_levels: Dict[str, Dict[str, float]] = {"NIFTY": {}, "SENSEX": {}}
@@ -297,6 +316,216 @@ class MarketBiasEngine:
         except Exception as e:
             print(f"[MarketBias] Failed saving OI baseline: {e}")
 
+    def _load_signal_history(self) -> None:
+        """Restores persisted Signal Change History across backend restarts."""
+        if not SIGNAL_HISTORY_FILE.exists():
+            return
+        try:
+            with open(SIGNAL_HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("signals") if isinstance(data, dict) else []
+            if not isinstance(entries, list):
+                return
+            with self._lock:
+                self._signal_history.clear()
+                self._active_signal = {"NIFTY": None, "SENSEX": None}
+                for raw in entries[:1000]:
+                    if not isinstance(raw, dict):
+                        continue
+                    rec = dict(raw)
+                    # Only resume an active signal if it belongs to today's session
+                    if rec.get("date") != self._session_date:
+                        rec["is_active"] = False
+                    elif rec.get("is_active"):
+                        inst = str(rec.get("instrument") or "").upper()
+                        if inst in ("NIFTY", "SENSEX") and self._active_signal[inst] is None:
+                            self._active_signal[inst] = rec
+                        else:
+                            rec["is_active"] = False
+                    self._signal_history.append(rec)
+        except Exception as e:
+            print(f"[MarketBias] Failed loading signal history: {e}")
+
+    def _save_signal_history(self) -> None:
+        """Atomically persists Signal Change History to disk."""
+        try:
+            with self._lock:
+                payload = {
+                    "updated_at": datetime.now(IST).isoformat(),
+                    "session_date": self._session_date,
+                    "signals": list(self._signal_history)[:1000],
+                }
+            tmp = SIGNAL_HISTORY_FILE.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp, SIGNAL_HISTORY_FILE)
+        except Exception as e:
+            print(f"[MarketBias] Failed saving signal history: {e}")
+
+    def _record_signal_state(
+        self,
+        inst: str,
+        now_ts: float,
+        now_dt: datetime,
+        regime: str,
+        regime_label: str,
+        bias_dir: str,
+        master_cmd: Dict[str, str],
+        score: float,
+        spot: float,
+        is_fast_move: bool,
+        fast_reason: str,
+        headline: str,
+    ) -> bool:
+        """
+        Records EVERY change of the displayed Bias Coach signal with full start/end timing,
+        duration, score range, spot move, and reason. Returns True if disk save is needed.
+        """
+        if regime == "INITIALIZING" or spot <= 0:
+            return False
+
+        in_live = self._is_market_session(now_ts)
+        cmd_code = str(master_cmd.get("code") or "WAIT_HEDGE")
+        cmd_label = str(master_cmd.get("label") or regime_label)
+        cmd_emoji = str(master_cmd.get("emoji") or "")
+        sig_key = f"{cmd_code}|{cmd_label}|{regime}"
+        today_str = now_dt.strftime("%Y-%m-%d")
+
+        with self._lock:
+            active = self._active_signal.get(inst)
+            if active and active.get("date") != today_str:
+                active["is_active"] = False
+                active = None
+                self._active_signal[inst] = None
+
+            # Same signal still active — update live duration & exit snapshot in memory
+            if active and active.get("signal_key") == sig_key:
+                if in_live:
+                    start_ts = float(active.get("start_ts") or now_ts)
+                    dur_sec = max(0, int(round(now_ts - start_ts)))
+                    entry_spot = float(active.get("entry_spot") or spot)
+                    active["duration_sec"] = dur_sec
+                    active["duration_label"] = _fmt_duration(dur_sec)
+                    active["exit_score"] = score
+                    active["exit_spot"] = round(spot, 2)
+                    active["spot_change"] = round(spot - entry_spot, 2)
+                return False
+
+            # Outside live session: do not manufacture fake after-hours transitions
+            if not in_live:
+                return False
+
+            from_label = "START"
+            from_regime = ""
+            if active:
+                start_ts = float(active.get("start_ts") or now_ts)
+                dur_sec = max(0, int(round(now_ts - start_ts)))
+                entry_spot = float(active.get("entry_spot") or spot)
+                active["is_active"] = False
+                active["end_ts"] = now_ts
+                active["end_time"] = now_dt.strftime("%H:%M:%S")
+                active["end_iso"] = now_dt.isoformat()
+                active["duration_sec"] = dur_sec
+                active["duration_label"] = _fmt_duration(dur_sec)
+                active["exit_score"] = score
+                active["exit_spot"] = round(spot, 2)
+                active["spot_change"] = round(spot - entry_spot, 2)
+                from_label = str(active.get("command_label") or active.get("regime_label") or "PREV")
+                from_regime = str(active.get("regime") or "")
+
+            new_rec = {
+                "id": f"{inst}_{int(now_ts * 1000)}",
+                "date": today_str,
+                "instrument": inst,
+                "signal_key": sig_key,
+                "command_code": cmd_code,
+                "command_label": cmd_label,
+                "command_emoji": cmd_emoji,
+                "regime": regime,
+                "regime_label": regime_label,
+                "bias_direction": bias_dir,
+                "from_label": from_label,
+                "from_regime": from_regime,
+                "start_ts": now_ts,
+                "start_time": now_dt.strftime("%H:%M:%S"),
+                "start_iso": now_dt.isoformat(),
+                "end_ts": None,
+                "end_time": None,
+                "end_iso": None,
+                "duration_sec": 0,
+                "duration_label": "0s",
+                "entry_score": score,
+                "exit_score": score,
+                "entry_spot": round(spot, 2),
+                "exit_spot": round(spot, 2),
+                "spot_change": 0.0,
+                "fast_move": bool(is_fast_move),
+                "fast_reason": str(fast_reason or ""),
+                "headline": headline,
+                "is_active": True,
+            }
+            self._signal_history.appendleft(new_rec)
+            self._active_signal[inst] = new_rec
+            return True
+
+    def _build_signal_summary(self, limit_today: int = 120) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """Returns compact snapshot of signal history & counts for WS stream."""
+        with self._lock:
+            today_str = self._session_date
+            all_rows = list(self._signal_history)
+            today_rows = [r for r in all_rows if r.get("date") == today_str]
+            today_nifty = sum(1 for r in today_rows if r.get("instrument") == "NIFTY")
+            today_sensex = sum(1 for r in today_rows if r.get("instrument") == "SENSEX")
+            selected = today_rows[:limit_today] if today_rows else all_rows[:60]
+            # Snapshot shallow copies to avoid concurrent mutation during json.dumps
+            copied = [dict(r) for r in selected]
+            counts = {
+                "today_total": len(today_rows),
+                "today_nifty": today_nifty,
+                "today_sensex": today_sensex,
+                "all_total": len(all_rows),
+            }
+        return copied, counts
+
+    def get_signal_history_payload(
+        self, date_filter: Optional[str] = None, instrument: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Full persisted signal change log payload for GET /api/bias/signals."""
+        inst_f = (instrument or "").strip().upper()
+        date_f = (date_filter or "").strip()
+        with self._lock:
+            all_rows = [dict(r) for r in self._signal_history]
+            active_map = {
+                k: (dict(v) if v else None)
+                for k, v in self._active_signal.items()
+            }
+            session_date = self._session_date
+
+        dates = sorted({str(r.get("date") or "") for r in all_rows if r.get("date")}, reverse=True)
+        if session_date not in dates:
+            dates.insert(0, session_date)
+
+        rows = all_rows
+        if date_f and date_f.upper() != "ALL":
+            rows = [r for r in rows if r.get("date") == date_f]
+        if inst_f in ("NIFTY", "SENSEX"):
+            rows = [r for r in rows if r.get("instrument") == inst_f]
+
+        today_rows = [r for r in all_rows if r.get("date") == session_date]
+        return {
+            "session_date": session_date,
+            "available_dates": dates,
+            "active": active_map,
+            "counts": {
+                "today_total": len(today_rows),
+                "today_nifty": sum(1 for r in today_rows if r.get("instrument") == "NIFTY"),
+                "today_sensex": sum(1 for r in today_rows if r.get("instrument") == "SENSEX"),
+                "all_total": len(all_rows),
+                "filtered_total": len(rows),
+            },
+            "signals": rows[:500],
+        }
+
     def _reset_session_if_new_day(self, now_dt: Optional[datetime] = None) -> None:
         dt = now_dt or datetime.now(IST)
         today_str = dt.strftime("%Y-%m-%d")
@@ -320,6 +549,10 @@ class MarketBiasEngine:
                 self._recent_flips.clear()
                 self._prev_regime_band = {"NIFTY": "NEUTRAL", "SENSEX": "NEUTRAL"}
                 self._warmup_done = {"NIFTY": False, "SENSEX": False}
+                for r in self._signal_history:
+                    if r.get("is_active") and r.get("date") != today_str:
+                        r["is_active"] = False
+                self._active_signal = {"NIFTY": None, "SENSEX": None}
 
     def get_futures_symbol(self) -> str:
         return self.fut_override_symbol.strip().upper() or self.nifty_fut_symbol
@@ -1414,7 +1647,7 @@ class MarketBiasEngine:
         }
         return snap, conflicts
 
-    def compute_snapshot(self, option_chain_engine: Any) -> Dict[str, Any]:
+    def compute_snapshot(self, option_chain_engine: Any, defer_save: bool = False) -> Dict[str, Any]:
         """
         Reads passive snapshots from `option_chain_engine` and computes live verdicts
         for NIFTY & SENSEX. Safe to run every 1.5s in a background asyncio task.
@@ -1444,12 +1677,16 @@ class MarketBiasEngine:
 
         verdicts: Dict[str, Any] = {}
         new_flips: List[Dict[str, Any]] = []
+        signal_history_dirty = False
 
         for inst in ("NIFTY", "SENSEX"):
             spot = float(spots.get(inst) or 0.0)
             step = int(steps.get(inst, 50))
-            atm = round(spot / step) * step if spot > 0 else 0
             chain = chains.get(inst, {})
+            if spot > 0 and hasattr(option_chain_engine, "resolve_atm_from_chain"):
+                atm = option_chain_engine.resolve_atm_from_chain(inst, chain, spot=spot)
+            else:
+                atm = round(spot / step) * step if spot > 0 else 0
 
             ema_score, ema_ok, ema_det, emas_payload, ema_conflicts = self._score_ema_pillar(inst, spot)
             anc_score, anc_ok, anc_det = self._score_anchor_pillar(inst, spot, metrics.get(inst, {}))
@@ -1546,6 +1783,23 @@ class MarketBiasEngine:
                 orderflow_snap if inst == "NIFTY" else None, conflicts,
             )
 
+            # Record EVERY displayed signal change with full timing (persisted to disk)
+            if self._record_signal_state(
+                inst=inst,
+                now_ts=now_ts,
+                now_dt=now_dt,
+                regime=regime,
+                regime_label=label,
+                bias_dir=bias_dir,
+                master_cmd=master_cmd,
+                score=final_score,
+                spot=spot,
+                is_fast_move=is_fast_move,
+                fast_reason=fast_reason,
+                headline=headline,
+            ):
+                signal_history_dirty = True
+
             # Detect major stabilized regime flips (eliminates 54.8 <-> 55.3 spam flips!)
             band = "STRONG_BULL" if regime == "STRONG_BULLISH" else ("STRONG_BEAR" if regime == "STRONG_BEARISH" else "NEUTRAL")
             prev_band = self._prev_regime_band[inst]
@@ -1593,6 +1847,10 @@ class MarketBiasEngine:
                 "proxy_orderflow_note": proxy_note,
             }
 
+        if signal_history_dirty and not defer_save:
+            self._save_signal_history()
+
+        sig_rows, sig_counts = self._build_signal_summary()
         self._last_eval_ts = now_ts
         status = {
             "updated_at": now_dt.isoformat(),
@@ -1606,6 +1864,9 @@ class MarketBiasEngine:
             "orderflow": orderflow_snap,
             "india_vix": vix_snap,
             "recent_flips": list(self._recent_flips)[:15],
+            "signal_history": sig_rows,
+            "signal_counts": sig_counts,
+            "_signal_history_dirty": signal_history_dirty,
             "_new_flips": new_flips,
         }
         with self._lock:
@@ -1657,6 +1918,19 @@ class MarketBiasEngine:
         with self._lock:
             out = dict(self._latest_status)
         out.pop("_new_flips", None)
+        out.pop("_signal_history_dirty", None)
+        return out
+
+    def get_ws_status(self) -> Dict[str, Any]:
+        """Compact live status for WebSocket tick stream (excludes bulky signal_history served by /api/bias/signals)."""
+        with self._lock:
+            out = dict(self._latest_status)
+        out.pop("_new_flips", None)
+        out.pop("_signal_history_dirty", None)
+        out.pop("signal_history", None)
+        flips = out.get("recent_flips")
+        if isinstance(flips, list) and len(flips) > 10:
+            out["recent_flips"] = flips[:10]
         return out
 
 
