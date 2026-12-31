@@ -216,6 +216,61 @@ class MtmRecorder:
             "paper": paper_point
         }
 
+    def record_closing_snapshot(self, mtm_live: Dict, mtm_paper: Dict, label: str = "CLOSE") -> Dict:
+        """
+        Overwrites the day's final closing MTM point (post-market NSE/BSE adjusted price sync).
+        Replaces the last point if it is already a closing sync point or >= 15:45:00 IST,
+        otherwise appends a new closing point, then flushes immediately to disk.
+        """
+        now_dt = self._get_current_ist()
+        today_date = now_dt.strftime("%Y-%m-%d")
+        if today_date != self.current_date:
+            self._archive_previous_day_and_reset(today_date)
+
+        time_str = now_dt.strftime("%H:%M:%S")
+        ts_sec = int(now_dt.timestamp())
+
+        def _build_point(mtm_obj: Dict) -> Dict:
+            return {
+                "t": time_str,
+                "ts": ts_sec,
+                "total": round(float(mtm_obj.get("total_pnl", 0.0) or 0.0), 2),
+                "unrealized": round(float(mtm_obj.get("unrealized_pnl", 0.0) or 0.0), 2),
+                "realized": round(float(mtm_obj.get("realized_pnl", 0.0) or 0.0), 2),
+                "open_legs": int(mtm_obj.get("open_positions_count", 0) or 0),
+                "is_closing_sync": True,
+                "closing_label": label,
+            }
+
+        live_point = _build_point(mtm_live)
+        paper_point = _build_point(mtm_paper)
+
+        def _upsert_last(arr: List[Dict], pt: Dict) -> None:
+            if arr:
+                last = arr[-1]
+                last_t = str(last.get("t") or "")
+                if last.get("is_closing_sync") or last_t >= "15:45:00":
+                    arr[-1] = pt
+                    return
+            arr.append(pt)
+
+        with self._lock:
+            _upsert_last(self.live_points, live_point)
+            _upsert_last(self.paper_points, paper_point)
+            self._last_live_total = live_point["total"]
+            self._last_paper_total = paper_point["total"]
+            self._last_live_legs = live_point["open_legs"]
+            self._last_paper_legs = paper_point["open_legs"]
+            self.last_recorded_ts = time.time()
+
+        self.flush_to_disk(force=True)
+        return {
+            "time": time_str,
+            "ts": ts_sec,
+            "live": live_point,
+            "paper": paper_point,
+        }
+
     def get_history(self, is_paper: bool = False, limit: Optional[int] = None) -> Dict:
         """
         Retrieves full intraday history for live or paper trading along with summary KPIs.

@@ -1442,10 +1442,16 @@ class ExecutionEngine:
         except Exception as e:
             print(f"[LIVE SNAPSHOT] Write error ({path.name}): {e}")
 
-    def sync_live_positions_snapshot(self, live_positions: List[PositionItem], booked_positions: Optional[List[Dict[str, Any]]] = None) -> None:
+    def sync_live_positions_snapshot(
+        self,
+        live_positions: List[PositionItem],
+        booked_positions: Optional[List[Dict[str, Any]]] = None,
+        force: bool = False,
+        closing_sync_label: Optional[str] = None,
+    ) -> None:
         """
         Persists last known live XTS positions to disk.
-        - Saves when the position list changes or every 3 minutes.
+        - Saves when the position list changes, every 3 minutes, or when force=True (closing sync).
         - Clears the current snapshot when XTS confirms zero open positions.
         - Keeps a per-day copy: live_positions_YYYY-MM-DD.json (IST date).
         - Never overwrites the snapshot when the XTS fetch failed.
@@ -1486,7 +1492,7 @@ class ExecutionEngine:
             ),
             tuple(b.get("id") or b.get("symbol") for b in booked_positions),
         )
-        if fast_sig == self._live_snapshot_last_fast_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
+        if not force and fast_sig == self._live_snapshot_last_fast_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
             return
 
         positions = [p.dict() if hasattr(p, "dict") else dict(p) for p in live_positions]
@@ -1496,7 +1502,7 @@ class ExecutionEngine:
             "b": [b.get("id") or b.get("symbol") for b in booked_positions],
         }
         sig = json.dumps(sig_payload, sort_keys=True, default=str)
-        if sig == self._live_snapshot_last_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
+        if not force and sig == self._live_snapshot_last_sig and (now - self._live_snapshot_last_saved_ts) < 180.0:
             self._live_snapshot_last_fast_sig = fast_sig
             return
 
@@ -1508,6 +1514,9 @@ class ExecutionEngine:
             "positions": positions,
             "booked_positions": booked_positions,
         }
+        if closing_sync_label:
+            payload["closing_sync_label"] = closing_sync_label
+            payload["is_adjusted_close"] = True
         self._write_json_atomic(self.live_positions_snapshot_file, payload)
         daily_file = self.data_dir / f"live_positions_{ist.strftime('%Y-%m-%d')}.json"
         self._write_json_atomic(daily_file, payload)
@@ -1520,6 +1529,8 @@ class ExecutionEngine:
             "booked_positions": booked_positions,
             "saved_at": now,
             "saved_at_text": payload["saved_at_text"],
+            "closing_sync_label": closing_sync_label or "",
+            "is_adjusted_close": bool(closing_sync_label),
         }
 
     def get_live_snapshot_payload(self) -> Dict[str, Any]:

@@ -353,6 +353,121 @@ async def _ws_sender_loop(ws: WebSocket, q: asyncio.Queue) -> None:
         except Exception:
             pass
 
+# Post-market NSE/BSE adjusted closing price sync checkpoints (IST, Mon-Fri)
+CLOSING_SYNC_CHECKPOINTS = [(15, 55), (16, 5), (16, 15), (16, 30), (17, 0)]
+_closing_sync_completed_keys: set = set()
+_last_closing_sync_info: Dict[str, Any] = {
+    "synced_at": "",
+    "date": "",
+    "reason": "",
+    "fyers_ok": False,
+    "xts_ok": False,
+    "live_total_pnl": None,
+    "paper_total_pnl": None,
+}
+_closing_sync_lock: Optional[asyncio.Lock] = None
+
+
+def _get_closing_sync_lock() -> asyncio.Lock:
+    global _closing_sync_lock
+    if _closing_sync_lock is None:
+        _closing_sync_lock = asyncio.Lock()
+    return _closing_sync_lock
+
+
+async def sync_closing_prices(reason: str = "MANUAL", label: str = "CLOSE") -> Dict[str, Any]:
+    """
+    Post-market adjusted closing price sync (FYERS + XTS).
+    Refreshes NSE/BSE closing quotes and XTS live position prices/MTM,
+    overwrites last_saved_market_data.json, live_positions_YYYY-MM-DD.json,
+    and today's final mtm_history closing point.
+    NEVER triggers Target/SL/ATM auto-exit orders or strategy signals.
+    """
+    global _last_closing_sync_info
+    async with _get_closing_sync_lock():
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        ist_now = _dt.now(_tz(_td(hours=5, minutes=30)))
+        today_str = ist_now.strftime("%Y-%m-%d")
+        time_str = ist_now.strftime("%H:%M:%S")
+        fyers_ok = False
+        xts_ok = False
+
+        # 1. Refresh FYERS closing quotes (option chain + extra position hedges)
+        if fyers_client_wrapper.is_connected:
+            try:
+                fyers_ok = bool(await asyncio.to_thread(option_chain_engine.sync_with_fyers, fyers_client_wrapper))
+                pos_syms = fyers_ws_manager._collect_position_fyers_symbols()
+                if pos_syms:
+                    await asyncio.to_thread(option_chain_engine.sync_extra_position_quotes, fyers_client_wrapper, pos_syms)
+            except Exception as e:
+                print(f"[ClosingSync] FYERS quote sync error: {e}")
+
+        # 2. Rebuild price map and update paper position LTPs with adjusted quotes
+        price_map = dict(option_chain_engine.extra_symbol_ltps)
+        for inst in ["NIFTY", "SENSEX"]:
+            chain = option_chain_engine.chain_cache.get(inst, {})
+            for row in chain.values():
+                price_map[row.ce_symbol] = row.ce_ltp
+                price_map[row.pe_symbol] = row.pe_ltp
+        execution_engine.update_live_position_prices(price_map)
+
+        # 3. Force refresh XTS live positions & balance (broker bill closing values)
+        if xts_client.is_connected:
+            try:
+                await xts_client.get_positions(force=True)
+                await xts_client.get_balance(force=True)
+                xts_ok = getattr(xts_client, "last_positions_status", "UNKNOWN") in ("OK", "EMPTY")
+            except Exception as e:
+                print(f"[ClosingSync] XTS positions sync error: {e}")
+
+        # 4. Recompute positions & MTM from freshly synced FYERS + XTS data
+        live_pos_objs = execution_engine.get_positions(is_paper=False)
+        paper_pos_objs = execution_engine.get_positions(is_paper=True)
+        mtm_live = execution_engine.get_mtm_summary(is_paper=False, positions_cache=live_pos_objs)
+        mtm_paper = execution_engine.get_mtm_summary(is_paper=True, positions_cache=paper_pos_objs)
+        booked_live = execution_engine.get_booked_positions(is_paper=False)
+
+        # 5. Persist adjusted market state, overwrite daily live_positions snapshot, overwrite final MTM point
+        try:
+            await asyncio.to_thread(option_chain_engine.save_market_state)
+        except Exception as e:
+            print(f"[ClosingSync] Market state save error: {e}")
+
+        sync_tag = f"{label} ({ist_now.strftime('%H:%M')} IST)"
+        try:
+            execution_engine.sync_live_positions_snapshot(
+                live_pos_objs,
+                booked_live,
+                force=True,
+                closing_sync_label=sync_tag,
+            )
+        except Exception as e:
+            print(f"[ClosingSync] Live snapshot save error: {e}")
+
+        try:
+            mtm_recorder.record_closing_snapshot(mtm_live, mtm_paper, label=sync_tag)
+        except Exception as e:
+            print(f"[ClosingSync] MTM closing snapshot error: {e}")
+
+        _last_closing_sync_info = {
+            "synced_at": f"{time_str} IST",
+            "date": today_str,
+            "reason": reason,
+            "label": sync_tag,
+            "fyers_ok": fyers_ok,
+            "xts_ok": xts_ok,
+            "live_total_pnl": round(float(mtm_live.get("total_pnl", 0.0) or 0.0), 2),
+            "paper_total_pnl": round(float(mtm_paper.get("total_pnl", 0.0) or 0.0), 2),
+        }
+        print(
+            f"[ClosingSync] {reason} complete @ {time_str} IST | "
+            f"FYERS={fyers_ok} XTS={xts_ok} | "
+            f"Live MTM=₹{_last_closing_sync_info['live_total_pnl']:,.2f} | "
+            f"Paper MTM=₹{_last_closing_sync_info['paper_total_pnl']:,.2f}"
+        )
+        return {"success": True, **_last_closing_sync_info}
+
+
 def _sync_chain_and_ws() -> bool:
     """Syncs FYERS option chain + any out-of-range position hedges and subscribes them on WS."""
     ok = option_chain_engine.sync_with_fyers(fyers_client_wrapper)
@@ -613,122 +728,141 @@ async def background_tick_stream():
             except Exception as snap_err:
                 print(f"[LIVE SNAPSHOT] Sync error: {snap_err}")
 
+            # Post-market scheduled adjusted closing price sync (Mon-Fri: 15:55, 16:05, 16:15, 16:30, 17:00 IST)
+            if not market_open:
+                from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+                _ist_now = _dt.now(_tz(_td(hours=5, minutes=30)))
+                if _ist_now.weekday() < 5:
+                    _today_key = _ist_now.strftime("%Y-%m-%d")
+                    _cur_hm = (_ist_now.hour, _ist_now.minute)
+                    for _ch, _cm in CLOSING_SYNC_CHECKPOINTS:
+                        _ck_key = f"{_today_key}_{_ch:02d}:{_cm:02d}"
+                        # Fire once within a 3-minute window of each checkpoint
+                        _diff_min = (_cur_hm[0] * 60 + _cur_hm[1]) - (_ch * 60 + _cm)
+                        if 0 <= _diff_min <= 2 and _ck_key not in _closing_sync_completed_keys:
+                            _closing_sync_completed_keys.add(_ck_key)
+                            if fyers_client_wrapper.is_connected or xts_client.is_connected:
+                                asyncio.create_task(
+                                    sync_closing_prices(reason=f"SCHEDULED {_ch:02d}:{_cm:02d}", label="ADJUSTED CLOSE")
+                                )
+
             # Global Total MTM Target & Stop-Loss Auto-Book Watchdog (isolated per Live vs Paper mode)
-            # Single authoritative executor: squares off immediately with zero confirmation prompt when hit!
-            live_cfg = execution_engine.get_global_mtm_target_sl(is_paper=False)
-            live_tgt = live_cfg["target_mtm"]
-            live_sl = live_cfg["sl_mtm"]
-            live_tgt_pct = live_cfg["target_pct"]
-            live_sl_pct = live_cfg["sl_pct"]
+            # Single authoritative executor: strictly gated to market_open so post-market adjusted prices NEVER fire orders!
+            if market_open:
+                live_cfg = execution_engine.get_global_mtm_target_sl(is_paper=False)
+                live_tgt = live_cfg["target_mtm"]
+                live_sl = live_cfg["sl_mtm"]
+                live_tgt_pct = live_cfg["target_pct"]
+                live_sl_pct = live_cfg["sl_pct"]
 
-            if len(live_pos_objs) > 0 and (live_tgt is not None or live_sl is not None):
-                live_pnl = mtm_live.get("total_pnl", 0.0)
-                if live_tgt is not None and live_pnl >= live_tgt:
-                    execution_engine.set_global_mtm_target_sl(None, live_sl, live_tgt_pct, live_sl_pct, is_paper=False)
-                    print(f"🎯 [AUTO BOOK LIVE] Target MTM Hit! PnL: ₹{live_pnl:,.2f} >= Target: ₹{live_tgt:,.2f}. Squaring off {live_tgt_pct}% of live positions!")
-                    asyncio.create_task(_auto_book_global_mtm(False, live_tgt_pct, "TARGET", live_pnl, live_tgt))
-                    asyncio.create_task(telegram_notifier.send_message(
-                        f"🎯 <b>TARGET MTM REACHED!</b>\n"
-                        f"Total Net MTM reached <b>+₹{live_pnl:,.2f}</b> (Target: +₹{live_tgt:,.2f}).\n"
-                        f"⚡ <b>Auto booking {live_tgt_pct}% of portfolio</b> - legs squared off immediately!"
-                    ))
-                elif live_sl is not None and live_pnl <= live_sl:
-                    execution_engine.set_global_mtm_target_sl(live_tgt, None, live_tgt_pct, live_sl_pct, is_paper=False)
-                    print(f"🛑 [AUTO BOOK LIVE] Stop Loss MTM Hit! PnL: ₹{live_pnl:,.2f} <= SL: ₹{live_sl:,.2f}. Squaring off {live_sl_pct}% of live positions!")
-                    asyncio.create_task(_auto_book_global_mtm(False, live_sl_pct, "SL", live_pnl, live_sl))
-                    asyncio.create_task(telegram_notifier.send_message(
-                        f"🛑 <b>STOP LOSS MTM REACHED!</b>\n"
-                        f"Total Net MTM dropped to <b>₹{live_pnl:,.2f}</b> (SL: ₹{live_sl:,.2f}).\n"
-                        f"⚡ <b>Auto booking {live_sl_pct}% of portfolio</b> - legs squared off immediately to cap risk!"
-                    ))
+                if len(live_pos_objs) > 0 and (live_tgt is not None or live_sl is not None):
+                    live_pnl = mtm_live.get("total_pnl", 0.0)
+                    if live_tgt is not None and live_pnl >= live_tgt:
+                        execution_engine.set_global_mtm_target_sl(None, live_sl, live_tgt_pct, live_sl_pct, is_paper=False)
+                        print(f"🎯 [AUTO BOOK LIVE] Target MTM Hit! PnL: ₹{live_pnl:,.2f} >= Target: ₹{live_tgt:,.2f}. Squaring off {live_tgt_pct}% of live positions!")
+                        asyncio.create_task(_auto_book_global_mtm(False, live_tgt_pct, "TARGET", live_pnl, live_tgt))
+                        asyncio.create_task(telegram_notifier.send_message(
+                            f"🎯 <b>TARGET MTM REACHED!</b>\n"
+                            f"Total Net MTM reached <b>+₹{live_pnl:,.2f}</b> (Target: +₹{live_tgt:,.2f}).\n"
+                            f"⚡ <b>Auto booking {live_tgt_pct}% of portfolio</b> - legs squared off immediately!"
+                        ))
+                    elif live_sl is not None and live_pnl <= live_sl:
+                        execution_engine.set_global_mtm_target_sl(live_tgt, None, live_tgt_pct, live_sl_pct, is_paper=False)
+                        print(f"🛑 [AUTO BOOK LIVE] Stop Loss MTM Hit! PnL: ₹{live_pnl:,.2f} <= SL: ₹{live_sl:,.2f}. Squaring off {live_sl_pct}% of live positions!")
+                        asyncio.create_task(_auto_book_global_mtm(False, live_sl_pct, "SL", live_pnl, live_sl))
+                        asyncio.create_task(telegram_notifier.send_message(
+                            f"🛑 <b>STOP LOSS MTM REACHED!</b>\n"
+                            f"Total Net MTM dropped to <b>₹{live_pnl:,.2f}</b> (SL: ₹{live_sl:,.2f}).\n"
+                            f"⚡ <b>Auto booking {live_sl_pct}% of portfolio</b> - legs squared off immediately to cap risk!"
+                        ))
 
-            paper_cfg = execution_engine.get_global_mtm_target_sl(is_paper=True)
-            paper_tgt = paper_cfg["target_mtm"]
-            paper_sl = paper_cfg["sl_mtm"]
-            paper_tgt_pct = paper_cfg["target_pct"]
-            paper_sl_pct = paper_cfg["sl_pct"]
+                paper_cfg = execution_engine.get_global_mtm_target_sl(is_paper=True)
+                paper_tgt = paper_cfg["target_mtm"]
+                paper_sl = paper_cfg["sl_mtm"]
+                paper_tgt_pct = paper_cfg["target_pct"]
+                paper_sl_pct = paper_cfg["sl_pct"]
 
-            if len(paper_pos_objs) > 0 and (paper_tgt is not None or paper_sl is not None):
-                paper_pnl = mtm_paper.get("total_pnl", 0.0)
-                if paper_tgt is not None and paper_pnl >= paper_tgt:
-                    execution_engine.set_global_mtm_target_sl(None, paper_sl, paper_tgt_pct, paper_sl_pct, is_paper=True)
-                    print(f"🎯 [AUTO BOOK PAPER] Target MTM Hit! PnL: ₹{paper_pnl:,.2f} >= Target: ₹{paper_tgt:,.2f}. Squaring off {paper_tgt_pct}% of paper positions!")
-                    asyncio.create_task(_auto_book_global_mtm(True, paper_tgt_pct, "TARGET", paper_pnl, paper_tgt))
-                    asyncio.create_task(telegram_notifier.send_message(
-                        f"🎯 <b>[PAPER] TARGET MTM REACHED!</b>\n"
-                        f"Total Net MTM reached <b>+₹{paper_pnl:,.2f}</b> (Target: +₹{paper_tgt:,.2f}).\n"
-                        f"⚡ Auto squared off {paper_tgt_pct}% of paper positions!"
-                    ))
-                elif paper_sl is not None and paper_pnl <= paper_sl:
-                    execution_engine.set_global_mtm_target_sl(paper_tgt, None, paper_tgt_pct, paper_sl_pct, is_paper=True)
-                    print(f"🛑 [AUTO BOOK PAPER] Stop Loss MTM Hit! PnL: ₹{paper_pnl:,.2f} <= SL: ₹{paper_sl:,.2f}. Squaring off {paper_sl_pct}% of paper positions!")
-                    asyncio.create_task(_auto_book_global_mtm(True, paper_sl_pct, "SL", paper_pnl, paper_sl))
-                    asyncio.create_task(telegram_notifier.send_message(
-                        f"🛑 <b>[PAPER] STOP LOSS MTM REACHED!</b>\n"
-                        f"Total Net MTM dropped to <b>₹{paper_pnl:,.2f}</b> (SL: ₹{paper_sl:,.2f}).\n"
-                        f"⚡ Auto squared off {paper_sl_pct}% of paper positions!"
-                    ))
+                if len(paper_pos_objs) > 0 and (paper_tgt is not None or paper_sl is not None):
+                    paper_pnl = mtm_paper.get("total_pnl", 0.0)
+                    if paper_tgt is not None and paper_pnl >= paper_tgt:
+                        execution_engine.set_global_mtm_target_sl(None, paper_sl, paper_tgt_pct, paper_sl_pct, is_paper=True)
+                        print(f"🎯 [AUTO BOOK PAPER] Target MTM Hit! PnL: ₹{paper_pnl:,.2f} >= Target: ₹{paper_tgt:,.2f}. Squaring off {paper_tgt_pct}% of paper positions!")
+                        asyncio.create_task(_auto_book_global_mtm(True, paper_tgt_pct, "TARGET", paper_pnl, paper_tgt))
+                        asyncio.create_task(telegram_notifier.send_message(
+                            f"🎯 <b>[PAPER] TARGET MTM REACHED!</b>\n"
+                            f"Total Net MTM reached <b>+₹{paper_pnl:,.2f}</b> (Target: +₹{paper_tgt:,.2f}).\n"
+                            f"⚡ Auto squared off {paper_tgt_pct}% of paper positions!"
+                        ))
+                    elif paper_sl is not None and paper_pnl <= paper_sl:
+                        execution_engine.set_global_mtm_target_sl(paper_tgt, None, paper_tgt_pct, paper_sl_pct, is_paper=True)
+                        print(f"🛑 [AUTO BOOK PAPER] Stop Loss MTM Hit! PnL: ₹{paper_pnl:,.2f} <= SL: ₹{paper_sl:,.2f}. Squaring off {paper_sl_pct}% of paper positions!")
+                        asyncio.create_task(_auto_book_global_mtm(True, paper_sl_pct, "SL", paper_pnl, paper_sl))
+                        asyncio.create_task(telegram_notifier.send_message(
+                            f"🛑 <b>[PAPER] STOP LOSS MTM REACHED!</b>\n"
+                            f"Total Net MTM dropped to <b>₹{paper_pnl:,.2f}</b> (SL: ₹{paper_sl:,.2f}).\n"
+                            f"⚡ Auto squared off {paper_sl_pct}% of paper positions!"
+                        ))
 
-            # Global Lowest-ATM Straddle Price Auto-Book Watchdog (isolated per Live vs Paper mode)
-            atm_overview_cache: Dict[str, Any] = {}
-            for _is_paper_atm, _pos_objs_atm in ((False, live_pos_objs), (True, paper_pos_objs)):
-                atm_rule = execution_engine.get_global_atm_price_rule(is_paper=_is_paper_atm)
-                if not atm_rule.get("enabled") or atm_rule.get("trigger_price") is None:
-                    continue
-                r_inst = atm_rule["instrument"]
-                r_dir = atm_rule["direction"]
-                r_trigger = float(atm_rule["trigger_price"])
-                r_pct = int(atm_rule["pct"])
-                r_scope = atm_rule["scope"]
-                scoped_positions = (
-                    [p for p in _pos_objs_atm if str(p.instrument or "").upper() == r_inst]
-                    if r_scope == "INDEX"
-                    else _pos_objs_atm
-                )
-                if not scoped_positions:
-                    continue
-                if not _is_paper_atm:
-                    if not fyers_client_wrapper.is_connected or feed_health.get("is_stalled", False):
+                # Global Lowest-ATM Straddle Price Auto-Book Watchdog (isolated per Live vs Paper mode)
+                atm_overview_cache: Dict[str, Any] = {}
+                for _is_paper_atm, _pos_objs_atm in ((False, live_pos_objs), (True, paper_pos_objs)):
+                    atm_rule = execution_engine.get_global_atm_price_rule(is_paper=_is_paper_atm)
+                    if not atm_rule.get("enabled") or atm_rule.get("trigger_price") is None:
                         continue
-                if r_inst not in atm_overview_cache:
-                    atm_overview_cache[r_inst] = option_chain_engine.get_market_overview(r_inst)
-                _ov = atm_overview_cache[r_inst]
-                _cur_atm_price = _ov.lowest_atm_straddle_ltp
-                _cur_atm_strike = int(_ov.lowest_atm_strike or _ov.atm_strike or 0)
-                if _cur_atm_price is None or float(_cur_atm_price) <= 0:
-                    continue
-                _cur_atm_price = float(_cur_atm_price)
-                _hit = (_cur_atm_price <= r_trigger) if r_dir == "BELOW" else (_cur_atm_price >= r_trigger)
-                if _hit:
-                    execution_engine.clear_global_atm_price_rule(is_paper=_is_paper_atm)
-                    _op_txt = "≤" if r_dir == "BELOW" else "≥"
-                    _mode_lbl = "PAPER" if _is_paper_atm else "LIVE"
-                    _scope_txt = f"{r_inst} positions only" if r_scope == "INDEX" else "ALL open positions"
-                    print(
-                        f"🎯 [AUTO BOOK {_mode_lbl} ATM] {r_inst} Lowest ATM {_cur_atm_strike} "
-                        f"₹{_cur_atm_price:.2f} {_op_txt} ₹{r_trigger:.2f}. "
-                        f"Squaring off {r_pct}% of {_scope_txt}!"
+                    r_inst = atm_rule["instrument"]
+                    r_dir = atm_rule["direction"]
+                    r_trigger = float(atm_rule["trigger_price"])
+                    r_pct = int(atm_rule["pct"])
+                    r_scope = atm_rule["scope"]
+                    scoped_positions = (
+                        [p for p in _pos_objs_atm if str(p.instrument or "").upper() == r_inst]
+                        if r_scope == "INDEX"
+                        else _pos_objs_atm
                     )
-                    asyncio.create_task(
-                        _auto_book_global_atm_price(
-                            is_paper=_is_paper_atm,
-                            pct=r_pct,
-                            instrument=r_inst,
-                            direction=r_dir,
-                            trigger_price=r_trigger,
-                            current_atm_price=_cur_atm_price,
-                            atm_strike=_cur_atm_strike,
-                            scope=r_scope,
+                    if not scoped_positions:
+                        continue
+                    if not _is_paper_atm:
+                        if not fyers_client_wrapper.is_connected or feed_health.get("is_stalled", False):
+                            continue
+                    if r_inst not in atm_overview_cache:
+                        atm_overview_cache[r_inst] = option_chain_engine.get_market_overview(r_inst)
+                    _ov = atm_overview_cache[r_inst]
+                    _cur_atm_price = _ov.lowest_atm_straddle_ltp
+                    _cur_atm_strike = int(_ov.lowest_atm_strike or _ov.atm_strike or 0)
+                    if _cur_atm_price is None or float(_cur_atm_price) <= 0:
+                        continue
+                    _cur_atm_price = float(_cur_atm_price)
+                    _hit = (_cur_atm_price <= r_trigger) if r_dir == "BELOW" else (_cur_atm_price >= r_trigger)
+                    if _hit:
+                        execution_engine.clear_global_atm_price_rule(is_paper=_is_paper_atm)
+                        _op_txt = "≤" if r_dir == "BELOW" else "≥"
+                        _mode_lbl = "PAPER" if _is_paper_atm else "LIVE"
+                        _scope_txt = f"{r_inst} positions only" if r_scope == "INDEX" else "ALL open positions"
+                        print(
+                            f"🎯 [AUTO BOOK {_mode_lbl} ATM] {r_inst} Lowest ATM {_cur_atm_strike} "
+                            f"₹{_cur_atm_price:.2f} {_op_txt} ₹{r_trigger:.2f}. "
+                            f"Squaring off {r_pct}% of {_scope_txt}!"
                         )
-                    )
-                    asyncio.create_task(
-                        telegram_notifier.send_message(
-                            f"🎯 <b>{'[PAPER] ' if _is_paper_atm else ''}ATM PRICE TARGET REACHED!</b>\n"
-                            f"<b>{r_inst}</b> Lowest ATM ({_cur_atm_strike}) hit <b>₹{_cur_atm_price:,.2f}</b> "
-                            f"({_op_txt} ₹{r_trigger:,.2f}).\n"
-                            f"⚡ <b>Auto booking {r_pct}% of {_scope_txt}</b> — shorts exited first!"
+                        asyncio.create_task(
+                            _auto_book_global_atm_price(
+                                is_paper=_is_paper_atm,
+                                pct=r_pct,
+                                instrument=r_inst,
+                                direction=r_dir,
+                                trigger_price=r_trigger,
+                                current_atm_price=_cur_atm_price,
+                                atm_strike=_cur_atm_strike,
+                                scope=r_scope,
+                            )
                         )
-                    )
+                        asyncio.create_task(
+                            telegram_notifier.send_message(
+                                f"🎯 <b>{'[PAPER] ' if _is_paper_atm else ''}ATM PRICE TARGET REACHED!</b>\n"
+                                f"<b>{r_inst}</b> Lowest ATM ({_cur_atm_strike}) hit <b>₹{_cur_atm_price:,.2f}</b> "
+                                f"({_op_txt} ₹{r_trigger:,.2f}).\n"
+                                f"⚡ <b>Auto booking {r_pct}% of {_scope_txt}</b> — shorts exited first!"
+                            )
+                        )
 
             cur_seq = option_chain_engine.get_tick_seq()
             cur_event_seq = execution_engine._ui_order_event_seq
@@ -1235,6 +1369,19 @@ async def get_mtm_history(is_paper: bool = False, limit: Optional[int] = Query(d
 async def clear_mtm_history(is_paper: Optional[bool] = None):
     """Resets intraday MTM history points."""
     return mtm_recorder.clear_history(is_paper=is_paper)
+
+@app.post("/api/sync-closing-prices")
+async def manual_sync_closing_prices():
+    """Manually fetches adjusted NSE/BSE closing prices from FYERS + XTS and overwrites daily EOD snapshot & final MTM point."""
+    return await sync_closing_prices(reason="MANUAL", label="ADJUSTED CLOSE")
+
+@app.get("/api/closing-sync-status")
+async def get_closing_sync_status():
+    """Returns last post-market adjusted closing sync metadata and schedule."""
+    return {
+        "checkpoints": [f"{h:02d}:{m:02d}" for h, m in CLOSING_SYNC_CHECKPOINTS],
+        "last_sync": _last_closing_sync_info,
+    }
 
 @app.get("/api/margin")
 async def get_margin():

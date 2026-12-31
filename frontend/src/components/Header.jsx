@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Shield, Zap, Settings, Wifi, WifiOff, Clock, Activity, ChevronDown, Check } from 'lucide-react';
+import { Shield, Zap, Settings, Wifi, WifiOff, Clock, Activity, ChevronDown, Check, RefreshCw } from 'lucide-react';
 import optAlgoIcon from '../assets/optalgoflow-icon.png';
 
 function GlassSelect({ value, options, onChange, title, label, menuAlign = 'right', columns = 1, compact = false }) {
@@ -125,7 +125,10 @@ export default function Header({
   lastTickTime,
   feedHealth,
   onOpenMtmChart,
-  onOpenDiagnostics
+  onOpenDiagnostics,
+  onSyncClosingPrices,
+  closingSyncBusy = false,
+  lastClosingSync = null
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [lotsText, setLotsText] = useState(String(universalLots || 1));
@@ -243,10 +246,28 @@ export default function Header({
                     )}
                     <span className="tabular-nums font-mono font-bold text-[11px] text-slate-700 tracking-tight">
                       {isClosed
-                        ? (receivedAtText ? `Market Closed • Last: ${receivedAtText}` : 'Market Closed')
+                        ? (lastClosingSync?.synced_at
+                            ? `Closed • Adj: ${lastClosingSync.synced_at.replace(' IST', '')}`
+                            : (receivedAtText ? `Market Closed • Last: ${receivedAtText}` : 'Market Closed'))
                         : (receivedAtText ? `${receivedAtText} (${elapsedText})` : 'Waiting for tick...')}
                     </span>
                   </button>
+                  {isClosed && onSyncClosingPrices && (
+                    <button
+                      type="button"
+                      disabled={closingSyncBusy}
+                      onClick={onSyncClosingPrices}
+                      title={
+                        lastClosingSync?.synced_at
+                          ? `Sync NSE/BSE Adjusted Closing Prices (FYERS + XTS). Last synced: ${lastClosingSync.synced_at} (${lastClosingSync.reason})`
+                          : 'Fetch NSE/BSE Adjusted Closing Prices from FYERS + XTS and update daily snapshot & final MTM point'
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold shadow-2xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${closingSyncBusy ? 'animate-spin' : ''}`} />
+                      <span>{closingSyncBusy ? 'Syncing...' : 'Sync Close'}</span>
+                    </button>
+                  )}
                 </div>
               );
             })()}

@@ -3,6 +3,120 @@ import { createPortal } from 'react-dom';
 import { Shield, Target, ShieldAlert, X, Zap } from 'lucide-react';
 import { resolveExpiryDate, calculateOptionDelta } from '../utils/greeksHelper';
 
+const parseTradeTimestamp = (row) => {
+  const timeStr = String(row?.time || '').trim();
+  const dateStr = String(row?.date || '').trim();
+  if (!timeStr && !dateStr) return 0;
+
+  // Handle DD-MM-YYYY HH:MM:SS or DD/MM/YYYY HH:MM:SS (XTS format)
+  const dmyMatch = timeStr.match(/^(\d{2})[-/](\d{2})[-/](\d{4})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+  if (dmyMatch) {
+    const [, dd, mm, yyyy, hh, mi, ss, ms = '0'] = dmyMatch;
+    return Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(mi), Number(ss), Number(ms.padEnd(3, '0').slice(0, 3)));
+  }
+
+  // Handle ISO or YYYY-MM-DD HH:MM:SS
+  const combined = dateStr && !timeStr.includes(dateStr) ? `${dateStr}T${timeStr}` : timeStr;
+  const parsed = Date.parse(combined.includes(' ') && !combined.includes('T') ? combined.replace(' ', 'T') : combined);
+  if (!Number.isNaN(parsed)) return parsed;
+
+  // Handle bare HH:MM:SS(.mmm)
+  const hmsMatch = timeStr.match(/(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+  if (hmsMatch) {
+    const [, hh, mi, ss, ms = '0'] = hmsMatch;
+    return Number(hh) * 3600000 + Number(mi) * 60000 + Number(ss) * 1000 + Number(ms.padEnd(3, '0').slice(0, 3));
+  }
+  return 0;
+};
+
+// Reconstruct exact FIFO open-lot weighted average fill price from executed Trade Book fills
+const computeExactLegEntry = (pos, tradeRows, instrument) => {
+  const fallbackPrice = Number(pos?.avg_price || 0);
+  const absPosQty = Math.abs(Number(pos?.qty || 0));
+  const targetSide = pos?.action === 'BUY' || Number(pos?.qty || 0) > 0 ? 'BUY' : 'SELL';
+
+  if (!pos || absPosQty <= 0 || !Array.isArray(tradeRows) || tradeRows.length === 0) {
+    return { price: fallbackPrice, source: 'position_avg', fillsCount: 0, side: targetSide, entryTime: '' };
+  }
+
+  const posSym = String(pos.symbol || '').trim().toUpperCase();
+  const posStrike = Number(pos.strike || 0);
+  const posOpt = String(pos.option_type || (posSym.includes('CE') ? 'CE' : posSym.includes('PE') ? 'PE' : '')).toUpperCase();
+  const posInst = String(pos.instrument || instrument || '').toUpperCase();
+
+  // Prefer exact symbol match; otherwise match instrument + strike + option_type
+  const matched = tradeRows.filter((t) => {
+    const qty = Number(t?.filled_qty || 0);
+    const px = Number(t?.trade_price || 0);
+    const side = String(t?.side || '').toUpperCase();
+    if (qty <= 0 || px <= 0 || (side !== 'BUY' && side !== 'SELL')) return false;
+    const tSym = String(t?.symbol || '').trim().toUpperCase();
+    if (posSym && tSym && tSym === posSym) return true;
+    const tInst = String(t?.instrument || '').toUpperCase();
+    const tStrike = Number(t?.strike || 0);
+    const tOpt = String(t?.option_type || '').toUpperCase();
+    return Boolean(posStrike && posOpt && tInst === posInst && tStrike === posStrike && tOpt === posOpt);
+  });
+
+  if (matched.length === 0) {
+    return { price: fallbackPrice, source: 'position_avg', fillsCount: 0, side: targetSide, entryTime: '' };
+  }
+
+  // Sort chronologically (oldest first) with stable tie-break by numeric trade_id
+  const sorted = [...matched].sort((a, b) => {
+    const ta = parseTradeTimestamp(a);
+    const tb = parseTradeTimestamp(b);
+    if (ta !== tb) return ta - tb;
+    const na = Number(a?.trade_id);
+    const nb = Number(b?.trade_id);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return String(a?.trade_id || '').localeCompare(String(b?.trade_id || ''));
+  });
+
+  // FIFO inventory matching so closed-and-reentered trades drop completely
+  const openLots = [];
+  for (const t of sorted) {
+    let qty = Math.abs(Number(t.filled_qty || 0));
+    const px = Number(t.trade_price || 0);
+    const side = String(t.side || '').toUpperCase();
+    const time = String(t.time || '');
+
+    if (openLots.length === 0 || openLots[0].side === side) {
+      openLots.push({ qty, price: px, side, time });
+      continue;
+    }
+
+    while (qty > 0 && openLots.length > 0) {
+      const head = openLots[0];
+      if (head.qty <= qty) {
+        qty -= head.qty;
+        openLots.shift();
+      } else {
+        head.qty -= qty;
+        qty = 0;
+      }
+    }
+    if (qty > 0) {
+      openLots.push({ qty, price: px, side, time });
+    }
+  }
+
+  const totalOpenQty = openLots.reduce((acc, l) => acc + l.qty, 0);
+  if (openLots.length > 0 && openLots[0].side === targetSide && totalOpenQty === absPosQty) {
+    const weightedValue = openLots.reduce((acc, l) => acc + l.qty * l.price, 0);
+    return {
+      price: weightedValue / totalOpenQty,
+      source: 'trade_book',
+      fillsCount: openLots.length,
+      side: targetSide,
+      entryTime: openLots[openLots.length - 1]?.time || ''
+    };
+  }
+
+  // Fallback for overnight carried positions or incomplete trade book sync
+  return { price: fallbackPrice, source: 'position_avg', fillsCount: 0, side: targetSide, entryTime: '' };
+};
+
 export default function StraddleTable({
   strikes,
   atmStrike,
@@ -21,7 +135,8 @@ export default function StraddleTable({
   straddleRules = [],
   onAddStraddleRule,
   onDeleteStraddleRule,
-  onBookStraddleNow
+  onBookStraddleNow,
+  apiBase = ''
 }) {
   const isSensex = activeInstrument === 'SENSEX';
   const lotSize = isSensex ? 20 : 65;
@@ -66,6 +181,85 @@ export default function StraddleTable({
     }
     return map;
   }, [straddleRules, activeInstrument, isPaperMode]);
+
+  // Signature of active open straddles so Trade Book only fetches when needed & refreshes on entry/exit/scale
+  const activeStraddleEntries = useMemo(() => {
+    const pairs = [];
+    const seen = new Set();
+    for (const p of openPositions) {
+      const strike = Number(p.strike || 0);
+      if (!strike || seen.has(strike)) continue;
+      const ceP = getStrikePosition(strike, 'CE');
+      const peP = getStrikePosition(strike, 'PE');
+      if (!ceP || !peP) continue;
+      const ceSide = ceP.action === 'BUY' || Number(ceP.qty || 0) > 0 ? 'BUY' : 'SELL';
+      const peSide = peP.action === 'BUY' || Number(peP.qty || 0) > 0 ? 'BUY' : 'SELL';
+      if (ceSide !== peSide) continue;
+      seen.add(strike);
+      pairs.push({ strike, ceP, peP, side: ceSide });
+    }
+    return pairs;
+  }, [openPositions]);
+
+  const activeStraddlesSig = useMemo(() => {
+    if (activeStraddleEntries.length === 0) return '';
+    return activeStraddleEntries
+      .map((e) => `${e.strike}:${e.side}:${e.ceP.qty}:${e.peP.qty}`)
+      .sort()
+      .join('|');
+  }, [activeStraddleEntries]);
+
+  const [tradeBook, setTradeBook] = useState([]);
+  const lastFetchedSigRef = useRef('');
+
+  useEffect(() => {
+    if (!activeStraddlesSig) {
+      lastFetchedSigRef.current = '';
+      return;
+    }
+    let cancelled = false;
+    const sigChanged = lastFetchedSigRef.current !== activeStraddlesSig;
+    lastFetchedSigRef.current = activeStraddlesSig;
+
+    const loadTrades = async (force = false) => {
+      try {
+        const res = await fetch(`${apiBase}/api/trade-book?is_paper=${isPaperMode}&force=${force}&scope=today`);
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data)) {
+          setTradeBook(data);
+        }
+      } catch (err) {
+        console.error('[StraddleTable] Trade book fetch failed:', err);
+      }
+    };
+
+    // Force fresh fetch once when straddle positions change; gentle cached poll otherwise
+    loadTrades(sigChanged);
+    const intervalId = setInterval(() => loadTrades(false), 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [apiBase, isPaperMode, activeStraddlesSig]);
+
+  const straddleEntryByStrike = useMemo(() => {
+    const map = {};
+    for (const pair of activeStraddleEntries) {
+      const ceEntry = computeExactLegEntry(pair.ceP, tradeBook, activeInstrument);
+      const peEntry = computeExactLegEntry(pair.peP, tradeBook, activeInstrument);
+      const entryPrice = (ceEntry.price || 0) + (peEntry.price || 0);
+      if (entryPrice <= 0) continue;
+      map[pair.strike] = {
+        side: pair.side,
+        entryPrice,
+        ceEntry,
+        peEntry,
+        isExactTradeBook: ceEntry.source === 'trade_book' && peEntry.source === 'trade_book'
+      };
+    }
+    return map;
+  }, [activeStraddleEntries, tradeBook, activeInstrument]);
 
   // Filter out transient mismatched strikes and enforce selected ATM +- strikeRange (always keeping active straddle/rule rows visible)
   const instStrikes = Array.isArray(strikes)
@@ -341,7 +535,7 @@ export default function StraddleTable({
             <th colSpan={3} className="py-2 px-3 bg-rose-100/90 text-rose-900 border-r border-slate-300">
               PUT OPTIONS (PE)
             </th>
-            <th colSpan={4} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
+            <th colSpan={5} className="py-2 px-3 bg-indigo-100/90 text-indigo-900">
               STRADDLE (CE + PE)
             </th>
           </tr>
@@ -363,6 +557,9 @@ export default function StraddleTable({
 
             {/* Straddle Side */}
             <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/70">Straddle LTP</th>
+            <th className="py-2 px-3 text-indigo-900 font-bold bg-indigo-50/80 border-r border-indigo-100 whitespace-nowrap" title="Exact Straddle Entry fill matched from XTS Trade Book (FIFO) + live Pts P&L">
+              Entry
+            </th>
             <th className="py-2 px-3 text-indigo-800 font-bold bg-indigo-50/70 border-r border-indigo-100 whitespace-nowrap" title="Straddle VWAP / ATP (CE ATP + PE ATP). Green when LTP < VWAP, Red when LTP > VWAP.">
               VWAP (ATP)
             </th>
@@ -385,6 +582,7 @@ export default function StraddleTable({
                 <td className="py-2.5 px-3 bg-rose-50/40 border-r border-rose-100"><div className="h-4 bg-rose-200/70 rounded mx-auto w-14" /></td>
                 <td className="py-2.5 px-2 bg-rose-50/30 border-r border-slate-300"><div className="h-4 bg-rose-200/60 rounded mx-auto w-10" /></td>
                 <td className="py-2.5 px-3 bg-indigo-50/30"><div className="h-4 bg-indigo-200/70 rounded mx-auto w-16" /></td>
+                <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2.5 px-3 border-r border-indigo-100 bg-indigo-50/30"><div className="h-5 bg-slate-200/70 rounded mx-auto w-20" /></td>
                 <td className="py-2 px-3 bg-indigo-50/50"><div className="h-6 bg-indigo-200/60 rounded mx-auto w-28" /></td>
@@ -671,7 +869,49 @@ export default function StraddleTable({
                     </div>
                   </td>
 
-                  {/* 10b. Straddle VWAP (ATP = CE ATP + PE ATP) */}
+                  {/* 10b. Straddle Entry (Matched from XTS Trade Book FIFO) + Live Pts */}
+                  <td className="py-2 px-2.5 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/40 whitespace-nowrap">
+                    {(() => {
+                      const entryInfo = straddleEntryByStrike[row.strike];
+                      if (!entryInfo || entryInfo.entryPrice <= 0) {
+                        return <span className="text-slate-400 font-medium">—</span>;
+                      }
+                      const straddleLtp = Number(row.straddle_ltp || 0);
+                      const isShortEntry = entryInfo.side === 'SELL';
+                      const livePts = isShortEntry
+                        ? entryInfo.entryPrice - straddleLtp
+                        : straddleLtp - entryInfo.entryPrice;
+                      const isGain = livePts >= 0;
+                      const srcLabel = entryInfo.isExactTradeBook
+                        ? 'XTS Trade Book (Exact FIFO Fill)'
+                        : `${entryInfo.ceEntry.source === 'trade_book' ? 'CE: Trade Book' : 'CE: Pos Avg'} · ${entryInfo.peEntry.source === 'trade_book' ? 'PE: Trade Book' : 'PE: Pos Avg'}`;
+                      const tooltip = [
+                        `${isShortEntry ? 'SHORT' : 'LONG'} Straddle Entry: ₹${entryInfo.entryPrice.toFixed(2)}${entryInfo.isExactTradeBook ? '' : ' (fallback)'}`,
+                        `CE: ₹${entryInfo.ceEntry.price.toFixed(2)}${entryInfo.ceEntry.fillsCount > 0 ? ` (${entryInfo.ceEntry.fillsCount} fill${entryInfo.ceEntry.fillsCount > 1 ? 's' : ''})` : ''} + PE: ₹${entryInfo.peEntry.price.toFixed(2)}${entryInfo.peEntry.fillsCount > 0 ? ` (${entryInfo.peEntry.fillsCount} fill${entryInfo.peEntry.fillsCount > 1 ? 's' : ''})` : ''}`,
+                        `Live LTP: ₹${straddleLtp.toFixed(2)} | Live: ${livePts >= 0 ? '+' : ''}${livePts.toFixed(2)} pts`,
+                        `Source: ${srcLabel}`
+                      ].join('\n');
+
+                      return (
+                        <div className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap" title={tooltip}>
+                          <span className="font-extrabold text-slate-900">
+                            {entryInfo.isExactTradeBook ? '' : '~'}₹{entryInfo.entryPrice.toFixed(2)}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[11px] font-bold border leading-none ${
+                              isGain
+                                ? 'text-emerald-700 bg-emerald-100/80 border-emerald-200'
+                                : 'text-rose-700 bg-rose-100/80 border-rose-200'
+                            }`}
+                          >
+                            {livePts >= 0 ? '+' : ''}{livePts.toFixed(1)} pts
+                          </span>
+                        </div>
+                      );
+                    })()}
+                  </td>
+
+                  {/* 10c. Straddle VWAP (ATP = CE ATP + PE ATP) */}
                   <td className="py-2 px-2.5 tabular-nums font-semibold border-r border-indigo-100 bg-indigo-50/30 whitespace-nowrap">
                     <span
                       title={
@@ -730,7 +970,7 @@ export default function StraddleTable({
                               title={`1-Click SELL Straddle (${universalLots} Lots / ${orderQty} Qty): Sells CE & PE simultaneously with MPO`}
                             >
                               {useHedge && <Shield className="w-3 h-3 text-emerald-300" />}
-                              <span>SELL STRADDLE</span>
+                              <span>SELL</span>
                             </button>
                             <button
                               onClick={() => onStraddleOrder(row, 'BUY')}

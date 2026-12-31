@@ -1892,6 +1892,53 @@ export default function App() {
     }
   };
 
+  const [closingSyncBusy, setClosingSyncBusy] = useState(false);
+  const [lastClosingSync, setLastClosingSync] = useState(null);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/api/closing-sync-status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.last_sync?.synced_at) {
+          setLastClosingSync(data.last_sync);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSyncClosingPrices = async () => {
+    if (closingSyncBusy) return;
+    setClosingSyncBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/sync-closing-prices`, { method: 'POST' });
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (res.ok && data?.success) {
+        setLastClosingSync(data);
+        const liveVal = Number(data.live_total_pnl ?? 0);
+        showToast(
+          'Closing Prices Synced',
+          `FYERS: ${data.fyers_ok ? 'OK' : 'Skipped'} · XTS: ${data.xts_ok ? 'OK' : 'Skipped'} · Live MTM: ${liveVal >= 0 ? '+' : ''}₹${liveVal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          'success',
+          5000
+        );
+        fetchPositions();
+        fetchMtm();
+      } else {
+        showToast('Closing Sync Failed', data?.message || data?.detail || rawText?.slice(0, 140) || `HTTP ${res.status}`, 'error');
+      }
+    } catch (e) {
+      showToast('Closing Sync Error', e.message || 'Network error', 'error');
+    } finally {
+      setClosingSyncBusy(false);
+    }
+  };
+
   // 6b. Auto Square Off All (Zero confirmation - triggered automatically on Target / SL hit)
   const executeAutoSquareOffAll = async (reason, pct = 100) => {
     if (isAutoBookingRef.current) return;
@@ -2647,6 +2694,9 @@ export default function App() {
             onConnectFyers={handleConnectFyers}
             lastTickTime={lastTickTime}
             feedHealth={feedHealth}
+            onSyncClosingPrices={handleSyncClosingPrices}
+            closingSyncBusy={closingSyncBusy}
+            lastClosingSync={lastClosingSync}
           />
 
           {/* Spot Ticker & Expiry Bar - Fixed and shown when scrolling down */}
@@ -3003,6 +3053,7 @@ export default function App() {
               onAddStraddleRule={handleAddStraddleRule}
               onDeleteStraddleRule={handleDeleteStraddleRule}
               onBookStraddleNow={handleBookStraddleNow}
+              apiBase={API_BASE}
             />
           </div>
         ) : activeTab === 'strangle' ? (

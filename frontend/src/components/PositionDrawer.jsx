@@ -158,6 +158,7 @@ const StrikeLtpDropdown = ({
   selectedCandidate,
   onChange,
   variant = 'closer',
+  embedded = false,
   formatCurrency,
   title
 }) => {
@@ -167,9 +168,13 @@ const StrikeLtpDropdown = ({
   const menuRef = useRef(null);
 
   const isCloser = variant === 'closer';
-  const triggerClasses = isCloser
-    ? 'text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/50'
-    : 'text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border-orange-300/80';
+  const triggerClasses = embedded
+    ? isCloser
+      ? 'text-emerald-950 bg-emerald-50/70 hover:bg-emerald-100 border-0 rounded-none font-bold'
+      : 'text-amber-950 bg-amber-50/70 hover:bg-amber-100 border-0 rounded-none font-bold'
+    : isCloser
+    ? 'text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/50 rounded-md border'
+    : 'text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border-orange-300/80 rounded-md border';
 
   const activeItemClasses = isCloser
     ? 'bg-emerald-50 text-emerald-800 font-bold'
@@ -236,7 +241,7 @@ const StrikeLtpDropdown = ({
         disabled={candidates.length === 0}
         onClick={() => setOpen((prev) => !prev)}
         title={title}
-        className={`inline-flex items-center justify-between gap-2 px-2 h-7 min-w-[68px] rounded-md border text-xs font-semibold tabular-nums transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${triggerClasses}`}
+        className={`inline-flex items-center justify-between gap-1.5 px-2 h-7 min-w-[64px] text-xs font-semibold tabular-nums transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${triggerClasses}`}
       >
         <span>{ltpLabel}</span>
         <ChevronDown className={`w-3 h-3 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
@@ -320,6 +325,7 @@ export default function PositionDrawer({
 }) {
   const [isOpen, setIsOpen] = useState(false); // Default hidden on open; user clicks to open
   const [activeDrawerTab, setActiveDrawerTab] = useState('positions'); // 'positions' | 'orders' | 'trades'
+  const [selectedIndex, setSelectedIndex] = useState('ALL'); // 'ALL' | 'NIFTY' | 'SENSEX'
   const [selectedStrategy, setSelectedStrategy] = useState('ALL'); // 'ALL' | 'RANGEFLOW' | 'STRADDLE' | 'MANUAL'
   const [bookingPct, setBookingPct] = useState(null);
   const [selectedPosKeys, setSelectedPosKeys] = useState([]);
@@ -576,25 +582,43 @@ export default function PositionDrawer({
   const totalPnl = displayTotalPnl;
   const isPnlPositive = totalPnl >= 0;
 
-  // Strategy Isolation counts & filtered positions
-  const rangeflowCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'RANGEFLOW').length;
-  const straddleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRADDLE').length;
-  const strangleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRANGLE').length;
-  const vwapCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'VWAP').length;
-  const deltaNeutralCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'DELTA_NEUTRAL').length;
-  const martingaleCount = positions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'MARTINGALE').length;
-  const manualCount = positions.filter((p) => !(p.strategy_tag) || (p.strategy_tag || '').toUpperCase() === 'MANUAL').length;
+  // Index Isolation helper & counts (NIFTY vs SENSEX)
+  const getPosInstrument = (pos) => {
+    const explicit = String(pos?.instrument || '').trim().toUpperCase();
+    if (explicit === 'NIFTY' || explicit === 'SENSEX') return explicit;
+    const sym = String(pos?.symbol || '').toUpperCase();
+    if (sym.includes('SENSEX')) return 'SENSEX';
+    if (sym.includes('NIFTY')) return 'NIFTY';
+    return 'OTHER';
+  };
+
+  const niftyPosCount = positions.filter((p) => getPosInstrument(p) === 'NIFTY').length;
+  const sensexPosCount = positions.filter((p) => getPosInstrument(p) === 'SENSEX').length;
+
+  const indexFilteredPositions = React.useMemo(() => {
+    if (selectedIndex === 'ALL') return positions;
+    return positions.filter((p) => getPosInstrument(p) === selectedIndex);
+  }, [positions, selectedIndex]);
+
+  // Strategy Isolation counts & filtered positions (scoped to selected index)
+  const rangeflowCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'RANGEFLOW').length;
+  const straddleCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRADDLE').length;
+  const strangleCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'STRANGLE').length;
+  const vwapCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'VWAP').length;
+  const deltaNeutralCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'DELTA_NEUTRAL').length;
+  const martingaleCount = indexFilteredPositions.filter((p) => (p.strategy_tag || '').toUpperCase() === 'MARTINGALE').length;
+  const manualCount = indexFilteredPositions.filter((p) => !(p.strategy_tag) || (p.strategy_tag || '').toUpperCase() === 'MANUAL').length;
 
   useEffect(() => {
-    if (selectedStrategy !== 'ALL' && positions.length > 0) {
-      const hasMatch = positions.some((p) => (p.strategy_tag || 'MANUAL').toUpperCase() === selectedStrategy);
+    if (selectedStrategy !== 'ALL') {
+      const hasMatch = indexFilteredPositions.some((p) => (p.strategy_tag || 'MANUAL').toUpperCase() === selectedStrategy);
       if (!hasMatch) {
         setSelectedStrategy('ALL');
       }
     }
-  }, [positions, selectedStrategy]);
+  }, [indexFilteredPositions, selectedStrategy]);
 
-  const filteredPositions = positions.filter((p) => {
+  const filteredPositions = indexFilteredPositions.filter((p) => {
     if (selectedStrategy === 'ALL') return true;
     const tag = (p.strategy_tag || 'MANUAL').toUpperCase();
     return tag === selectedStrategy;
@@ -602,6 +626,7 @@ export default function PositionDrawer({
 
   const filteredBookedPositions = React.useMemo(() => {
     const list = bookedPositions.filter((b) => {
+      if (selectedIndex !== 'ALL' && getPosInstrument(b) !== selectedIndex) return false;
       if (selectedStrategy === 'ALL') return true;
       const tag = (b.strategy_tag || 'MANUAL').toUpperCase();
       return tag === selectedStrategy;
@@ -613,7 +638,7 @@ export default function PositionDrawer({
       }
       return parsePositionStrike(b) - parsePositionStrike(a);
     });
-  }, [bookedPositions, selectedStrategy]);
+  }, [bookedPositions, selectedIndex, selectedStrategy]);
 
   const totalBookedRealized = filteredBookedPositions.reduce((acc, b) => acc + (Number(b.realized_pnl) || 0), 0);
 
@@ -1334,7 +1359,7 @@ export default function PositionDrawer({
             </div>
           )}
 
-          {activeDrawerTab === 'positions' && (positions.length === 0 && filteredBookedPositions.length === 0 ? (
+          {activeDrawerTab === 'positions' && (positions.length === 0 && bookedPositions.length === 0 ? (
             <div className="text-center py-8 text-slate-400 text-xs flex flex-col items-center gap-1.5">
               <AlertCircle className="w-6 h-6 text-slate-300" />
               <span className="font-semibold text-slate-600">No active positions currently open.</span>
@@ -1342,138 +1367,182 @@ export default function PositionDrawer({
             </div>
           ) : (
             <div>
-              {/* Strategy Isolation & Filter Ribbon */}
-              {positions.length > 0 && (
+              {/* Index & Strategy Isolation Filter Ribbon */}
+              {(positions.length > 0 || bookedPositions.length > 0) && (
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-100/90 rounded-lg border border-slate-200 mb-2 text-xs">
-                <div className="flex items-center gap-1 font-semibold">
-                  <span className="text-slate-500 mr-1">Filter Strategy:</span>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedStrategy('ALL')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                      selectedStrategy === 'ALL'
-                        ? 'bg-slate-900 text-white shadow-2xs'
-                        : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
-                    }`}
-                  >
-                    All ({positions.length})
-                  </button>
-                  {straddleCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('STRADDLE')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'STRADDLE'
-                          ? 'bg-amber-600 text-white shadow-2xs'
-                          : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
-                      }`}
-                    >
-                      Straddle ({straddleCount})
-                    </button>
-                  )}
-                  {strangleCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('STRANGLE')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'STRANGLE'
-                          ? 'bg-indigo-600 text-white shadow-2xs'
-                          : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
-                      }`}
-                    >
-                      Strangle ({strangleCount})
-                    </button>
-                  )}
-                  {rangeflowCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('RANGEFLOW')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'RANGEFLOW'
-                          ? 'bg-indigo-600 text-white shadow-2xs'
-                          : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
-                      }`}
-                    >
-                      RangeFlow ({rangeflowCount})
-                    </button>
-                  )}
-                  {vwapCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('VWAP')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'VWAP'
-                          ? 'bg-indigo-600 text-white shadow-2xs'
-                          : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
-                      }`}
-                    >
-                      VWAP ({vwapCount})
-                    </button>
-                  )}
-                  {deltaNeutralCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('DELTA_NEUTRAL')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'DELTA_NEUTRAL'
-                          ? 'bg-violet-600 text-white shadow-2xs'
-                          : 'bg-white text-violet-800 hover:bg-violet-50 border border-violet-300'
-                      }`}
-                    >
-                      Delta Neutral ({deltaNeutralCount})
-                    </button>
-                  )}
-                  {martingaleCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('MARTINGALE')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'MARTINGALE'
-                          ? 'bg-amber-600 text-white shadow-2xs'
-                          : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
-                      }`}
-                    >
-                      Martingale ({martingaleCount})
-                    </button>
-                  )}
-                  {manualCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStrategy('MANUAL')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                        selectedStrategy === 'MANUAL'
-                          ? 'bg-slate-700 text-white shadow-2xs'
-                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
-                      }`}
-                    >
-                      Manual ({manualCount})
-                    </button>
+                <div className="flex flex-wrap items-center gap-1 font-semibold">
+                  {/* Index Selector: ALL / NIFTY / SENSEX */}
+                  <div className="flex items-center gap-1 pr-2 mr-1 border-r border-slate-300">
+                    <span className="text-slate-500 mr-0.5">Index:</span>
+                    {[
+                      { id: 'ALL', label: `All (${positions.length})` },
+                      { id: 'NIFTY', label: `NIFTY (${niftyPosCount})` },
+                      { id: 'SENSEX', label: `SENSEX (${sensexPosCount})` }
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSelectedIndex(opt.id)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold transition cursor-pointer ${
+                          selectedIndex === opt.id
+                            ? opt.id === 'NIFTY'
+                              ? 'bg-blue-600 text-white shadow-2xs'
+                              : opt.id === 'SENSEX'
+                              ? 'bg-orange-600 text-white shadow-2xs'
+                              : 'bg-slate-900 text-white shadow-2xs'
+                            : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {indexFilteredPositions.length > 0 && (
+                    <>
+                      <span className="text-slate-500 mr-1">Filter Strategy:</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedStrategy('ALL')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                          selectedStrategy === 'ALL'
+                            ? 'bg-slate-900 text-white shadow-2xs'
+                            : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                        }`}
+                      >
+                        All ({indexFilteredPositions.length})
+                      </button>
+                      {straddleCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('STRADDLE')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'STRADDLE'
+                              ? 'bg-amber-600 text-white shadow-2xs'
+                              : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
+                          }`}
+                        >
+                          Straddle ({straddleCount})
+                        </button>
+                      )}
+                      {strangleCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('STRANGLE')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'STRANGLE'
+                              ? 'bg-indigo-600 text-white shadow-2xs'
+                              : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
+                          }`}
+                        >
+                          Strangle ({strangleCount})
+                        </button>
+                      )}
+                      {rangeflowCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('RANGEFLOW')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'RANGEFLOW'
+                              ? 'bg-indigo-600 text-white shadow-2xs'
+                              : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
+                          }`}
+                        >
+                          RangeFlow ({rangeflowCount})
+                        </button>
+                      )}
+                      {vwapCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('VWAP')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'VWAP'
+                              ? 'bg-indigo-600 text-white shadow-2xs'
+                              : 'bg-white text-indigo-800 hover:bg-indigo-50 border border-indigo-300'
+                          }`}
+                        >
+                          VWAP ({vwapCount})
+                        </button>
+                      )}
+                      {deltaNeutralCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('DELTA_NEUTRAL')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'DELTA_NEUTRAL'
+                              ? 'bg-violet-600 text-white shadow-2xs'
+                              : 'bg-white text-violet-800 hover:bg-violet-50 border border-violet-300'
+                          }`}
+                        >
+                          Delta Neutral ({deltaNeutralCount})
+                        </button>
+                      )}
+                      {martingaleCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('MARTINGALE')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'MARTINGALE'
+                              ? 'bg-amber-600 text-white shadow-2xs'
+                              : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-300'
+                          }`}
+                        >
+                          Martingale ({martingaleCount})
+                        </button>
+                      )}
+                      {manualCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStrategy('MANUAL')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                            selectedStrategy === 'MANUAL'
+                              ? 'bg-slate-700 text-white shadow-2xs'
+                              : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                          }`}
+                        >
+                          Manual ({manualCount})
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
 
-                {selectedStrategy !== 'ALL' && (
+                {(selectedStrategy !== 'ALL' || selectedIndex !== 'ALL') && filteredPositions.length > 0 && (
                   <div className="flex items-center gap-3">
                     <span className="text-slate-600 font-semibold">
-                      {selectedStrategy} PnL:{' '}
+                      {[selectedIndex !== 'ALL' ? selectedIndex : null, selectedStrategy !== 'ALL' ? selectedStrategy : null].filter(Boolean).join(' ')} PnL:{' '}
                       <b className={`font-mono font-bold ${strategyPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                        {strategyPnl >= 0 ? '+' : ''}₹{formatCurrency(strategyPnl)}
+                        {isMtmHidden ? '••••••' : `${strategyPnl >= 0 ? '+' : '-'}₹${formatCurrency(strategyPnl)}`}
                       </b>
                     </span>
                     <button
                       type="button"
                       disabled={readOnly}
                       title={readOnly ? viewOnlyTitle : undefined}
-                      onClick={() => {
+                      onClick={async () => {
                         if (readOnly) {
                           if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
                           return;
                         }
-                        if (onSquareOffStrategy) onSquareOffStrategy(selectedStrategy);
+                        if (selectedIndex === 'ALL' && selectedStrategy !== 'ALL') {
+                          if (onSquareOffStrategy) onSquareOffStrategy(selectedStrategy);
+                          return;
+                        }
+                        if (!onBookSelected || filteredPositions.length === 0) return;
+                        const label = [selectedIndex !== 'ALL' ? selectedIndex : null, selectedStrategy !== 'ALL' ? selectedStrategy : null].filter(Boolean).join(' ');
+                        if (!window.confirm(`Are you sure you want to square off all ${filteredPositions.length} ${label} position(s) in ${isPaperMode ? 'PAPER' : 'LIVE'} mode?`)) {
+                          return;
+                        }
+                        const items = filteredPositions.map((p) => ({
+                          id: p.id || p.symbol,
+                          symbol: p.symbol
+                        }));
+                        await onBookSelected({ items, pct: 100 });
                       }}
                       className="px-2.5 py-1 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-md transition flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <XCircle className="w-3 h-3 text-rose-600" />
-                      Square Off {selectedStrategy}
+                      Square Off {[selectedIndex !== 'ALL' ? selectedIndex : null, selectedStrategy !== 'ALL' ? selectedStrategy : null].filter(Boolean).join(' ')}
                     </button>
                   </div>
                 )}
@@ -1481,7 +1550,7 @@ export default function PositionDrawer({
               )}
 
               {/* Selective Booking Toolbar (Select All + 25% / 50% / 75% / 100% / Custom % / Row Lots) */}
-              {positions.length > 0 && (
+              {sortedPositions.length > 0 && (
                 <div className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border mb-2 text-xs transition-colors ${
                   selectedVisiblePositions.length > 0
                     ? 'bg-indigo-50/90 border-indigo-300 shadow-2xs'
@@ -1595,11 +1664,11 @@ export default function PositionDrawer({
               )}
 
               <table className="w-full text-center border-collapse text-xs">
-              {positions.length > 0 && (
+              {sortedPositions.length > 0 && (
               <thead>
-                <tr className="border-b border-slate-200 text-slate-600 font-bold bg-slate-100/80 text-[11px] uppercase tracking-wider whitespace-nowrap">
+                <tr className="border-b border-slate-200 text-slate-500 font-semibold bg-slate-50/90 text-[11px] uppercase tracking-wider whitespace-nowrap">
                   {/* 0. Selector Checkbox (Select All) */}
-                  <th className="py-2.5 px-2.5 text-center w-9">
+                  <th className="py-2 px-2.5 text-center w-9">
                     <input
                       type="checkbox"
                       checked={allVisibleSelected}
@@ -1607,48 +1676,41 @@ export default function PositionDrawer({
                         if (el) el.indeterminate = someVisibleSelected;
                       }}
                       onChange={toggleSelectAllVisible}
-                      className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer align-middle"
+                      className="w-3.5 h-3.5 accent-blue-600 rounded cursor-pointer align-middle"
                       title={allVisibleSelected ? 'Deselect All' : 'Select All'}
                     />
                   </th>
-                  {/* 1. Symbol */}
-                  <th className="py-2.5 px-3 text-left">Symbol</th>
-                  {/* 2. Qnty */}
-                  <th className="py-2.5 px-2">Qnty</th>
-                  {/* 3. Avg Price */}
-                  <th className="py-2.5 px-2">Avg Price</th>
+                  {/* 1. Position */}
+                  <th className="py-2 px-3 text-left">Position</th>
+                  {/* 2. Qty */}
+                  <th className="py-2 px-2 text-right">Qty</th>
+                  {/* 3. Avg */}
+                  <th className="py-2 px-2 text-right">Avg</th>
                   {/* 4. LTP */}
-                  <th className="py-2.5 px-2">LTP</th>
-                  {/* 5. Pnl Rs. */}
-                  <th className="py-2.5 px-3">Pnl Rs.</th>
-                  {/* 6. Universal Action Lots (25% | 50% | 100%) */}
-                  <th className="py-2.5 px-3 bg-indigo-50/60 border-x border-indigo-100 text-indigo-900 font-extrabold">
-                    Lots: (25% | 50% | 100%)
-                  </th>
-                  {/* 7. Move Closer */}
-                  <th className="py-2.5 px-2 bg-emerald-50/50 border-r border-emerald-100 text-emerald-800">
-                    Move Closer
-                  </th>
-                  {/* 8. Move Away */}
-                  <th className="py-2.5 px-2 bg-orange-50/50 border-r border-orange-100 text-orange-800">
-                    Move Away
-                  </th>
+                  <th className="py-2 px-2 text-right">LTP</th>
+                  {/* 5. P&L */}
+                  <th className="py-2 px-3 text-right">P&amp;L</th>
+                  {/* 6. Action Lots */}
+                  <th className="py-2 px-2.5 text-center">Action Lots</th>
+                  {/* 7 & 8. Roll Strike (Closer / Away) */}
+                  <th colSpan="2" className="py-2 px-2 text-center">Roll Strike</th>
                   {/* 9. Target */}
-                  <th className="py-2.5 px-3 bg-emerald-50/50 border-r border-emerald-100 text-emerald-900">
-                    Target
-                  </th>
+                  <th className="py-2 px-2 text-center">Target</th>
                   {/* 10. SL */}
-                  <th className="py-2.5 px-3 bg-rose-50/50 border-r border-rose-100 text-rose-900">
-                    SL
-                  </th>
+                  <th className="py-2 px-2 text-center">SL</th>
                   {/* 11. Exit */}
-                  <th className="py-2.5 px-3 bg-red-50/50 text-red-900">
-                    Exit
-                  </th>
+                  <th className="py-2 px-2.5 text-center border-l border-slate-200">Exit</th>
                 </tr>
               </thead>
               )}
               <tbody className="divide-y divide-slate-100">
+                {sortedPositions.length === 0 && positions.length > 0 && (
+                  <tr>
+                    <td colSpan="12" className="py-6 text-center text-slate-500 text-xs font-semibold">
+                      No open {selectedIndex !== 'ALL' ? selectedIndex : ''} positions{selectedStrategy !== 'ALL' ? ` for ${selectedStrategy}` : ''}.
+                    </td>
+                  </tr>
+                )}
                 {sortedPositions.map((pos, idx) => {
                   const isShort = pos.action === 'SELL' || pos.qty < 0;
                   const absQty = Math.abs(pos.qty);
@@ -1705,120 +1767,114 @@ export default function PositionDrawer({
                           </td>
                         </tr>
                       )}
-                      <tr className={`transition-colors ${isPosSelected ? 'bg-indigo-50/50 hover:bg-indigo-50/80' : 'hover:bg-slate-50/90'}`}>
+                      <tr className={`h-11 transition-colors ${isPosSelected ? 'bg-blue-50/50 hover:bg-blue-50/80' : 'hover:bg-slate-50/90'}`}>
                         {/* 0. Selector Checkbox */}
                         <td className="py-2 px-2.5 text-center">
                           <input
                             type="checkbox"
                             checked={isPosSelected}
                             onChange={() => toggleSelectPos(posKey)}
-                            className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer align-middle"
+                            className="w-3.5 h-3.5 accent-blue-600 rounded cursor-pointer align-middle"
                             title={`Select ${pos.symbol}`}
                           />
                         </td>
-                        {/* 1. Symbol */}
-                        <td className="py-2 px-3 text-left font-bold text-slate-800 tabular-nums whitespace-nowrap">
-                          <div className="flex flex-col gap-0.5">
-                            <div className="flex items-center gap-1.5 flex-nowrap">
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-black tracking-wider ${
-                                  optType === 'CE' ? 'bg-blue-600 text-white shadow-2xs' : 'bg-rose-600 text-white shadow-2xs'
-                                }`}
-                              >
-                                {optType}
-                              </span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
-                                  isShort ? 'bg-rose-100 text-rose-800 border border-rose-200' : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                }`}
-                              >
-                                {isShort ? 'SHORT' : 'LONG'}
-                              </span>
-                              <span className="font-extrabold text-slate-900 text-xs">
-                                {strike ? strike.toLocaleString('en-IN') : ''} {optType}
-                              </span>
-                              {pos.strategy_tag && pos.strategy_tag !== 'MANUAL' && (
-                                <span
-                                  className={`px-1.5 py-0.2 rounded text-[9px] font-extrabold tracking-wide ${
-                                    pos.strategy_tag === 'RANGEFLOW'
-                                      ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
-                                      : pos.strategy_tag === 'STRADDLE'
-                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                      : pos.strategy_tag === 'STRANGLE'
-                                      ? 'bg-purple-100 text-purple-800 border border-purple-200'
-                                      : 'bg-slate-100 text-slate-700'
-                                  }`}
-                                >
-                                  {pos.strategy_tag}
-                                </span>
-                              )}
-                            </div>
-                            <span className="text-[10px] text-slate-400 font-medium pl-0.5 font-mono">
-                              {pos.symbol}
+                        {/* 1. Position */}
+                        <td className="py-2 px-3 text-left whitespace-nowrap" title={pos.symbol}>
+                          <div className="inline-flex items-center gap-1.5 flex-nowrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-black leading-none ${
+                                isShort ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                              }`}
+                              title={isShort ? 'Short' : 'Long'}
+                            >
+                              {isShort ? 'S' : 'L'}
                             </span>
+                            <span className="font-extrabold text-slate-900 text-xs tabular-nums">
+                              {strike ? strike.toLocaleString('en-IN') : ''}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-black leading-none ${
+                                optType === 'CE' ? 'bg-blue-100 text-blue-700' : 'bg-rose-100 text-rose-700'
+                              }`}
+                            >
+                              {optType}
+                            </span>
+                            {pos.strategy_tag && pos.strategy_tag !== 'MANUAL' && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold leading-none tracking-wide ${
+                                  pos.strategy_tag === 'RANGEFLOW'
+                                    ? 'bg-indigo-100 text-indigo-800'
+                                    : pos.strategy_tag === 'STRADDLE'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : pos.strategy_tag === 'STRANGLE'
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {pos.strategy_tag}
+                              </span>
+                            )}
                           </div>
                         </td>
 
-                      {/* 2. Qnty (Negative if sold in Red, Positive if Long in Green) */}
-                      <td className="py-2.5 px-2 tabular-nums font-extrabold text-sm">
-                        {isShort ? (
-                          <span className="text-rose-600 font-extrabold">
-                            -{absQty.toLocaleString('en-IN')}
-                            <span className="text-[10px] ml-1 font-semibold opacity-80">(-{absLots}L)</span>
-                          </span>
-                        ) : (
-                          <span className="text-emerald-600 font-extrabold">
-                            +{absQty.toLocaleString('en-IN')}
-                            <span className="text-[10px] ml-1 font-semibold opacity-80">(+{absLots}L)</span>
-                          </span>
-                        )}
-                      </td>
+                        {/* 2. Qty (Negative if Short in Red, Positive if Long in Green) */}
+                        <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                          {isShort ? (
+                            <span>
+                              <span className="text-rose-600 font-bold text-xs">-{absQty.toLocaleString('en-IN')}</span>
+                              <span className="text-[11px] ml-1 text-slate-400 font-medium">(-{absLots}L)</span>
+                            </span>
+                          ) : (
+                            <span>
+                              <span className="text-emerald-600 font-bold text-xs">+{absQty.toLocaleString('en-IN')}</span>
+                              <span className="text-[11px] ml-1 text-slate-400 font-medium">(+{absLots}L)</span>
+                            </span>
+                          )}
+                        </td>
 
-                      {/* 3. Avg Price (Green if Long, Red if Short) */}
-                      <td
-                        className={`py-2.5 px-2 tabular-nums font-bold ${
-                          isShort ? 'text-rose-600' : 'text-emerald-600'
-                        }`}
-                      >
-                        ₹{formatCurrency(pos.avg_price)}
-                      </td>
+                        {/* 3. Avg (Red if net Short, Green if net Long) */}
+                        <td
+                          className={`py-2 px-2 text-right tabular-nums font-semibold whitespace-nowrap ${
+                            isShort ? 'text-rose-600' : 'text-emerald-600'
+                          }`}
+                        >
+                          ₹{formatCurrency(pos.avg_price)}
+                        </td>
 
-                      {/* 4. LTP (Green if Long, Red if Short) */}
-                      <td
-                        className={`py-2.5 px-2 tabular-nums font-extrabold ${
-                          isShort ? 'text-rose-700' : 'text-emerald-700'
-                        }`}
-                      >
-                        ₹{formatCurrency(pos.ltp)}
-                      </td>
+                        {/* 4. LTP (Red if net Short, Green if net Long) */}
+                        <td
+                          className={`py-2 px-2 text-right tabular-nums font-bold whitespace-nowrap ${
+                            isShort ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          ₹{formatCurrency(pos.ltp)}
+                        </td>
 
-                      {/* 5. Pnl Rs. */}
-                      <td
-                        className={`py-2.5 px-3 tabular-nums font-extrabold text-sm whitespace-nowrap ${
-                          posPositive ? 'text-emerald-700' : 'text-rose-700'
-                        }`}
-                      >
-                        {isMtmHidden ? '••••••' : `${posPositive ? '+' : '-'}₹${formatCurrency(pos.pnl)}`}
-                      </td>
+                        {/* 5. P&L */}
+                        <td
+                          className={`py-2 px-3 text-right tabular-nums font-extrabold text-xs whitespace-nowrap ${
+                            posPositive ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
+                          {isMtmHidden ? '••••••' : `${posPositive ? '+' : '-'}₹${formatCurrency(pos.pnl)}`}
+                        </td>
 
-                      {/* 6. Universal Action Lots (25% | 50% | 100%) */}
-                      <td className="py-2 px-3 bg-indigo-50/30 border-x border-indigo-100 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5 justify-center">
-                          <span className="text-[10px] font-bold text-indigo-900">Lots:</span>
-                          <input
-                            type="number"
-                            min="1"
-                            max={absLots}
-                            disabled={readOnly}
-                            value={pAction.actionLots}
-                            onChange={(e) => {
-                              const val = Math.min(absLots, Math.max(1, parseInt(e.target.value, 10) || 1));
-                              updatePosActionState(pos.symbol, { actionLots: val, actionPct: null });
-                            }}
-                            className="w-12 text-center font-extrabold text-xs bg-white border border-indigo-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-indigo-500 shadow-xs"
-                            title="Universal lots for Move Closer, Move Away, Target, SL, and Exit"
-                          />
-                          <div className="flex gap-0.5">
+                        {/* 6. Action Lots (joined input + 25% | 50% | 100%, Blue active) */}
+                        <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center h-7 rounded-md border border-slate-300 bg-white overflow-hidden">
+                            <input
+                              type="number"
+                              min="1"
+                              max={absLots}
+                              disabled={readOnly}
+                              value={pAction.actionLots}
+                              onChange={(e) => {
+                                const val = Math.min(absLots, Math.max(1, parseInt(e.target.value, 10) || 1));
+                                updatePosActionState(pos.symbol, { actionLots: val, actionPct: null });
+                              }}
+                              className="w-10 h-full text-center font-bold text-xs text-slate-900 bg-transparent focus:outline-none focus:bg-blue-50/50 tabular-nums"
+                              title="Universal lots for Move Closer, Move Away, Target, SL, and Exit"
+                            />
                             {[25, 50, 100].map((pct) => {
                               const calculatedLots = Math.max(1, Math.round((absLots * pct) / 100));
                               const isSelected = pAction.actionPct === pct || pAction.actionLots === calculatedLots;
@@ -1826,13 +1882,14 @@ export default function PositionDrawer({
                                 <button
                                   key={pct}
                                   type="button"
+                                  disabled={readOnly}
                                   onClick={() => {
                                     updatePosActionState(pos.symbol, { actionLots: calculatedLots, actionPct: pct });
                                   }}
-                                  className={`px-1.5 py-0.5 text-[9px] font-bold rounded cursor-pointer transition-all ${
+                                  className={`h-full px-1.5 border-l border-slate-200 text-[11px] font-semibold cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                                     isSelected
-                                      ? 'bg-indigo-600 text-white shadow-xs'
-                                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-white text-slate-600 hover:bg-blue-50 hover:text-blue-700'
                                   }`}
                                   title={`Set action lots to ${pct}% (${calculatedLots} Lots) for all actions`}
                                 >
@@ -1841,82 +1898,86 @@ export default function PositionDrawer({
                               );
                             })}
                           </div>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* 7 & 8. Move Closer & Move Away */}
-                      <td colSpan="2" className="py-2 px-2 bg-emerald-50/15 border-r border-slate-200 whitespace-nowrap">
-                        <div className="inline-flex items-center justify-center gap-1.5">
-                          <StrikeLtpDropdown
-                            candidates={closerStrikes}
-                            selectedCandidate={selectedCloserCandidate}
-                            onChange={(sym) => updatePosActionState(pos.symbol, { closerStrikeSymbol: sym })}
-                            variant="closer"
-                            formatCurrency={formatCurrency}
-                            title={
-                              selectedCloserCandidate
-                                ? `Closer strike: ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (${selectedCloserCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedCloserCandidate.ltp)})`
-                                : 'Select closer strike to roll into'
-                            }
-                          />
-                          <button
-                            type="button"
-                            disabled={readOnly || !selectedCloserCandidate}
-                            onClick={() => executeRoll(pos, 'closer', selectedCloserCandidate, pAction.actionLots)}
-                            className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-emerald-700 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/50 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-                            title={
-                              selectedCloserCandidate
-                                ? `Roll ${pAction.actionLots}L closer to ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (₹${formatCurrency(selectedCloserCandidate.ltp)})`
-                                : 'No closer strike available'
-                            }
-                          >
-                            <ArrowRight className="w-3 h-3 stroke-[2.25]" />
-                            <span>CLOSE</span>
-                          </button>
+                        {/* 7 & 8. Roll Strike (2 joined split-pills: ↙ Close & Away ↗) */}
+                        <td colSpan="2" className="py-2 px-2 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center justify-center gap-1.5">
+                            <div className="inline-flex items-center h-7 rounded-md border border-emerald-500 bg-white overflow-hidden">
+                              <StrikeLtpDropdown
+                                candidates={closerStrikes}
+                                selectedCandidate={selectedCloserCandidate}
+                                onChange={(sym) => updatePosActionState(pos.symbol, { closerStrikeSymbol: sym })}
+                                variant="closer"
+                                embedded
+                                formatCurrency={formatCurrency}
+                                title={
+                                  selectedCloserCandidate
+                                    ? `Closer strike: ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (${selectedCloserCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedCloserCandidate.ltp)})`
+                                    : 'Select closer strike to roll into'
+                                }
+                              />
+                              <button
+                                type="button"
+                                disabled={readOnly || !selectedCloserCandidate}
+                                onClick={() => executeRoll(pos, 'closer', selectedCloserCandidate, pAction.actionLots)}
+                                className="inline-flex items-center justify-center gap-1 px-2.5 h-full border-l border-emerald-500 text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer active:bg-emerald-800 transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                                title={
+                                  selectedCloserCandidate
+                                    ? `Roll ${pAction.actionLots}L closer to ${selectedCloserCandidate.strike.toLocaleString('en-IN')} ${selectedCloserCandidate.optType} (₹${formatCurrency(selectedCloserCandidate.ltp)})`
+                                    : 'No closer strike available'
+                                }
+                              >
+                                <span>↙</span>
+                                <span>Close</span>
+                              </button>
+                            </div>
 
-                          <StrikeLtpDropdown
-                            candidates={awayStrikes}
-                            selectedCandidate={selectedAwayCandidate}
-                            onChange={(sym) => updatePosActionState(pos.symbol, { awayStrikeSymbol: sym })}
-                            variant="away"
-                            formatCurrency={formatCurrency}
-                            title={
-                              selectedAwayCandidate
-                                ? `Away strike: ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (${selectedAwayCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedAwayCandidate.ltp)})`
-                                : 'Select farther OTM strike to roll into'
-                            }
-                          />
-                          <button
-                            type="button"
-                            disabled={readOnly || !selectedAwayCandidate}
-                            onClick={() => executeRoll(pos, 'away', selectedAwayCandidate, pAction.actionLots)}
-                            className="inline-flex items-center justify-center gap-1 px-2.5 h-7 text-[11px] font-bold tracking-wide uppercase text-orange-600 bg-orange-500/15 hover:bg-orange-500/25 border border-orange-300/80 rounded-md cursor-pointer active:scale-95 transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-                            title={
-                              selectedAwayCandidate
-                                ? `Roll ${pAction.actionLots}L away to ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (₹${formatCurrency(selectedAwayCandidate.ltp)})`
-                                : 'No away strike available'
-                            }
-                          >
-                            <ArrowRight className="w-3 h-3 stroke-[2.25]" />
-                            <span>AWAY</span>
-                          </button>
-                        </div>
-                      </td>
+                            <div className="inline-flex items-center h-7 rounded-md border border-amber-500 bg-white overflow-hidden">
+                              <StrikeLtpDropdown
+                                candidates={awayStrikes}
+                                selectedCandidate={selectedAwayCandidate}
+                                onChange={(sym) => updatePosActionState(pos.symbol, { awayStrikeSymbol: sym })}
+                                variant="away"
+                                embedded
+                                formatCurrency={formatCurrency}
+                                title={
+                                  selectedAwayCandidate
+                                    ? `Away strike: ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (${selectedAwayCandidate.isEst ? '~' : ''}₹${formatCurrency(selectedAwayCandidate.ltp)})`
+                                    : 'Select farther OTM strike to roll into'
+                                }
+                              />
+                              <button
+                                type="button"
+                                disabled={readOnly || !selectedAwayCandidate}
+                                onClick={() => executeRoll(pos, 'away', selectedAwayCandidate, pAction.actionLots)}
+                                className="inline-flex items-center justify-center gap-1 px-2.5 h-full border-l border-amber-500 text-[11px] font-bold text-white bg-amber-600 hover:bg-amber-700 cursor-pointer active:bg-amber-800 transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                                title={
+                                  selectedAwayCandidate
+                                    ? `Roll ${pAction.actionLots}L away to ${selectedAwayCandidate.strike.toLocaleString('en-IN')} ${selectedAwayCandidate.optType} (₹${formatCurrency(selectedAwayCandidate.ltp)})`
+                                    : 'No away strike available'
+                                }
+                              >
+                                <span>Away</span>
+                                <span>↗</span>
+                              </button>
+                            </div>
+                          </div>
+                        </td>
 
-                      {/* 9. Target */}
-                      <td className="py-2 px-2 bg-emerald-50/20 border-r border-emerald-100 whitespace-nowrap">
-                        {pos.target && !pAction.editingTarget ? (
-                          <div className="flex items-center justify-center gap-1">
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded shadow-xs">
+                        {/* 9. Target (joined [Tgt | Set] input group) */}
+                        <td className="py-2 px-2 text-center whitespace-nowrap">
+                          {pos.target && !pAction.editingTarget ? (
+                            <span className="inline-flex items-center h-7 gap-1.5 px-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-300 rounded-md tabular-nums">
                               <span
                                 onClick={() => updatePosActionState(pos.symbol, { editingTarget: true, targetVal: String(pos.target) })}
-                                className="cursor-pointer hover:underline flex items-center gap-1"
-                                title="Click to edit target price"
+                                className="cursor-pointer hover:underline inline-flex items-center gap-1"
+                                title={`Click to edit Target (${pos.target_lots || pAction.actionLots}L)`}
                               >
-                                <Target className="w-3 h-3 text-emerald-600" />
                                 <span>₹{formatCurrency(pos.target)}</span>
-                                <span className="text-[10px] text-emerald-600 font-semibold">({pos.target_lots || pAction.actionLots}L)</span>
-                                <Edit2 className="w-2.5 h-2.5 text-slate-400 hover:text-slate-700" />
+                                {pos.target_lots && pos.target_lots < absLots && (
+                                  <span className="text-[10px] font-medium opacity-80">({pos.target_lots}L)</span>
+                                )}
                               </span>
                               <button
                                 type="button"
@@ -1924,78 +1985,66 @@ export default function PositionDrawer({
                                   e.stopPropagation();
                                   clearTarget(pos);
                                 }}
-                                className="text-slate-400 hover:text-rose-600 ml-0.5 cursor-pointer"
+                                className="text-emerald-600/70 hover:text-rose-600 cursor-pointer"
                                 title="Delete Target"
                               >
-                                <X className="w-2.5 h-2.5" />
+                                <X className="w-3 h-3" />
                               </button>
                             </span>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1 justify-center">
-                            <input
-                              type="number"
-                              step="0.05"
-                              placeholder="Price"
-                              value={pAction.targetVal}
-                              onChange={(e) => updatePosActionState(pos.symbol, { targetVal: e.target.value })}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  saveTarget(pos, pAction);
-                                } else if (e.key === 'Escape') {
-                                  updatePosActionState(pos.symbol, { editingTarget: false, targetVal: pos.target ? String(pos.target) : '' });
-                                }
-                              }}
-                              className="w-14 px-1 py-0.5 text-[11px] font-bold text-center bg-white border border-emerald-400 rounded focus:outline-none focus:ring-1 focus:ring-emerald-500 shadow-xs"
-                            />
-                            <button
-                              type="button"
-                              disabled={readOnly}
-                              title={readOnly ? viewOnlyTitle : `Set Target Price for ${pAction.actionLots} Lots`}
-                              onClick={() => saveTarget(pos, pAction)}
-                              className="px-2 py-1 text-[10px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-                            >
-                              <Target className="w-2.5 h-2.5" />
-                              <span>Target ({pAction.actionLots}L)</span>
-                            </button>
-                            {pos.target && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => clearTarget(pos)}
-                                  className="p-1 bg-rose-100 text-rose-600 rounded hover:bg-rose-200 cursor-pointer"
-                                  title="Delete Target"
-                                >
-                                  <Trash2 className="w-2.5 h-2.5" />
-                                </button>
+                          ) : (
+                            <div className="inline-flex items-center h-7 rounded-md border border-slate-300 bg-white overflow-hidden focus-within:border-emerald-500">
+                              <input
+                                type="number"
+                                step="0.05"
+                                placeholder="Tgt"
+                                disabled={readOnly}
+                                value={pAction.targetVal}
+                                onChange={(e) => updatePosActionState(pos.symbol, { targetVal: e.target.value })}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    saveTarget(pos, pAction);
+                                  } else if (e.key === 'Escape') {
+                                    updatePosActionState(pos.symbol, { editingTarget: false, targetVal: pos.target ? String(pos.target) : '' });
+                                  }
+                                }}
+                                className="w-12 h-full px-1.5 text-[11px] font-semibold text-center text-slate-900 bg-transparent placeholder:text-slate-400 focus:outline-none tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={readOnly}
+                                title={readOnly ? viewOnlyTitle : `Set Target Price for ${pAction.actionLots} Lots`}
+                                onClick={() => saveTarget(pos, pAction)}
+                                className="h-full px-2 border-l border-slate-200 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                Set
+                              </button>
+                              {pos.target && (
                                 <button
                                   type="button"
                                   onClick={() => updatePosActionState(pos.symbol, { editingTarget: false, targetVal: String(pos.target) })}
-                                  className="p-1 bg-slate-200 text-slate-600 rounded hover:bg-slate-300 cursor-pointer"
+                                  className="h-full px-1.5 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
                                   title="Cancel"
                                 >
-                                  <X className="w-2.5 h-2.5" />
+                                  <X className="w-3 h-3" />
                                 </button>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </td>
+                              )}
+                            </div>
+                          )}
+                        </td>
 
-                      {/* 10. SL */}
-                      <td className="py-2 px-2 bg-rose-50/20 border-r border-rose-100 whitespace-nowrap">
-                        {pos.sl && !pAction.editingSL ? (
-                          <div className="flex items-center justify-center gap-1">
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-rose-800 bg-rose-50 border border-rose-300 rounded shadow-xs">
+                        {/* 10. SL (joined [SL | Set] input group) */}
+                        <td className="py-2 px-2 text-center whitespace-nowrap">
+                          {pos.sl && !pAction.editingSL ? (
+                            <span className="inline-flex items-center h-7 gap-1.5 px-2 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-300 rounded-md tabular-nums">
                               <span
                                 onClick={() => updatePosActionState(pos.symbol, { editingSL: true, slVal: String(pos.sl) })}
-                                className="cursor-pointer hover:underline flex items-center gap-1"
-                                title="Click to edit SL price"
+                                className="cursor-pointer hover:underline inline-flex items-center gap-1"
+                                title={`Click to edit Stop Loss (${pos.sl_lots || pAction.actionLots}L)`}
                               >
-                                <ShieldAlert className="w-3 h-3 text-rose-600" />
                                 <span>₹{formatCurrency(pos.sl)}</span>
-                                <span className="text-[10px] text-rose-600 font-semibold">({pos.sl_lots || pAction.actionLots}L)</span>
-                                <Edit2 className="w-2.5 h-2.5 text-slate-400 hover:text-slate-700" />
+                                {pos.sl_lots && pos.sl_lots < absLots && (
+                                  <span className="text-[10px] font-medium opacity-80">({pos.sl_lots}L)</span>
+                                )}
                               </span>
                               <button
                                 type="button"
@@ -2003,85 +2052,74 @@ export default function PositionDrawer({
                                   e.stopPropagation();
                                   clearSL(pos);
                                 }}
-                                className="text-slate-400 hover:text-rose-600 ml-0.5 cursor-pointer"
+                                className="text-rose-600/70 hover:text-rose-800 cursor-pointer"
                                 title="Delete Stop Loss"
                               >
-                                <X className="w-2.5 h-2.5" />
+                                <X className="w-3 h-3" />
                               </button>
                             </span>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1 justify-center">
-                            <input
-                              type="number"
-                              step="0.05"
-                              placeholder="Price"
-                              value={pAction.slVal}
-                              onChange={(e) => updatePosActionState(pos.symbol, { slVal: e.target.value })}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  saveSL(pos, pAction);
-                                } else if (e.key === 'Escape') {
-                                  updatePosActionState(pos.symbol, { editingSL: false, slVal: pos.sl ? String(pos.sl) : '' });
-                                }
-                              }}
-                              className="w-14 px-1 py-0.5 text-[11px] font-bold text-center bg-white border border-rose-400 rounded focus:outline-none focus:ring-1 focus:ring-rose-500 shadow-xs"
-                            />
-                            <button
-                              type="button"
-                              disabled={readOnly}
-                              title={readOnly ? viewOnlyTitle : `Set Stop Loss Price for ${pAction.actionLots} Lots`}
-                              onClick={() => saveSL(pos, pAction)}
-                              className="px-2 py-1 text-[10px] font-bold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all flex items-center gap-1 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-                            >
-                              <ShieldAlert className="w-2.5 h-2.5" />
-                              <span>SL ({pAction.actionLots}L)</span>
-                            </button>
-                            {pos.sl && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => clearSL(pos)}
-                                  className="p-1 bg-rose-100 text-rose-600 rounded hover:bg-rose-200 cursor-pointer"
-                                  title="Delete Stop Loss"
-                                >
-                                  <Trash2 className="w-2.5 h-2.5" />
-                                </button>
+                          ) : (
+                            <div className="inline-flex items-center h-7 rounded-md border border-slate-300 bg-white overflow-hidden focus-within:border-rose-500">
+                              <input
+                                type="number"
+                                step="0.05"
+                                placeholder="SL"
+                                disabled={readOnly}
+                                value={pAction.slVal}
+                                onChange={(e) => updatePosActionState(pos.symbol, { slVal: e.target.value })}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    saveSL(pos, pAction);
+                                  } else if (e.key === 'Escape') {
+                                    updatePosActionState(pos.symbol, { editingSL: false, slVal: pos.sl ? String(pos.sl) : '' });
+                                  }
+                                }}
+                                className="w-12 h-full px-1.5 text-[11px] font-semibold text-center text-slate-900 bg-transparent placeholder:text-slate-400 focus:outline-none tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={readOnly}
+                                title={readOnly ? viewOnlyTitle : `Set Stop Loss Price for ${pAction.actionLots} Lots`}
+                                onClick={() => saveSL(pos, pAction)}
+                                className="h-full px-2 border-l border-slate-200 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                Set
+                              </button>
+                              {pos.sl && (
                                 <button
                                   type="button"
                                   onClick={() => updatePosActionState(pos.symbol, { editingSL: false, slVal: String(pos.sl) })}
-                                  className="p-1 bg-slate-200 text-slate-600 rounded hover:bg-slate-300 cursor-pointer"
+                                  className="h-full px-1.5 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
                                   title="Cancel"
                                 >
-                                  <X className="w-2.5 h-2.5" />
+                                  <X className="w-3 h-3" />
                                 </button>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </td>
+                              )}
+                            </div>
+                          )}
+                        </td>
 
-                      {/* 11. Exit */}
-                      <td className="py-2 px-2.5 bg-red-50/20 whitespace-nowrap">
-                        <button
-                          type="button"
-                          disabled={readOnly}
-                          onClick={() => {
-                            if (readOnly) {
-                              if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
-                              return;
-                            }
-                            if (onExitPosition) {
-                              onExitPosition(pos, pAction.actionLots);
-                            }
-                          }}
-                          className="px-3 py-1 text-[11px] font-extrabold text-white bg-rose-600 hover:bg-rose-700 rounded shadow-xs cursor-pointer active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                          title={readOnly ? viewOnlyTitle : `Square off ${pAction.actionLots} lot(s) with MPO`}
-                        >
-                          Exit ({pAction.actionLots}L)
-                        </button>
-                      </td>
-                    </tr>
+                        {/* 11. Exit (separated by divider, distinct outlined button) */}
+                        <td className="py-2 px-2.5 text-center border-l border-slate-200 whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={readOnly}
+                            onClick={() => {
+                              if (readOnly) {
+                                if (showToast) showToast('View Only', 'XTS is offline. Saved snapshot is read-only.', 'warning');
+                                return;
+                              }
+                              if (onExitPosition) {
+                                onExitPosition(pos, pAction.actionLots);
+                              }
+                            }}
+                            className="h-7 px-2.5 text-xs font-semibold text-rose-600 bg-white hover:bg-rose-600 hover:text-white border border-rose-300 rounded-md cursor-pointer active:scale-95 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={readOnly ? viewOnlyTitle : `Square off ${pAction.actionLots} lot(s) with MPO`}
+                          >
+                            Exit
+                          </button>
+                        </td>
+                      </tr>
                   </React.Fragment>
                   );
                 })}
@@ -2125,37 +2163,32 @@ export default function PositionDrawer({
                       const isPartial = bp.status === 'PARTIAL';
                       return (
                         <tr key={bp.id || `booked_${bp.symbol}`} className="bg-slate-50/70 hover:bg-slate-100/80 transition-colors text-slate-700">
-                          <td colSpan="2" className="py-2 px-3 text-left font-bold tabular-nums whitespace-nowrap">
-                            <div className="flex flex-col gap-0.5">
-                              <div className="flex items-center gap-1.5 flex-nowrap">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-black tracking-wider ${
-                                    bOpt === 'CE' ? 'bg-blue-500/85 text-white' : 'bg-rose-500/85 text-white'
-                                  }`}
-                                >
-                                  {bOpt}
-                                </span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
-                                    isPartial
-                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                      : 'bg-slate-200 text-slate-700 border border-slate-300'
-                                  }`}
-                                >
-                                  {isPartial ? 'PARTIAL' : 'BOOKED'}
-                                </span>
-                                <span className="font-extrabold text-slate-800 text-xs">
-                                  {bStrike ? bStrike.toLocaleString('en-IN') : ''} {bOpt}
-                                </span>
-                                {bp.strategy_tag && bp.strategy_tag !== 'MANUAL' && (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold bg-slate-200 text-slate-700">
-                                    {bp.strategy_tag}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="text-[10px] text-slate-400 font-medium pl-0.5 font-mono">
-                                {bp.symbol}
+                          <td colSpan="2" className="py-2 px-3 text-left font-bold tabular-nums whitespace-nowrap" title={bp.symbol}>
+                            <div className="flex items-center gap-1.5 flex-nowrap">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-black tracking-wider ${
+                                  bOpt === 'CE' ? 'bg-blue-500/85 text-white' : 'bg-rose-500/85 text-white'
+                                }`}
+                              >
+                                {bOpt}
                               </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                                  isPartial
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                    : 'bg-slate-200 text-slate-700 border border-slate-300'
+                                }`}
+                              >
+                                {isPartial ? 'PARTIAL' : 'BOOKED'}
+                              </span>
+                              <span className="font-extrabold text-slate-800 text-xs">
+                                {bStrike ? bStrike.toLocaleString('en-IN') : ''} {bOpt}
+                              </span>
+                              {bp.strategy_tag && bp.strategy_tag !== 'MANUAL' && (
+                                <span className="px-1.5 py-0.2 rounded text-[9px] font-extrabold bg-slate-200 text-slate-700">
+                                  {bp.strategy_tag}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="py-2 px-2 tabular-nums font-bold text-slate-700">
@@ -2669,9 +2702,9 @@ export default function PositionDrawer({
       )}
 
       {/* Paper Margin Update Modal */}
-      {showPaperMarginModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-sm w-full p-5 space-y-4">
+      {showPaperMarginModal && createPortal(
+        <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-sm w-full max-h-[90vh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
                 <span className="p-2 rounded-xl bg-amber-100 text-amber-800">
@@ -2762,13 +2795,14 @@ export default function PositionDrawer({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Target MTM Configuration Modal */}
-      {showTargetModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl shadow-2xl border border-emerald-200 w-full max-w-sm p-5 space-y-4">
+      {showTargetModal && createPortal(
+        <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl shadow-2xl border border-emerald-200 w-full max-w-sm max-h-[90vh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-emerald-100">
               <div className="flex items-center gap-2">
                 <div className="p-2 bg-emerald-100 text-emerald-700 rounded-xl">
@@ -2918,13 +2952,14 @@ export default function PositionDrawer({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Stop Loss (SL) MTM Configuration Modal */}
-      {showSlModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl shadow-2xl border border-rose-200 w-full max-w-sm p-5 space-y-4">
+      {showSlModal && createPortal(
+        <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl shadow-2xl border border-rose-200 w-full max-w-sm max-h-[90vh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-rose-100">
               <div className="flex items-center gap-2">
                 <div className="p-2 bg-rose-100 text-rose-700 rounded-xl">
@@ -3108,11 +3143,12 @@ export default function PositionDrawer({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ATM Price Auto-Book Configuration Modal */}
-      {showAtmModal && (() => {
+      {showAtmModal && createPortal((() => {
         const selectedOv = atmInstrument === 'SENSEX' ? sensexOverview : niftyOverview;
         const liveAtmStrike = selectedOv?.lowest_atm_strike || selectedOv?.atm_strike || null;
         const liveAtmPriceRaw = Number(selectedOv?.lowest_atm_straddle_ltp ?? selectedOv?.atm_straddle_ltp ?? 0);
@@ -3149,8 +3185,8 @@ export default function PositionDrawer({
         const nudgeSteps = atmDirection === 'ABOVE' ? [5, 10, 20, 50] : [-5, -10, -20, -50];
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-            <div className="bg-white rounded-2xl shadow-2xl border border-indigo-200 w-full max-w-sm p-5 space-y-4">
+          <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+            <div className="bg-white rounded-2xl shadow-2xl border border-indigo-200 w-full max-w-sm max-h-[90vh] overflow-y-auto p-5 space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-indigo-100">
                 <div className="flex items-center gap-2">
                   <div className="p-2 bg-indigo-100 text-indigo-700 rounded-xl">
@@ -3430,7 +3466,7 @@ export default function PositionDrawer({
             </div>
           </div>
         );
-      })()}
+      })(), document.body)}
     </div>
   );
 }

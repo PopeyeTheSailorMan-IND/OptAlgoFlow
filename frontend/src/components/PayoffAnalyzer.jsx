@@ -136,6 +136,38 @@ function computeNiceTicks(minVal, maxVal, targetCount = 5) {
   return ticks;
 }
 
+function bsStraddlePrice(s, k, t, r, sigma) {
+  return (
+    bsOption(s, k, t, r, sigma, 'CE').price +
+    bsOption(s, k, t, r, sigma, 'PE').price
+  );
+}
+
+function solveStraddleIv(targetPrice, s, k, t, r = 0.07) {
+  const minIv = 0.01;
+  const maxIv = 3.0;
+  const floorPrice = bsStraddlePrice(s, k, t, r, minIv);
+  if (targetPrice <= floorPrice) {
+    return { iv: minIv, clamped: 'low', boundary: floorPrice };
+  }
+  const capPrice = bsStraddlePrice(s, k, t, r, maxIv);
+  if (targetPrice >= capPrice) {
+    return { iv: maxIv, clamped: 'high', boundary: capPrice };
+  }
+  let lo = minIv;
+  let hi = maxIv;
+  for (let iter = 0; iter < 30; iter++) {
+    const mid = (lo + hi) / 2;
+    const p = bsStraddlePrice(s, k, t, r, mid);
+    if (Math.abs(p - targetPrice) < 0.05) {
+      return { iv: mid, clamped: null, boundary: null };
+    }
+    if (p < targetPrice) lo = mid;
+    else hi = mid;
+  }
+  return { iv: (lo + hi) / 2, clamped: null, boundary: null };
+}
+
 export default function PayoffAnalyzer({
   positions = [],
   realizedPnl = 0,
@@ -180,6 +212,8 @@ export default function PayoffAnalyzer({
       if (instrumentCounts[other] > 0) {
         setSelectedInstrument(other);
         setTargetSpot(null);
+        setTargetStraddle(null);
+        setStraddleDraft(null);
       }
     }
   }, [positions.length, instrumentCounts, selectedInstrument]);
@@ -189,6 +223,8 @@ export default function PayoffAnalyzer({
   const [targetDate, setTargetDate] = useState(() => toIsoDate(new Date()));
   const [targetTime, setTargetTime] = useState(() => getCurrentMarketTime());
   const [ivAdjustment, setIvAdjustment] = useState(0);
+  const [targetStraddle, setTargetStraddle] = useState(null);
+  const [straddleDraft, setStraddleDraft] = useState(null);
 
   // Close on Escape key
   useEffect(() => {
@@ -254,6 +290,22 @@ export default function PayoffAnalyzer({
     const step = selectedInstrument === 'SENSEX' ? 100 : 50;
     return { spotPrice: spot, stepSize: step };
   }, [selectedInstrument, niftyOverview, sensexOverview]);
+
+  // Live Spot-ATM Straddle reference
+  const { atmStrike, liveAtmStraddle, isLiveStraddle } = useMemo(() => {
+    const overview = selectedInstrument === 'SENSEX' ? sensexOverview : niftyOverview;
+    const strike =
+      Number(overview?.spot_atm_strike) ||
+      Number(overview?.atm_strike) ||
+      Math.round(spotPrice / stepSize) * stepSize;
+    const rawLtp =
+      Number(overview?.atm_straddle_ltp) ||
+      (Number(overview?.atm_ce_ltp) || 0) + (Number(overview?.atm_pe_ltp) || 0);
+    if (rawLtp > 0) {
+      return { atmStrike: strike, liveAtmStraddle: Math.round(rawLtp * 100) / 100, isLiveStraddle: true };
+    }
+    return { atmStrike: strike, liveAtmStraddle: null, isLiveStraddle: false };
+  }, [selectedInstrument, niftyOverview, sensexOverview, spotPrice, stepSize]);
 
   // Sync default tableStep when switching instruments
   useEffect(() => {
@@ -368,7 +420,62 @@ export default function PayoffAnalyzer({
     return totalPnl + realizedOffset;
   };
 
-  // Target Date & Time (T+t) Payoff at spot S with IV Shift
+  // Live ATM Straddle IV calibration & two-way sync with IV Shift
+  const { effectiveLiveStraddle, atmBaseIv } = useMemo(() => {
+    const r = 0.07;
+    if (liveAtmStraddle !== null && liveAtmStraddle > 0) {
+      const solved = solveStraddleIv(liveAtmStraddle, spotPrice, atmStrike, nowTimeToExpiryYears, r);
+      return { effectiveLiveStraddle: liveAtmStraddle, atmBaseIv: solved.iv };
+    }
+    const optLegs = parsedLegs.filter((l) => l.optType !== 'FUT' && l.iv > 0.02);
+    const fallbackIv = optLegs.length > 0
+      ? optLegs.reduce((acc, l) => acc + l.iv, 0) / optLegs.length
+      : 0.14;
+    const estPrice = bsStraddlePrice(spotPrice, atmStrike, nowTimeToExpiryYears, r, fallbackIv);
+    return {
+      effectiveLiveStraddle: Math.round(estPrice * 100) / 100,
+      atmBaseIv: fallbackIv
+    };
+  }, [liveAtmStraddle, spotPrice, atmStrike, nowTimeToExpiryYears, parsedLegs]);
+
+  const isAtExpiryTarget = timeToExpiryYears <= 0.00008;
+  const {
+    effectiveIvAdjustment,
+    displayedTargetStraddle,
+    straddleClampInfo
+  } = useMemo(() => {
+    const r = 0.07;
+    if (targetStraddle !== null && !isAtExpiryTarget) {
+      const solved = solveStraddleIv(targetStraddle, activeTargetSpot, atmStrike, timeToExpiryYears, r);
+      const deltaIvPct = Math.round((solved.iv - atmBaseIv) * 1000) / 10;
+      const actualPrice = solved.clamped ? solved.boundary : targetStraddle;
+      return {
+        effectiveIvAdjustment: deltaIvPct,
+        displayedTargetStraddle: Math.round(actualPrice * 100) / 100,
+        straddleClampInfo: solved.clamped ? solved : null
+      };
+    }
+    const impliedSigma = Math.max(0.01, atmBaseIv + ivAdjustment / 100.0);
+    const impliedPrice = bsStraddlePrice(activeTargetSpot, atmStrike, timeToExpiryYears, r, impliedSigma);
+    return {
+      effectiveIvAdjustment: ivAdjustment,
+      displayedTargetStraddle: Math.round(impliedPrice * 100) / 100,
+      straddleClampInfo: null
+    };
+  }, [targetStraddle, isAtExpiryTarget, activeTargetSpot, atmStrike, timeToExpiryYears, atmBaseIv, ivAdjustment]);
+
+  const straddleDiffPts = displayedTargetStraddle - effectiveLiveStraddle;
+  const straddleDiffPct = effectiveLiveStraddle > 0 ? (straddleDiffPts / effectiveLiveStraddle) * 100 : 0;
+  const isStraddleAdjusted = targetStraddle !== null && Math.abs(straddleDiffPts) >= 0.05;
+
+  const applyStraddleStep = (delta) => {
+    const base = targetStraddle !== null ? targetStraddle : displayedTargetStraddle;
+    const next = Math.max(1, Math.round((base + delta) * 10) / 10);
+    setTargetStraddle(next);
+    setStraddleDraft(null);
+  };
+
+  // Target Date & Time (T+t) Payoff at spot S with parallel IV Shift
   const calculateTargetPnl = (spot) => {
     if (timeToExpiryYears <= 0.00008) {
       return calculateExpiryPnl(spot);
@@ -380,7 +487,7 @@ export default function PayoffAnalyzer({
         const estPrice = Math.max(0, leg.ltp + (spot - spotPrice));
         totalTargetPnl += (estPrice - leg.avgPrice) * leg.signedQty;
       } else {
-        const legSigma = Math.max(0.01, leg.iv + ivAdjustment / 100.0);
+        const legSigma = Math.max(0.01, leg.iv + effectiveIvAdjustment / 100.0);
         const targetBs = bsOption(spot, leg.strike, timeToExpiryYears, r, legSigma, leg.optType).price;
         const deltaBs = targetBs - leg.baseBs;
         const estPrice = Math.max(0, leg.ltp + deltaBs);
@@ -395,6 +502,8 @@ export default function PayoffAnalyzer({
     setTargetDate(toIsoDate(new Date()));
     setTargetTime(getCurrentMarketTime());
     setIvAdjustment(0);
+    setTargetStraddle(null);
+    setStraddleDraft(null);
   };
 
   const projectedPnl = calculateTargetPnl(activeTargetSpot);
@@ -418,7 +527,8 @@ export default function PayoffAnalyzer({
         netDelta: 0,
         netTheta: 0,
         netGamma: 0,
-        netVega: 0
+        netVega: 0,
+        deltaNeutralSpot: null
       };
     }
 
@@ -547,6 +657,64 @@ export default function PayoffAnalyzer({
       }
     }
 
+    // Live Delta-Neutral Spot (S* where netDelta(S*) = 0 using live TTE & calibrated IV)
+    let deltaNeutralSpot = null;
+    if (nowTimeToExpiryYears > 0.00005 && parsedLegs.some((l) => l.optType !== 'FUT')) {
+      const calcLiveNetDeltaAtSpot = (s) => {
+        let total = 0;
+        for (const leg of parsedLegs) {
+          if (leg.optType === 'FUT') {
+            total += leg.signedQty;
+          } else {
+            total += bsOption(s, leg.strike, nowTimeToExpiryYears, r, leg.iv, leg.optType).delta * leg.signedQty;
+          }
+        }
+        return total;
+      };
+
+      const dnMinS = Math.max(100, spotPrice * 0.85);
+      const dnMaxS = spotPrice * 1.15;
+      const dnSteps = 300;
+      const dnStep = (dnMaxS - dnMinS) / dnSteps;
+      const dnCandidates = [];
+
+      let prevDnS = dnMinS;
+      let prevDnD = calcLiveNetDeltaAtSpot(prevDnS);
+      for (let i = 1; i <= dnSteps; i++) {
+        const s = dnMinS + i * dnStep;
+        const d = calcLiveNetDeltaAtSpot(s);
+        if (((prevDnD < 0 && d >= 0) || (prevDnD > 0 && d <= 0)) && Math.abs(d - prevDnD) > 1e-6) {
+          let lo = prevDnS;
+          let hi = s;
+          let loD = prevDnD;
+          for (let iter = 0; iter < 20; iter++) {
+            const mid = (lo + hi) / 2;
+            const midD = calcLiveNetDeltaAtSpot(mid);
+            if (Math.abs(midD) < 1e-6) {
+              lo = hi = mid;
+              break;
+            }
+            if ((loD < 0 && midD < 0) || (loD > 0 && midD > 0)) {
+              lo = mid;
+              loD = midD;
+            } else {
+              hi = mid;
+            }
+          }
+          dnCandidates.push((lo + hi) / 2);
+        }
+        prevDnS = s;
+        prevDnD = d;
+      }
+
+      if (dnCandidates.length > 0) {
+        const closest = dnCandidates.reduce((best, val) =>
+          Math.abs(val - spotPrice) < Math.abs(best - spotPrice) ? val : best
+        );
+        deltaNeutralSpot = Math.round(closest * 100) / 100;
+      }
+    }
+
     return {
       lowerBreakeven,
       upperBreakeven,
@@ -562,7 +730,8 @@ export default function PayoffAnalyzer({
       netDelta: Math.round(netDelta * 10) / 10,
       netTheta: Math.round(netTheta),
       netGamma: Math.round(netGamma * 1000) / 1000,
-      netVega: Math.round(netVega)
+      netVega: Math.round(netVega),
+      deltaNeutralSpot
     };
   }, [parsedLegs, spotPrice, rangePct, realizedOffset, nowTimeToExpiryYears]);
 
@@ -609,7 +778,7 @@ export default function PayoffAnalyzer({
       expiryPoints,
       targetPoints
     };
-  }, [spotPrice, rangePct, parsedLegs, realizedOffset, timeToExpiryYears, ivAdjustment]);
+  }, [spotPrice, rangePct, parsedLegs, realizedOffset, timeToExpiryYears, effectiveIvAdjustment]);
 
   // SVG Geometry (Pass 1: horizontal scaling & anti-collision top pill rows determine padT)
   const { width, height } = svgSize;
@@ -706,6 +875,24 @@ export default function PayoffAnalyzer({
       });
     }
 
+    if (inRange(analytics.deltaNeutralSpot)) {
+      const label = `Δ=0 ₹${fmtBe(analytics.deltaNeutralSpot)}${fmtBePct(analytics.deltaNeutralSpot)}`;
+      list.push({
+        key: 'dn',
+        x: scaleX(analytics.deltaNeutralSpot),
+        label,
+        pillW: Math.max(142, Math.ceil(label.length * 8.6) + 24),
+        stroke: '#d97706',
+        fill: '#fffbeb',
+        textFill: '#b45309',
+        border: '#f59e0b',
+        dash: '5 3',
+        dotColor: '#f59e0b',
+        priority: 1,
+        kind: 'deltaNeutral'
+      });
+    }
+
     list.sort((a, b) => a.x - b.x);
 
     const rowEnds = [-Infinity, -Infinity, -Infinity];
@@ -726,7 +913,7 @@ export default function PayoffAnalyzer({
       const pillY = 6 + chosenRow * rowStep;
       return { ...m, pillCx, pillY, row: chosenRow };
     });
-  }, [chartData.minS, chartData.maxS, spotPrice, activeTargetSpot, analytics.lowerBreakeven, analytics.upperBreakeven, width]);
+  }, [chartData.minS, chartData.maxS, spotPrice, activeTargetSpot, analytics.lowerBreakeven, analytics.upperBreakeven, analytics.deltaNeutralSpot, width]);
 
   const maxMarkerRow = topMarkerLayouts.reduce((mx, m) => Math.max(mx, m.row), 0);
   const padT = topMarkerLayouts.length > 0 ? 6 + (maxMarkerRow + 1) * rowStep + 6 : 24;
@@ -746,7 +933,9 @@ export default function PayoffAnalyzer({
           ? scaleY(calculateExpiryPnl(spotPrice))
           : m.kind === 'target'
             ? scaleY(projectedPnl)
-            : zeroY
+            : m.kind === 'deltaNeutral'
+              ? -1
+              : zeroY
     }));
   }, [topMarkerLayouts, spotPrice, projectedPnl, zeroY, chartData.chartMinY, chartData.chartMaxY, padT, plotH]);
 
@@ -869,7 +1058,7 @@ export default function PayoffAnalyzer({
         status: isProfit ? 'PROFIT' : isLoss ? 'LOSS' : 'BREAKEVEN'
       };
     });
-  }, [spotPrice, rangePct, tableStep, analytics, parsedLegs, timeToExpiryYears, ivAdjustment, realizedOffset]);
+  }, [spotPrice, rangePct, tableStep, analytics, parsedLegs, timeToExpiryYears, effectiveIvAdjustment, realizedOffset]);
 
   const todayIso = toIsoDate(new Date());
   const expiryIso = toIsoDate(expiryDate);
@@ -910,6 +1099,8 @@ export default function PayoffAnalyzer({
                 onClick={() => {
                   setSelectedInstrument(inst);
                   setTargetSpot(null);
+                  setTargetStraddle(null);
+                  setStraddleDraft(null);
                 }}
                 className={`px-2 py-0.5 text-[11px] font-bold rounded-md cursor-pointer transition-all flex items-center gap-1 ${
                   selectedInstrument === inst
@@ -1275,6 +1466,22 @@ export default function PayoffAnalyzer({
                         const pct = ((analytics.upperBreakeven - spotPrice) / spotPrice) * 100;
                         return ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
                       })()}
+                    </span>
+                  )}
+                  {parsedLegs.length > 0 && (
+                    <span
+                      className={`px-2.5 py-1 rounded-md border font-extrabold ${
+                        analytics.deltaNeutralSpot !== null
+                          ? 'bg-amber-50 text-amber-800 border-amber-300'
+                          : 'bg-slate-100 text-slate-500 border-slate-200'
+                      }`}
+                      title="Live spot price where net portfolio Black-Scholes delta equals 0"
+                    >
+                      {analytics.deltaNeutralSpot !== null && spotPrice > 0 ? (() => {
+                        const diff = analytics.deltaNeutralSpot - spotPrice;
+                        const pct = (diff / spotPrice) * 100;
+                        return `Δ=0: ₹${formatCurrency(analytics.deltaNeutralSpot, 0)} (${diff >= 0 ? '+' : '-'}${Math.abs(diff).toFixed(1)} pts | ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+                      })() : 'Δ=0: None'}
                     </span>
                   )}
                   <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-50 border border-slate-200">
@@ -1722,13 +1929,13 @@ export default function PayoffAnalyzer({
                       IV Shift (Vol)
                     </span>
                     <span className={`text-[10px] font-black px-1.5 py-0.5 rounded tabular-nums ${
-                      ivAdjustment > 0
+                      effectiveIvAdjustment > 0
                         ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                        : ivAdjustment < 0
+                        : effectiveIvAdjustment < 0
                           ? 'bg-amber-50 text-amber-700 border border-amber-200'
                           : 'bg-white text-slate-600 border border-slate-200'
                     }`}>
-                      {ivAdjustment >= 0 ? '+' : ''}{ivAdjustment.toFixed(1)}%
+                      {effectiveIvAdjustment >= 0 ? '+' : ''}{effectiveIvAdjustment.toFixed(1)}%
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1738,8 +1945,12 @@ export default function PayoffAnalyzer({
                       min={-10}
                       max={10}
                       step={0.5}
-                      value={ivAdjustment}
-                      onChange={(e) => setIvAdjustment(Number(e.target.value))}
+                      value={Math.max(-10, Math.min(10, effectiveIvAdjustment))}
+                      onChange={(e) => {
+                        setTargetStraddle(null);
+                        setStraddleDraft(null);
+                        setIvAdjustment(Number(e.target.value));
+                      }}
                       className="w-full accent-purple-600 h-1.5 bg-slate-200 rounded-lg cursor-pointer"
                     />
                     <span className="text-[9px] text-slate-400">+10%</span>
@@ -1747,19 +1958,131 @@ export default function PayoffAnalyzer({
                   <div className="flex items-center justify-between text-[9.5px]">
                     <button
                       type="button"
-                      onClick={() => setIvAdjustment(0)}
+                      onClick={() => {
+                        setTargetStraddle(null);
+                        setStraddleDraft(null);
+                        setIvAdjustment(0);
+                      }}
                       className="text-indigo-600 hover:underline font-semibold cursor-pointer"
                     >
                       Reset IV
                     </button>
                     <span className="text-slate-500">
-                      {ivAdjustment > 0 ? 'IV Expansion' : ivAdjustment < 0 ? 'IV Crush' : 'Neutral'}
+                      {targetStraddle !== null
+                        ? (Math.abs(effectiveIvAdjustment) > 10 ? 'From Straddle (capped bar)' : 'Synced from Straddle')
+                        : (effectiveIvAdjustment > 0 ? 'IV Expansion' : effectiveIvAdjustment < 0 ? 'IV Crush' : 'Neutral')}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 5. Target ATM Straddle (What-If) */}
+                <div className="flex flex-col gap-1.5 p-2.5 bg-slate-50/80 rounded-xl border border-slate-200/80">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider truncate">
+                      ATM Straddle ({atmStrike})
+                    </span>
+                    <span className={`text-[9.5px] font-black px-1.5 py-0.5 rounded tabular-nums whitespace-nowrap ${
+                      straddleDiffPts < -0.5
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : straddleDiffPts > 0.5
+                          ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                          : 'bg-white text-slate-600 border border-slate-200'
+                    }`}>
+                      {straddleDiffPts >= 0 ? '+' : ''}{straddleDiffPts.toFixed(1)} pts • {straddleDiffPct >= 0 ? '+' : ''}{straddleDiffPct.toFixed(1)}%
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[10px] text-slate-500 tabular-nums">
+                    <span>
+                      {isLiveStraddle ? 'Live' : 'Est.'}: <strong className="text-slate-800">₹{effectiveLiveStraddle.toFixed(1)}</strong>
+                    </span>
+                    <span className="font-semibold text-indigo-700">
+                      ≈ {effectiveIvAdjustment >= 0 ? '+' : ''}{effectiveIvAdjustment.toFixed(1)}% IV
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => applyStraddleStep(-5)}
+                      disabled={isAtExpiryTarget}
+                      className="w-7 h-7 flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer shrink-0"
+                      title="Decrease target straddle by ₹5"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <div className="relative flex-1">
+                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">₹</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        disabled={isAtExpiryTarget}
+                        value={straddleDraft !== null ? straddleDraft : displayedTargetStraddle.toFixed(1)}
+                        onFocus={(e) => setStraddleDraft(e.target.value)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setStraddleDraft(raw);
+                          const val = parseFloat(raw);
+                          if (Number.isFinite(val) && val > 0) {
+                            setTargetStraddle(val);
+                          }
+                        }}
+                        onBlur={() => setStraddleDraft(null)}
+                        className="w-full py-1 pl-5 pr-2 font-black text-xs text-slate-800 bg-white border border-slate-200 rounded-lg text-center tabular-nums focus:outline-hidden focus:ring-1 focus:ring-indigo-500 disabled:opacity-50"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => applyStraddleStep(5)}
+                      disabled={isAtExpiryTarget}
+                      className="w-7 h-7 flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer shrink-0"
+                      title="Increase target straddle by ₹5"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {[-20, -10, 10, 20].map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        disabled={isAtExpiryTarget}
+                        onClick={() => applyStraddleStep(delta)}
+                        className="flex-1 py-0.5 text-[9.5px] font-bold rounded border bg-white text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-300 border-slate-200 disabled:opacity-40 cursor-pointer transition-colors tabular-nums"
+                      >
+                        {delta > 0 ? `+${delta}` : delta}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-between text-[9.5px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTargetStraddle(null);
+                        setStraddleDraft(null);
+                        setIvAdjustment(0);
+                      }}
+                      className="text-indigo-600 hover:underline font-semibold cursor-pointer"
+                    >
+                      Reset Straddle
+                    </button>
+                    <span className={straddleClampInfo ? 'text-amber-700 font-semibold' : 'text-slate-500'}>
+                      {isAtExpiryTarget
+                        ? 'At expiry (IV N/A)'
+                        : straddleClampInfo?.clamped === 'low'
+                          ? `Min floor: ₹${straddleClampInfo.boundary.toFixed(1)}`
+                          : straddleClampInfo?.clamped === 'high'
+                            ? `Max cap: ₹${straddleClampInfo.boundary.toFixed(1)}`
+                            : 'Parallel IV shift'}
                     </span>
                   </div>
                 </div>
               </div>
 
-              {/* 5. Projected Payoff Summary Card */}
+              {/* 6. Projected Payoff Summary Card */}
               <div className="p-3 bg-indigo-50/90 border border-indigo-200 rounded-xl">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700 mb-0.5">
                   Projected Payoff
@@ -1782,6 +2105,14 @@ export default function PayoffAnalyzer({
                       {projectedPnl - currentLiveMtm >= 0 ? '+' : '-'}₹{formatCurrency(projectedPnl - currentLiveMtm)}
                     </strong>
                   </div>
+                  {isStraddleAdjusted && (
+                    <div className="flex justify-between text-indigo-800">
+                      <span>Straddle Impact:</span>
+                      <strong className={straddleDiffPts < 0 ? 'text-amber-700' : 'text-purple-700'}>
+                        ₹{effectiveLiveStraddle.toFixed(1)} → ₹{displayedTargetStraddle.toFixed(1)} ({straddleDiffPts >= 0 ? '+' : ''}{straddleDiffPts.toFixed(1)})
+                      </strong>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span>At Final Expiry:</span>
                     <strong className={calculateExpiryPnl(activeTargetSpot) >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
