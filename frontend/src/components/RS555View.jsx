@@ -56,6 +56,7 @@ export default function RS555View({
   const triggers = data.triggers || {};
   const pnl = data.pnl || {};
   const activeStraddles = data.active_straddles || [];
+  const activeHedges = data.active_hedges || [];
   const pending = data.pending_action || null;
   const rollHistory = data.roll_history || [];
   const closedStraddles = data.closed_straddles || [];
@@ -66,7 +67,11 @@ export default function RS555View({
   const isActive = Boolean(data.is_active);
   const isPaper = cfg.is_paper !== false;
   const autoMode = cfg.auto_mode || 'SEMI_AUTO';
-  const hasPositions = activeStraddles.length > 0;
+  const hasPositions = activeStraddles.length > 0 || activeHedges.length > 0;
+  const hardSlEnabled = cfg.kill_switch_enabled !== false;
+  const hardSlAmount = cfg.kill_switch_sl_mtm ? Math.abs(Number(cfg.kill_switch_sl_mtm)) : 0;
+  const autoHedgeEnabled = cfg.auto_hedge_enabled !== false;
+  const hedgeDistPts = cfg.hedge_distance_pts ?? 1500;
   const state = data.state || 'IDLE';
   const emaRel = mkt.ema_relation || 'FLAT';
 
@@ -86,7 +91,10 @@ export default function RS555View({
     max_rolls_per_day: cfg.max_rolls_per_day ?? 0,
     cooldown_seconds: cfg.cooldown_seconds ?? 0,
     roll_sequence: cfg.roll_sequence ?? 'ADD_FIRST',
+    kill_switch_enabled: cfg.kill_switch_enabled !== false,
     kill_switch_sl_mtm: cfg.kill_switch_sl_mtm ? Math.abs(cfg.kill_switch_sl_mtm) : '',
+    auto_hedge_enabled: cfg.auto_hedge_enabled !== false,
+    hedge_distance_pts: cfg.hedge_distance_pts ?? 1500,
     expense_rate_pct: cfg.expense_rate_pct ?? 0.13935,
   });
 
@@ -106,7 +114,10 @@ export default function RS555View({
         max_rolls_per_day: cfg.max_rolls_per_day ?? 0,
         cooldown_seconds: cfg.cooldown_seconds ?? 0,
         roll_sequence: cfg.roll_sequence ?? 'ADD_FIRST',
+        kill_switch_enabled: cfg.kill_switch_enabled !== false,
         kill_switch_sl_mtm: cfg.kill_switch_sl_mtm ? Math.abs(cfg.kill_switch_sl_mtm) : '',
+        auto_hedge_enabled: cfg.auto_hedge_enabled !== false,
+        hedge_distance_pts: cfg.hedge_distance_pts ?? 1500,
         expense_rate_pct: cfg.expense_rate_pct ?? 0.13935,
       });
     }
@@ -121,7 +132,10 @@ export default function RS555View({
     cfg.max_rolls_per_day,
     cfg.cooldown_seconds,
     cfg.roll_sequence,
+    cfg.kill_switch_enabled,
     cfg.kill_switch_sl_mtm,
+    cfg.auto_hedge_enabled,
+    cfg.hedge_distance_pts,
     cfg.expense_rate_pct,
   ]);
 
@@ -172,7 +186,10 @@ export default function RS555View({
       max_rolls_per_day: Number(form.max_rolls_per_day) || 0,
       cooldown_seconds: Number(form.cooldown_seconds) || 0,
       roll_sequence: form.roll_sequence,
+      kill_switch_enabled: Boolean(form.kill_switch_enabled),
       kill_switch_sl_mtm: form.kill_switch_sl_mtm === '' ? null : Number(form.kill_switch_sl_mtm),
+      auto_hedge_enabled: Boolean(form.auto_hedge_enabled),
+      hedge_distance_pts: Number(form.hedge_distance_pts) || 1500,
       expense_rate_pct: Number(form.expense_rate_pct) || 0,
     };
     const res = await callApi('/api/rs555/config', 'POST', payload);
@@ -331,6 +348,25 @@ export default function RS555View({
                 +
               </button>
             </div>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => callApi('/api/rs555/config', 'POST', { kill_switch_enabled: !hardSlEnabled })}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-black transition-all disabled:opacity-50 ${
+                hardSlEnabled && hardSlAmount > 0
+                  ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                  : 'border-slate-300 bg-slate-100 text-slate-500 hover:bg-slate-200'
+              }`}
+              title={hardSlEnabled
+                ? (hardSlAmount > 0 ? `Hard SL is ON (-₹${hardSlAmount.toLocaleString('en-IN')}). Click to turn OFF.` : 'Hard SL is ON (set ₹ amount in Settings). Click to turn OFF.')
+                : 'Hard SL is OFF. Click to turn ON.'}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              {hardSlEnabled
+                ? (hardSlAmount > 0 ? `Hard SL: ON (-₹${Math.round(hardSlAmount / 1000)}k)` : 'Hard SL: ON (No ₹)')
+                : 'Hard SL: OFF'}
+            </button>
 
             <button
               type="button"
@@ -559,11 +595,36 @@ export default function RS555View({
                 <option value="BOOK_ITM_FIRST">Close ITM → Sell New → Close OTM</option>
               </select>
             </label>
-            <label className="space-y-1">
-              <span className="font-bold text-slate-500">Kill-Switch SL (₹)</span>
-              <input type="number" min="0" placeholder="Optional" value={form.kill_switch_sl_mtm} onChange={(e) => setForm({ ...form, kill_switch_sl_mtm: e.target.value })}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500">Hard SL / Kill-Switch (₹)</span>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, kill_switch_enabled: !form.kill_switch_enabled })}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-black border ${
+                    form.kill_switch_enabled
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-slate-100 text-slate-500 border-slate-300'
+                  }`}
+                >
+                  {form.kill_switch_enabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+              <input type="number" min="0" placeholder="e.g. 60000" value={form.kill_switch_sl_mtm} onChange={(e) => setForm({ ...form, kill_switch_sl_mtm: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold" />
-            </label>
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500">EOD Hedge Dist (pts)</span>
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-black border ${
+                  form.auto_hedge_enabled ? 'bg-teal-600 text-white border-teal-600' : 'bg-slate-100 text-slate-500 border-slate-300'
+                }`}>
+                  {form.auto_hedge_enabled ? 'AUTO ON' : 'OFF'}
+                </span>
+              </div>
+              <input type="number" min="100" step="100" value={form.hedge_distance_pts} onChange={(e) => setForm({ ...form, hedge_distance_pts: e.target.value })}
+                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold" />
+            </div>
             <label className="space-y-1">
               <span className="font-bold text-slate-500">Expense Rate (%)</span>
               <input type="number" step="0.001" min="0" value={form.expense_rate_pct} onChange={(e) => setForm({ ...form, expense_rate_pct: e.target.value })}
@@ -693,9 +754,14 @@ export default function RS555View({
           <div className="flex items-center gap-2">
             <Shield className="w-4 h-4 text-teal-600" />
             <h3 className="text-sm font-black text-slate-900">Active Straddle Ladder</h3>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-teal-50 text-teal-700 border border-teal-200">
-              {activeStraddles.length} Strikes · {data.open_lots || 0} Lots
-            </span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-teal-50 text-teal-700 border border-teal-200">
+                  {activeStraddles.length} Strikes · {data.open_lots || 0} Lots
+                </span>
+                {autoHedgeEnabled && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    Hedges: ±{hedgeDistPts}pt ({data.hedge_lots || 0}L open · EOD)
+                  </span>
+                )}
           </div>
           {hasPositions && (
             <div className="flex items-center gap-2">
@@ -790,6 +856,28 @@ export default function RS555View({
             </tbody>
           </table>
         </div>
+
+        {/* Auto-Bought Far OTM Margin Hedges (Hold Till EOD) */}
+        {activeHedges.length > 0 && (
+          <div className="border-t border-indigo-100 bg-indigo-50/40 px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 font-black text-indigo-900">
+                <Shield className="w-3.5 h-3.5 text-indigo-600" />
+                <span>EOD Margin Hedges (±{hedgeDistPts} pts · Hold Till {cfg.eod_exit_time || '15:15:00'})</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                {activeHedges.map((h) => (
+                  <span key={h.opt_type} className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 font-bold text-slate-700">
+                    <span className="text-indigo-700 font-black">{h.strike} {h.opt_type}</span>
+                    <span className="text-slate-400">({h.lots}L BUY)</span>
+                    <span>{fmtNum(h.entry_price)} → <b>{fmtNum(h.ltp)}</b></span>
+                    <span className={`font-black ${pnlColor(h.pnl)}`}>{fmtMoney(h.pnl)}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* History & Diagnostics Tabs */}
@@ -1001,7 +1089,7 @@ export default function RS555View({
             </div>
             <div className="space-y-2 text-xs text-slate-700 leading-relaxed">
               <p><b>1. Schedule:</b> Mon/Tue/Fri → <b>NIFTY</b> (50-pt step) | Wed/Thu → <b>SENSEX</b> (100-pt step).</p>
-              <p><b>2. Opening Entry (09:15:20):</b> Sell 3 straddles (5 lots each = 15 lots): <code>ATM - step</code>, <code>ATM</code>, <code>ATM + step</code>. Save <code>anchor = ATM</code>.</p>
+              <p><b>2. Opening Entry (09:15:20):</b> Auto-buys <b>±{hedgeDistPts}-pt far OTM CE &amp; PE hedges</b> (<code>4× lots</code> each, no prompt, held untouched till EOD for margin relief), then sells 3 straddles: <code>ATM - step</code>, <code>ATM</code>, <code>ATM + step</code>.</p>
               <p><b>3. Bias Add (09:20:00):</b> Compare latest 1m close vs <b>1-min 50 EMA</b>. If above → sell <code>ATM + 2×step</code> (Bullish). If below → sell <code>ATM - 2×step</code> (Bearish). Total = <b>4 straddles</b>. Anchor updates to the <b>True Center Midpoint</b> (mean of active strikes).</p>
               <p><b>4. Rolling Rule (Option 3 — 1-min Candle Close, ∞ Unlimited Rolls default):</b><br />
                 • Always uses <code>anchor = mean(active strikes)</code> (symmetric midpoint).<br />

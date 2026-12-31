@@ -102,7 +102,10 @@ class RS555Engine:
         self.max_rolls_per_day: int = 0  # 0 = Unlimited (∞)
         self.cooldown_seconds: int = 0
         self.roll_sequence: str = "ADD_FIRST"  # "ADD_FIRST" | "BOOK_ITM_FIRST"
-        self.kill_switch_sl_mtm: Optional[float] = None  # e.g. -50000
+        self.kill_switch_enabled: bool = True  # Separate ON/OFF toggle; keeps SL amount saved
+        self.kill_switch_sl_mtm: Optional[float] = None  # e.g. -60000
+        self.auto_hedge_enabled: bool = True   # Always buy far OTM hedges for margin relief, hold till EOD
+        self.hedge_distance_pts: int = 1500    # Points away from opening ATM on both CE and PE sides
         self.expense_rate_pct: float = 0.13935
 
         # Session State
@@ -123,6 +126,8 @@ class RS555Engine:
 
         # Active straddles: Dict[str(strike), straddle_dict]
         self.active_straddles: Dict[str, Dict[str, Any]] = {}
+        # Active far-OTM margin hedges: Dict["CE"|"PE", hedge_dict] — bought at open, held till EOD
+        self.active_hedges: Dict[str, Dict[str, Any]] = {}
         # Pending Semi-Auto action dict or None
         self.pending_action: Optional[Dict[str, Any]] = None
 
@@ -217,8 +222,8 @@ class RS555Engine:
     def _maybe_rollover_day(self):
         today = self._today_str()
         if self.session_date != today:
-            # Only auto-archive & reset if no open legs remain
-            if not self.active_straddles:
+            # Only auto-archive & reset if no open legs or hedges remain
+            if not self.active_straddles and not self.active_hedges:
                 self._archive_current_session()
                 self._reset_day_fields(today)
                 self._save_state()
@@ -258,6 +263,7 @@ class RS555Engine:
         self.last_evaluated_candle_ts = 0
         self.last_skipped_candle_ts = 0
         self.active_straddles = {}
+        self.active_hedges = {}
         self.pending_action = None
         self.realized_pnl = 0.0
         self.total_expenses = 0.0
@@ -295,12 +301,16 @@ class RS555Engine:
                 self.roll_sequence = "ADD_FIRST"
             ks = cfg.get("kill_switch_sl_mtm", None)
             self.kill_switch_sl_mtm = float(ks) if (ks is not None and ks != "") else None
+            self.kill_switch_enabled = bool(cfg.get("kill_switch_enabled", self.kill_switch_enabled))
+            self.auto_hedge_enabled = bool(cfg.get("auto_hedge_enabled", self.auto_hedge_enabled))
+            self.hedge_distance_pts = max(100, int(cfg.get("hedge_distance_pts", self.hedge_distance_pts)))
             self.expense_rate_pct = max(0.0, float(cfg.get("expense_rate_pct", self.expense_rate_pct)))
 
             self.session_history = data.get("session_history", [])
             saved_date = data.get("session_date", "")
             saved_straddles = data.get("active_straddles", {})
-            if saved_date == self._today_str() or saved_straddles:
+            saved_hedges = data.get("active_hedges", {})
+            if saved_date == self._today_str() or saved_straddles or saved_hedges:
                 self.session_date = saved_date or self._today_str()
                 self.is_active = bool(data.get("is_active", False))
                 self.state = str(data.get("state", "IDLE"))
@@ -315,6 +325,7 @@ class RS555Engine:
                 self.last_evaluated_candle_ts = int(data.get("last_evaluated_candle_ts", 0))
                 self.last_skipped_candle_ts = int(data.get("last_skipped_candle_ts", 0))
                 self.active_straddles = saved_straddles if isinstance(saved_straddles, dict) else {}
+                self.active_hedges = saved_hedges if isinstance(saved_hedges, dict) else {}
                 self.pending_action = data.get("pending_action")
                 self.realized_pnl = float(data.get("realized_pnl", 0.0))
                 self.total_expenses = float(data.get("total_expenses", 0.0))
@@ -344,6 +355,7 @@ class RS555Engine:
                 "last_evaluated_candle_ts": self.last_evaluated_candle_ts,
                 "last_skipped_candle_ts": self.last_skipped_candle_ts,
                 "active_straddles": self.active_straddles,
+                "active_hedges": self.active_hedges,
                 "pending_action": self.pending_action,
                 "realized_pnl": round(self.realized_pnl, 2),
                 "total_expenses": round(self.total_expenses, 2),
@@ -368,7 +380,10 @@ class RS555Engine:
                     "max_rolls_per_day": self.max_rolls_per_day,
                     "cooldown_seconds": self.cooldown_seconds,
                     "roll_sequence": self.roll_sequence,
+                    "kill_switch_enabled": self.kill_switch_enabled,
                     "kill_switch_sl_mtm": self.kill_switch_sl_mtm,
+                    "auto_hedge_enabled": self.auto_hedge_enabled,
+                    "hedge_distance_pts": self.hedge_distance_pts,
                     "expense_rate_pct": self.expense_rate_pct,
                 },
                 "updated_at": self._now_ist().isoformat(),
@@ -681,10 +696,23 @@ class RS555Engine:
         ok = bool(res.get("success"))
         fill_price = float(ltp or 0.0)
         slices = res.get("slices") or []
-        if isinstance(slices, list) and slices:
-            fp = slices[0].get("avg_price") or slices[0].get("fill_price") or slices[0].get("mpo_price")
-            if fp and float(fp) > 0:
-                fill_price = float(fp)
+        if ok and isinstance(slices, list) and slices:
+            # Resolve actual broker average traded price (XTS OrderAverageTradedPrice) — never use ±15% mpo_price
+            try:
+                fill_info = await execution_engine.resolve_order_fills(
+                    slices=slices,
+                    fallback_ltp=float(ltp or 0.0),
+                    is_paper=self.is_paper,
+                    wait_seconds=2.0,
+                )
+                afp = fill_info.get("avg_fill_price")
+                if afp and float(afp) > 0:
+                    fill_price = float(afp)
+            except Exception as e:
+                print(f"[RS555] Fill price lookup failed for {symbol}, using LTP: {e}")
+                fp = slices[0].get("avg_price") or slices[0].get("filled_price") or slices[0].get("fill_price")
+                if fp and float(fp) > 0:
+                    fill_price = float(fp)
         elif res.get("price") and float(res.get("price")) > 0:
             fill_price = float(res.get("price"))
         msg = str(res.get("message") or ("OK" if ok else "Order failed"))
@@ -834,10 +862,113 @@ class RS555Engine:
             },
         )
 
+    async def _buy_opening_hedges(
+        self,
+        inst: str,
+        atm: int,
+        step: int,
+        spot: float,
+        ema_50: float,
+    ) -> Tuple[bool, str]:
+        """
+        Automatically buys ±hedge_distance_pts (default 1500 pts) far OTM CE & PE hedges
+        for margin relief BEFORE selling the opening straddle basket.
+        Quantity = 4 * lots_per_straddle (covers all 4 active straddles after 09:20:00).
+        Held untouched through all rolls and closed ONLY at EOD / Hard SL / Exit All.
+        """
+        if not self.auto_hedge_enabled:
+            return True, "Auto-hedge disabled."
+        if len(self.active_hedges) >= 2:
+            return True, "Hedges already active."
+
+        hedge_lots = self.lots_per_straddle * 4
+        lot_size = self._get_lot_size(inst)
+        qty = hedge_lots * lot_size
+        ce_strike = self._round_to_step(atm + self.hedge_distance_pts, step)
+        pe_strike = self._round_to_step(atm - self.hedge_distance_pts, step)
+        results = []
+
+        for opt_type, strike in (("CE", ce_strike), ("PE", pe_strike)):
+            if opt_type in self.active_hedges:
+                continue
+            ce_sym, pe_sym, ce_ltp, pe_ltp = self._lookup_strike_quotes(inst, strike)
+            sym = ce_sym if opt_type == "CE" else pe_sym
+            ltp = ce_ltp if opt_type == "CE" else pe_ltp
+            if not sym or ltp <= 0:
+                return False, f"Missing quote/LTP for {inst} {strike} {opt_type} hedge (LTP={ltp})."
+            tag = "RS555_HEDGE_BUY"
+            ok, fill, msg = await self._place_leg(inst, strike, opt_type, sym, "BUY", hedge_lots, ltp, tag)
+            if not ok:
+                return False, f"Hedge BUY failed for {strike} {opt_type}: {msg}"
+            self.active_hedges[opt_type] = {
+                "instrument": inst,
+                "strike": int(strike),
+                "opt_type": opt_type,
+                "lots": int(hedge_lots),
+                "qty": int(qty),
+                "lot_size": int(lot_size),
+                "symbol": sym,
+                "entry_price": fill,
+                "entry_time": self._time_hms(),
+                "entry_spot": round(spot, 2),
+                "distance_pts": int(self.hedge_distance_pts),
+                "reason": "EOD_MARGIN_HEDGE",
+            }
+            self._record_trade_leg(inst, "HEDGE_BUY", strike, opt_type, sym, "BUY", hedge_lots, qty, fill, 0.0, spot, ema_50, tag)
+            results.append(f"{strike}{opt_type} @ {fill}")
+
+        summary = f"Bought ±{self.hedge_distance_pts}pt EOD hedges ({hedge_lots}L each): " + ", ".join(results)
+        self._notify("Auto Hedges Bought", summary, "RS555_HEDGE", {
+            "Index": inst,
+            "Hedges": ", ".join(results),
+            "Lots": f"{hedge_lots}L each (Hold till EOD)",
+            "Spot": round(spot, 2),
+            "Mode": "PAPER" if self.is_paper else "LIVE",
+        })
+        self._save_state()
+        return True, summary
+
+    async def _close_hedges(self, action_type: str, spot: float, ema_50: float) -> Tuple[bool, float, str]:
+        """Closes all active EOD margin hedges (SELL) — called only during square_off_all."""
+        if not self.active_hedges:
+            return True, 0.0, "No active hedges."
+        total_pnl = 0.0
+        errors = []
+        closed_cnt = 0
+        for opt_type in list(self.active_hedges.keys()):
+            h = self.active_hedges[opt_type]
+            inst = h["instrument"]
+            strike = int(h["strike"])
+            lots = int(h["lots"])
+            qty = int(h["qty"])
+            sym = h["symbol"]
+            entry_p = float(h["entry_price"])
+            ltp = self._get_live_option_ltp(sym, inst, strike, opt_type, entry_p)
+            tag = f"RS555_{action_type}_HEDGE_EXIT"
+            ok, fill, msg = await self._place_leg(inst, strike, opt_type, sym, "SELL", lots, ltp, tag)
+            if not ok:
+                errors.append(f"{strike}{opt_type}: {msg}")
+                continue
+            pnl_val = round((fill - entry_p) * qty, 2)
+            self.realized_pnl = round(self.realized_pnl + pnl_val, 2)
+            total_pnl = round(total_pnl + pnl_val, 2)
+            self._record_trade_leg(inst, "HEDGE_EXIT", strike, opt_type, sym, "SELL", lots, qty, fill, pnl_val, spot, ema_50, tag)
+            self.active_hedges.pop(opt_type, None)
+            closed_cnt += 1
+        return len(errors) == 0, total_pnl, f"Closed {closed_cnt} hedges (P&L ₹{total_pnl:,.0f})" + (f" | Errors: {'; '.join(errors)}" if errors else "")
+
     async def _execute_open_basket(self, inst: str, step: int, spot: float, ema_50: float, atm_override: Optional[int] = None) -> Dict[str, Any]:
         atm = int(atm_override) if atm_override else self._round_to_step(spot, step)
         strikes = [atm - step, atm, atm + step]
         lots = self.lots_per_straddle
+
+        # Always buy ±hedge_distance_pts far hedges FIRST (no prompt) for immediate margin relief
+        if self.auto_hedge_enabled and len(self.active_hedges) < 2:
+            h_ok, h_msg = await self._buy_opening_hedges(inst, atm, step, spot, ema_50)
+            if not h_ok:
+                self._notify("Hedge Buy Failed (Safe Abort)", f"{h_msg}. Short straddles NOT sold.", "RS555_ERROR")
+                return {"success": False, "message": f"Auto-hedge failed: {h_msg}. Aborted naked straddle entry.", "results": []}
+
         results = []
         ok_all = True
         for stk in strikes:
@@ -1008,6 +1139,16 @@ class RS555Engine:
                 total_booked = round(total_booked + pnl_val, 2)
                 if not ok:
                     errors.append(msg)
+
+            # Close EOD hedges AFTER short straddles are squared off (preserves margin during exit)
+            hedge_booked = 0.0
+            hedge_msg = ""
+            if self.active_hedges:
+                h_ok, hedge_booked, hedge_msg = await self._close_hedges(reason, spot, ema_50)
+                total_booked = round(total_booked + hedge_booked, 2)
+                if not h_ok:
+                    errors.append(hedge_msg)
+
             self.pending_action = None
             if mark_eod:
                 self.eod_done = True
@@ -1016,7 +1157,7 @@ class RS555Engine:
             else:
                 self.is_active = False
                 self.state = "IDLE"
-            summary = f"RS555 Squared Off ({reason}): Closed {len(keys)} straddles | Exit P&L ₹{total_booked:,.0f}"
+            summary = f"RS555 Squared Off ({reason}): Closed {len(keys)} straddles" + (f" + {hedge_msg}" if hedge_msg else "") + f" | Exit P&L ₹{total_booked:,.0f}"
             self._notify("Squared Off All", summary, "RS555_EXIT", {
                 "Reason": reason,
                 "Straddles Closed": str(len(keys)),
@@ -1067,13 +1208,13 @@ class RS555Engine:
 
         now_hms = self._time_hms()
 
-        # 1. Mandatory EOD Exit (always runs automatically for safety)
-        if not self.eod_done and self.active_straddles and now_hms >= self.eod_exit_time:
+        # 1. Mandatory EOD Exit (always runs automatically for safety, covers straddles & hedges)
+        if not self.eod_done and (self.active_straddles or self.active_hedges) and now_hms >= self.eod_exit_time:
             await self.square_off_all(reason="EOD_1515", mark_eod=True)
             return
 
-        # 2. Optional Kill-Switch MTM Stop-Loss (always runs automatically when configured)
-        if self.kill_switch_sl_mtm is not None and self.active_straddles:
+        # 2. Hard SL / Kill-Switch MTM Stop-Loss (runs automatically when ON)
+        if self.kill_switch_enabled and self.kill_switch_sl_mtm is not None and (self.active_straddles or self.active_hedges):
             pnl = self._compute_pnl()
             if pnl["net_after_expenses"] <= float(self.kill_switch_sl_mtm):
                 await self.square_off_all(reason="KILL_SWITCH_SL", mark_eod=True)
@@ -1110,7 +1251,10 @@ class RS555Engine:
                         "spot": round(spot, 2),
                         "ema_50": round(ema_50, 2),
                         "time": now_hms,
-                        "summary": f"Sell opening basket {strikes} ({self.lots_per_straddle}L each = {3 * self.lots_per_straddle}L)",
+                        "summary": (
+                            (f"Auto-buy ±{self.hedge_distance_pts}pt hedges ({self.lots_per_straddle * 4}L CE+PE) → " if self.auto_hedge_enabled else "")
+                            + f"Sell opening basket {strikes} ({self.lots_per_straddle}L each = {3 * self.lots_per_straddle}L)"
+                        ),
                     })
             return
 
@@ -1287,9 +1431,15 @@ class RS555Engine:
             self.cooldown_seconds = max(0, int(payload["cooldown_seconds"]))
         if "roll_sequence" in payload and payload["roll_sequence"] in ("ADD_FIRST", "BOOK_ITM_FIRST"):
             self.roll_sequence = payload["roll_sequence"]
+        if "kill_switch_enabled" in payload:
+            self.kill_switch_enabled = bool(payload["kill_switch_enabled"])
         if "kill_switch_sl_mtm" in payload:
             val = payload["kill_switch_sl_mtm"]
             self.kill_switch_sl_mtm = None if (val is None or val == "" or float(val) == 0) else -abs(float(val))
+        if "auto_hedge_enabled" in payload:
+            self.auto_hedge_enabled = bool(payload["auto_hedge_enabled"])
+        if "hedge_distance_pts" in payload:
+            self.hedge_distance_pts = max(100, int(payload["hedge_distance_pts"]))
         if "expense_rate_pct" in payload:
             self.expense_rate_pct = max(0.0, float(payload["expense_rate_pct"]))
         self._save_state()
@@ -1353,8 +1503,8 @@ class RS555Engine:
             return await self._execute_roll(inst, step, direction, spot, ema_50, reason="MANUAL_ROLL")
 
     def reset_day(self) -> Dict[str, Any]:
-        if self.active_straddles:
-            return {"success": False, "message": "Square off open straddles before resetting the day."}
+        if self.active_straddles or self.active_hedges:
+            return {"success": False, "message": "Square off open straddles and hedges before resetting the day."}
         self._archive_current_session()
         self._reset_day_fields(self._today_str())
         self._save_state()
@@ -1372,6 +1522,9 @@ class RS555Engine:
             ce_ltp = self._get_live_option_ltp(s["ce_symbol"], inst, stk, "CE", s["ce_entry"])
             pe_ltp = self._get_live_option_ltp(s["pe_symbol"], inst, stk, "PE", s["pe_entry"])
             unrealized += (float(s["ce_entry"]) - ce_ltp) * qty + (float(s["pe_entry"]) - pe_ltp) * qty
+        for h in self.active_hedges.values():
+            ltp = self._get_live_option_ltp(h["symbol"], h["instrument"], int(h["strike"]), h["opt_type"], h["entry_price"])
+            unrealized += (ltp - float(h["entry_price"])) * int(h["qty"])
         unrealized = round(unrealized, 2)
         gross_day = round(self.realized_pnl + unrealized, 2)
         net_after_exp = round(gross_day - self.total_expenses, 2)
@@ -1435,6 +1588,17 @@ class RS555Engine:
         next_down_add = (sorted_strikes[0] - step) if sorted_strikes else 0
         next_down_book = sorted_strikes[-1] if sorted_strikes else 0
 
+        hedge_rows = []
+        total_hedge_lots = 0
+        for opt_type in ("CE", "PE"):
+            h = self.active_hedges.get(opt_type)
+            if not h:
+                continue
+            ltp = self._get_live_option_ltp(h["symbol"], h["instrument"], int(h["strike"]), opt_type, h["entry_price"])
+            pnl_val = round((ltp - float(h["entry_price"])) * int(h["qty"]), 2)
+            total_hedge_lots += int(h["lots"])
+            hedge_rows.append({**h, "ltp": ltp, "pnl": pnl_val})
+
         spot_age = round(time.time() - self.last_spot_ts_by_inst.get(inst, 0.0), 1) if self.last_spot_ts_by_inst.get(inst, 0.0) > 0 else None
 
         return {
@@ -1450,6 +1614,7 @@ class RS555Engine:
             "anchor_spot": active_anchor,
             "rolls_today": self.rolls_today,
             "open_lots": total_open_lots,
+            "hedge_lots": total_hedge_lots,
             "last_status_message": self.last_status_message,
             "schedule": sched,
             "config": {
@@ -1466,7 +1631,10 @@ class RS555Engine:
                 "max_rolls_per_day": self.max_rolls_per_day,
                 "cooldown_seconds": self.cooldown_seconds,
                 "roll_sequence": self.roll_sequence,
+                "kill_switch_enabled": self.kill_switch_enabled,
                 "kill_switch_sl_mtm": self.kill_switch_sl_mtm,
+                "auto_hedge_enabled": self.auto_hedge_enabled,
+                "hedge_distance_pts": self.hedge_distance_pts,
                 "expense_rate_pct": self.expense_rate_pct,
             },
             "market": {
@@ -1492,6 +1660,7 @@ class RS555Engine:
             },
             "pending_action": self.pending_action,
             "active_straddles": rows,
+            "active_hedges": hedge_rows,
             "pnl": self._compute_pnl(),
             "roll_history": list(reversed(self.roll_history[-50:])),
             "closed_straddles": list(reversed(self.closed_straddles[-50:])),
