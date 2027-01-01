@@ -65,6 +65,7 @@ class OptionChainEngine:
         self._pending_symbol_candidates: Dict[str, Tuple[str, List[str]]] = {}
         self._invalid_fyers_symbols: set = set()
         self._last_ws_tick_at: Dict[str, float] = {}
+        self._last_day_low_leg_tick_at: Dict[str, float] = {}
         self._last_ws_spot_at: Dict[str, float] = {}
         self._atp_seed_attempted_at: Dict[str, float] = {}
         self._atp_date: str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1007,6 +1008,56 @@ class OptionChainEngine:
         )
         return synthetic_future, int(best_row.strike), best_row
 
+    def _get_fresh_lowest_straddle_for_day_low(
+        self,
+        instrument: str,
+        chain_rows: Dict[int, StrikeRow],
+        spot: float,
+        today_open_ts: float,
+        now_ts: float,
+        max_leg_skew_sec: float = 10.0,
+        max_leg_age_sec: float = 30.0,
+    ) -> Optional[StrikeRow]:
+        """
+        Returns the lowest-straddle strike among candidates in spot_atm +- 10 steps
+        where BOTH CE and PE have received authentic post-open WS ticks today,
+        within max_leg_skew_sec of each other and max_leg_age_sec of now_ts.
+        Prevents stale previous-close or half-updated legs from poisoning Day Low.
+        """
+        if not chain_rows:
+            return None
+        step = self.strike_steps.get(instrument.upper(), 50)
+        spot_atm = int(round(spot / step) * step) if spot > 0 else 0
+        band_min = spot_atm - (10 * step)
+        band_max = spot_atm + (10 * step)
+
+        fresh_candidates = []
+        for s, r in chain_rows.items():
+            if not (band_min <= s <= band_max):
+                continue
+            if (r.ce_ltp or 0) <= 0 or (r.pe_ltp or 0) <= 0:
+                continue
+            ce_ts = self._last_day_low_leg_tick_at.get(r.ce_symbol, 0.0)
+            pe_ts = self._last_day_low_leg_tick_at.get(r.pe_symbol, 0.0)
+            if ce_ts < today_open_ts or pe_ts < today_open_ts:
+                continue
+            if abs(ce_ts - pe_ts) > max_leg_skew_sec:
+                continue
+            if (now_ts - min(ce_ts, pe_ts)) > max_leg_age_sec:
+                continue
+            fresh_candidates.append(r)
+
+        if not fresh_candidates:
+            return None
+
+        return min(
+            fresh_candidates,
+            key=lambda r: (
+                round(float(r.ce_ltp) + float(r.pe_ltp), 2),
+                abs(r.strike - spot),
+            )
+        )
+
     def resolve_atm_from_chain(
         self,
         instrument: str,
@@ -1368,43 +1419,48 @@ class OptionChainEngine:
                 lowest_atm_3m_ref_time = ""
                 lowest_atm_3m_win = 0
 
-            # Track intraday Lowest-ATM Straddle Day Low strictly from Start-of-Day (09:15) to EOD (15:30 IST)
+            # Track intraday Lowest-ATM Straddle Day Low strictly from 09:15:05 to 15:45:00 IST.
+            # Requires BOTH CE and PE legs on the strike to have fresh post-09:15:00 WS ticks
+            # so stale previous-close / half-updated legs can never poison the Day Low.
             # Persists immediately to dedicated backend/data/straddle_day_lows.json so restarts never lose the true Day Low.
             now_dt = datetime.now(IST)
+            now_ts_dl = now_dt.timestamp()
             today_str = now_dt.strftime("%Y-%m-%d")
             now_hms = now_dt.strftime("%H:%M:%S")
             today_open_ts = now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
             in_regular_session = is_regular_trading_session()
-            has_fresh_today_tick = self._last_live_option_tick_at.get(inst, 0.0) >= today_open_ts
+            in_day_low_window = (now_dt.weekday() < 5) and (dt_time(9, 15, 5) <= now_dt.time() <= dt_time(15, 45))
             day_low_updated = False
 
             cur_day_low = self._straddle_day_lows.get(inst)
-            if cur_day_low and in_regular_session and cur_day_low.get("date") != today_str:
+            if cur_day_low and (in_regular_session or in_day_low_window) and cur_day_low.get("date") != today_str:
                 cur_day_low = None
                 self._straddle_day_lows.pop(inst, None)
                 self._day_lows_dirty = True
                 self._checkpoints_dirty = True
 
-            if (
-                in_regular_session
-                and has_fresh_today_tick
-                and lowest_atm_straddle_ltp is not None
-                and lowest_atm_straddle_ltp > 0
-                and (lowest_atm_ce_ltp or 0) > 0
-                and (lowest_atm_pe_ltp or 0) > 0
-            ):
-                prev_low_val = float(cur_day_low["low"]) if cur_day_low else None
-                if prev_low_val is None or lowest_atm_straddle_ltp < (prev_low_val - 0.005):
-                    cur_day_low = {
-                        "low": round(float(lowest_atm_straddle_ltp), 2),
-                        "strike": int(lowest_atm_strike or atm),
-                        "time": now_hms,
-                        "date": today_str,
-                    }
-                    self._straddle_day_lows[inst] = cur_day_low
-                    self._day_lows_dirty = True
-                    self._checkpoints_dirty = True
-                    day_low_updated = True
+            if in_day_low_window:
+                dl_row = self._get_fresh_lowest_straddle_for_day_low(
+                    inst,
+                    chain_rows=chain_rows,
+                    spot=spot,
+                    today_open_ts=today_open_ts,
+                    now_ts=now_ts_dl,
+                )
+                if dl_row is not None:
+                    dl_candidate_ltp = round(float(dl_row.ce_ltp) + float(dl_row.pe_ltp), 2)
+                    prev_low_val = float(cur_day_low["low"]) if cur_day_low else None
+                    if dl_candidate_ltp > 0 and (prev_low_val is None or dl_candidate_ltp < (prev_low_val - 0.005)):
+                        cur_day_low = {
+                            "low": dl_candidate_ltp,
+                            "strike": int(dl_row.strike),
+                            "time": now_hms,
+                            "date": today_str,
+                        }
+                        self._straddle_day_lows[inst] = cur_day_low
+                        self._day_lows_dirty = True
+                        self._checkpoints_dirty = True
+                        day_low_updated = True
 
             if cur_day_low:
                 day_low_val = round(float(cur_day_low["low"]), 2)
@@ -1530,6 +1586,12 @@ class OptionChainEngine:
                 vol_val = int(tick["vol_traded_today"]) if tick.get("vol_traded_today") is not None else None
                 oi_val = int(tick["oi"]) if tick.get("oi") is not None else None
                 atp_val = self._extract_atp_from_dict(tick)
+                prev_leg_ltp = row.ce_ltp if is_ce else row.pe_ltp
+                if ltp > 0 and (
+                    (vol_val is not None and vol_val > 0)
+                    or (vol_val is None and ltp != prev_leg_ltp)
+                ):
+                    self._last_day_low_leg_tick_at[symbol] = now
 
                 if is_ce:
                     row.ce_ltp = ltp

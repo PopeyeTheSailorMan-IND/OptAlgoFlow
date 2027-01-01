@@ -17,8 +17,9 @@ import PayoffAnalyzer from './components/PayoffAnalyzer';
 import DiagnosticsModal from './components/DiagnosticsModal';
 import RetroMascot from './components/RetroMascot';
 import FyersDisconnectBanner from './components/FyersDisconnectBanner';
+import ThursdayNiftyBanner from './components/ThursdayNiftyBanner';
 import { Shield, CheckCircle2, AlertTriangle, Layers, Bell, Target, Zap, TrendingDown, Activity, ArrowRight, Sparkles } from 'lucide-react';
-import { calculatePortfolioGreeks, playAlertChime } from './utils/greeksHelper';
+import { calculatePortfolioGreeks, playAlertChime, playRetroTargetJingle } from './utils/greeksHelper';
 
 const API_BASE = typeof window !== 'undefined' && window.location.port !== '3000' ? '' : 'http://127.0.0.1:8000';
 const WS_URL = typeof window !== 'undefined' && window.location.port !== '3000'
@@ -32,6 +33,49 @@ const SHOW_MARTINGALE_TAB = false;
 const FONT_SETTINGS_STORAGE_KEY = 'optalgoflow_font_settings';
 const MASCOT_SOUND_STORAGE_KEY = 'optalgoflow_mascot_sound';
 const MASCOT_DAY_LOW_STORAGE_KEY = 'optalgoflow_mascot_day_low_enabled';
+const THURSDAY_BANNER_ENABLED_STORAGE_KEY = 'optalgoflow_thursday_nifty_banner_enabled';
+const THURSDAY_BANNER_DISMISSED_STORAGE_KEY = 'optalgoflow_thursday_nifty_banner_dismissed';
+const THURSDAY_NIFTY_SLOTS = [
+  { key: '15:00', minutes: 15 * 60, label: '3:00 PM', step: '1/4' },
+  { key: '15:15', minutes: 15 * 60 + 15, label: '3:15 PM', step: '2/4' },
+  { key: '15:30', minutes: 15 * 60 + 30, label: '3:30 PM', step: '3/4' },
+  { key: '15:40', minutes: 15 * 60 + 40, label: '3:40 PM', step: '4/4' }
+];
+const THURSDAY_BANNER_CUTOFF_MINUTES = 16 * 60; // 16:00 IST eligibility window end
+
+const getIstClockParts = (dateObj = new Date()) => {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(dateObj);
+    const map = {};
+    parts.forEach((p) => { map[p.type] = p.value; });
+    const hour = parseInt(map.hour, 10) || 0;
+    const minute = parseInt(map.minute, 10) || 0;
+    return {
+      dateStr: `${map.year}-${map.month}-${map.day}`,
+      weekday: map.weekday,
+      minutes: hour * 60 + minute
+    };
+  } catch {
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const y = dateObj.getFullYear();
+    const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+    const d = String(dateObj.getDate()).padStart(2, '0');
+    return {
+      dateStr: `${y}-${m}-${d}`,
+      weekday: days[dateObj.getDay()],
+      minutes: dateObj.getHours() * 60 + dateObj.getMinutes()
+    };
+  }
+};
 const DAY_LOW_COOLDOWN_MS = 60 * 1000; // 1-minute cooldown per index
 const STRADDLE_RISE_MILESTONES = [10, 20, 30]; // % above Day Low
 const THEME_STORAGE_KEY = 'optalgoflow_theme';
@@ -614,6 +658,168 @@ export default function App() {
       sensexOverview?.spot_ltp
     );
   }, [positions, niftyOverview?.spot_ltp, sensexOverview?.spot_ltp]);
+
+  // Thursday Closing NIFTY Overnight Warning Banner (15:00, 15:15, 15:30, 15:40 IST)
+  const [thursdayBannerEnabled, setThursdayBannerEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem(THURSDAY_BANNER_ENABLED_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [thursdayDismissedMap, setThursdayDismissedMap] = useState(() => {
+    try {
+      const raw = localStorage.getItem(THURSDAY_BANNER_DISMISSED_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const [thursdayActiveSlot, setThursdayActiveSlot] = useState(null);
+  const [thursdayPreviewOpen, setThursdayPreviewOpen] = useState(false);
+  const thursdayChimedSlotRef = useRef(null);
+  const thursdayDismissedRef = useRef(thursdayDismissedMap);
+  const mascotSoundEnabledRef = useRef(mascotSoundEnabled);
+
+  useEffect(() => {
+    thursdayDismissedRef.current = thursdayDismissedMap;
+  }, [thursdayDismissedMap]);
+
+  useEffect(() => {
+    mascotSoundEnabledRef.current = mascotSoundEnabled;
+  }, [mascotSoundEnabled]);
+
+  const handleToggleThursdayBanner = () => {
+    setThursdayBannerEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(THURSDAY_BANNER_ENABLED_STORAGE_KEY, String(next));
+      } catch {}
+      if (!next) {
+        setThursdayActiveSlot(null);
+      }
+      return next;
+    });
+  };
+
+  const handleDismissThursdayBanner = () => {
+    if (thursdayPreviewOpen && !thursdayActiveSlot) {
+      setThursdayPreviewOpen(false);
+      return;
+    }
+    if (thursdayActiveSlot && !thursdayActiveSlot.isPreview) {
+      const { slotId, dateStr } = thursdayActiveSlot;
+      setThursdayDismissedMap((prev) => {
+        const next = {};
+        Object.keys(prev || {}).forEach((k) => {
+          if (k.startsWith(`${dateStr}|`)) next[k] = prev[k];
+        });
+        next[slotId] = true;
+        try {
+          localStorage.setItem(THURSDAY_BANNER_DISMISSED_STORAGE_KEY, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+      setThursdayActiveSlot(null);
+    }
+    setThursdayPreviewOpen(false);
+  };
+
+  const handlePreviewThursdayBanner = () => {
+    setThursdayPreviewOpen(true);
+    setIsSettingsOpen(false);
+    if (mascotSoundEnabledRef.current) {
+      playRetroTargetJingle('DAY_LOW');
+    }
+  };
+
+  useEffect(() => {
+    if (!thursdayBannerEnabled) {
+      setThursdayActiveSlot(null);
+      return undefined;
+    }
+
+    const evaluateThursdaySchedule = () => {
+      const { dateStr, weekday, minutes } = getIstClockParts();
+      if (weekday !== 'Thu') {
+        setThursdayActiveSlot((prev) => (prev && !prev.isPreview ? null : prev));
+        return;
+      }
+
+      if (minutes >= THURSDAY_BANNER_CUTOFF_MINUTES) {
+        // Keep an already-visible un-dismissed slot on screen past 16:00,
+        // and clear only if it belongs to a previous date.
+        setThursdayActiveSlot((prev) => {
+          if (prev && prev.dateStr === dateStr) return prev;
+          return null;
+        });
+        return;
+      }
+
+      let matched = null;
+      for (const slot of THURSDAY_NIFTY_SLOTS) {
+        if (minutes >= slot.minutes) {
+          matched = slot;
+        }
+      }
+      if (!matched) {
+        setThursdayActiveSlot((prev) => (prev && !prev.isPreview ? null : prev));
+        return;
+      }
+
+      const slotId = `${dateStr}|${matched.key}`;
+      if (thursdayDismissedRef.current[slotId]) {
+        setThursdayActiveSlot((prev) => (prev && prev.slotId === slotId ? null : prev));
+        return;
+      }
+
+      setThursdayActiveSlot((prev) => {
+        if (prev && prev.slotId === slotId) return prev;
+        return { ...matched, slotId, dateStr, isPreview: false };
+      });
+
+      if (thursdayChimedSlotRef.current !== slotId) {
+        thursdayChimedSlotRef.current = slotId;
+        if (mascotSoundEnabledRef.current) {
+          playRetroTargetJingle('DAY_LOW');
+        }
+      }
+    };
+
+    evaluateThursdaySchedule();
+    const timer = setInterval(evaluateThursdaySchedule, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') evaluateThursdaySchedule();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [thursdayBannerEnabled]);
+
+  const openNiftySummary = useMemo(() => {
+    if (!Array.isArray(positions) || positions.length === 0) {
+      return { count: 0, pnl: 0 };
+    }
+    let count = 0;
+    let pnl = 0;
+    for (const p of positions) {
+      if (!p || typeof p !== 'object') continue;
+      const qty = Math.abs(Number(p.qty) || 0);
+      if (qty <= 0) continue;
+      const sym = String(p.symbol || '').toUpperCase();
+      const inst = String(p.instrument || '').toUpperCase();
+      const isNifty = inst === 'NIFTY' || (sym.includes('NIFTY') && !sym.includes('FINNIFTY') && !sym.includes('MIDCPNIFTY') && !sym.includes('BANKNIFTY'));
+      if (isNifty) {
+        count += 1;
+        pnl += Number(p.pnl) || 0;
+      }
+    }
+    return { count, pnl };
+  }, [positions]);
 
   // Critical Delta Breach Banner: show for 2s, hide for 30s, then repeat for 2s if still in RED
   const [showCriticalBreachBanner, setShowCriticalBreachBanner] = useState(false);
@@ -2671,6 +2877,16 @@ export default function App() {
               isConnecting={isFyersConnecting}
             />
           )}
+          {(thursdayActiveSlot || thursdayPreviewOpen) && (
+            <ThursdayNiftyBanner
+              slotLabel={thursdayActiveSlot?.label || '3:00 PM'}
+              slotStep={thursdayActiveSlot?.step || '1/4'}
+              isPreview={!thursdayActiveSlot && thursdayPreviewOpen}
+              openNiftyCount={openNiftySummary.count}
+              openNiftyPnl={openNiftySummary.pnl}
+              onDismiss={handleDismissThursdayBanner}
+            />
+          )}
           <div className="font-scope font-scope-header-ticker">
           <Header
             activeInstrument={activeInstrument}
@@ -3287,6 +3503,9 @@ export default function App() {
         mascotSoundEnabled={mascotSoundEnabled}
         onToggleMascotSound={handleToggleMascotSound}
         onTestMascotCelebration={handleTestMascotCelebration}
+        thursdayBannerEnabled={thursdayBannerEnabled}
+        onToggleThursdayBanner={handleToggleThursdayBanner}
+        onPreviewThursdayBanner={handlePreviewThursdayBanner}
         theme={theme}
         onChangeTheme={handleChangeTheme}
       />

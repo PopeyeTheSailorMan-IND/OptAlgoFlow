@@ -19,7 +19,9 @@ import {
   Sparkles,
   Sun,
   Moon,
-  CircleDot
+  CircleDot,
+  Clock,
+  AlertTriangle
 } from 'lucide-react';
 
 const THEME_OPTIONS = [
@@ -186,6 +188,9 @@ export default function SettingsModal({
   mascotSoundEnabled = true,
   onToggleMascotSound,
   onTestMascotCelebration,
+  thursdayBannerEnabled = true,
+  onToggleThursdayBanner,
+  onPreviewThursdayBanner,
   theme = 'light',
   onChangeTheme
 }) {
@@ -546,6 +551,44 @@ export default function SettingsModal({
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>Test Target Celebration</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Thursday Closing NIFTY Overnight Warning Banner */}
+              <div className="p-3 rounded-xl border border-amber-300/90 bg-gradient-to-r from-amber-50 to-orange-50">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div>
+                    <div className="font-bold text-xs text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-orange-600" />
+                      <span>Thursday Closing NIFTY Banner</span>
+                    </div>
+                    <p className="text-[11px] text-amber-900/90 mt-0.5">
+                      Shows at <strong>3:00, 3:15, 3:30 &amp; 3:40 PM IST</strong> every Thursday. Stays visible until dismissed and re-appears at the next slot.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onToggleThursdayBanner && onToggleThursdayBanner()}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        thursdayBannerEnabled
+                          ? 'bg-amber-600 border-amber-700 text-white hover:bg-amber-700'
+                          : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>{thursdayBannerEnabled ? 'Enabled' : 'Disabled'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onPreviewThursdayBanner && onPreviewThursdayBanner()}
+                      className="px-3 py-1.5 rounded-lg text-[11px] font-extrabold bg-orange-600 hover:bg-orange-700 text-white flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>Preview Banner</span>
                     </button>
                   </div>
                 </div>
